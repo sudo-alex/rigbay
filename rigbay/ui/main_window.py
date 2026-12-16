@@ -225,6 +225,8 @@ class RigbayWindow(QWidget):
         self._drag_offset: QPoint | None = None
         self._ghost_mode = False
         self._tray: QSystemTrayIcon | None = None
+        self._tray_menu: QMenu | None = None
+        self._tray_retry_count = 0
         self._last_sample: tuple | None = None
         self._x11_diag: X11DiagInfo | None = None
         self._pseudo_bg: QImage | None = None
@@ -922,6 +924,7 @@ class RigbayWindow(QWidget):
                 ("act:snap_bl", "Snap Window → Bottom-Left", "snap position corner bl bottom left"),
                 ("act:auto_profile", "Toggle Workload Auto-Profile Switching", "auto profile game dcc llm"),
                 ("act:aura", "Toggle Reactive Telemetry Aura", "aura glow beam thermal"),
+                ("act:tray", "Toggle System Tray Icon", "tray icon systray minimize"),
                 ("act:llm_key", "Set Local LLM API Key…", "llm api key llama-swap vllm"),
                 ("act:help", "Show Keybindings & DCC/LLM Help (?)", "help shortcuts keys"),
             ]
@@ -979,6 +982,8 @@ class RigbayWindow(QWidget):
             self.toggle_auto_profile()
         elif cid == "act:aura":
             self.toggle_reactive_aura()
+        elif cid == "act:tray":
+            self.toggle_tray()
         elif cid == "act:llm_key":
             self.set_llm_api_key_prompt()
         elif cid == "act:help":
@@ -1535,8 +1540,15 @@ class RigbayWindow(QWidget):
         self._help_overlay.setVisible(False)
 
     def _setup_tray(self) -> None:
-        if not QSystemTrayIcon.isSystemTrayAvailable():
+        if self._tray is not None or not self._cfg.show_tray:
             return
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            if os.environ.get("QT_QPA_PLATFORM", "").lower() not in ("offscreen", "minimal"):
+                if self._tray_retry_count < 10:
+                    self._tray_retry_count += 1
+                    QTimer.singleShot(2000, self._setup_tray)
+            return
+        self._tray_retry_count = 0
         tray = QSystemTrayIcon(_make_tray_icon(self._palette), self)
         tray.setToolTip("Rigbay — Modular System HUD")
         tray.activated.connect(self._on_tray_activated)
@@ -1544,11 +1556,62 @@ class RigbayWindow(QWidget):
         self._rebuild_tray_menu()
         tray.show()
 
+    def toggle_tray(self) -> None:
+        self._cfg.show_tray = not self._cfg.show_tray
+        app = QApplication.instance()
+        if app is not None:
+            app.setQuitOnLastWindowClosed(not self._cfg.show_tray)
+        if self._cfg.show_tray:
+            self._tray_retry_count = 0
+            self._setup_tray()
+        else:
+            if self._tray is not None:
+                self._tray.hide()
+                if self._tray_menu is not None:
+                    self._tray_menu.deleteLater()
+                    self._tray_menu = None
+                self._tray.deleteLater()
+                self._tray = None
+            active_w = self._dock_bar if self._cfg.dock_mode else self
+            if not active_w.isVisible():
+                active_w.show()
+                active_w.raise_()
+        self._cfg.save()
+
     def _rebuild_tray_menu(self) -> None:
         if self._tray is None:
             return
-        self._tray.setContextMenu(self._build_context_menu(include_show_hide=True))
+        old_menu = self._tray_menu
+        new_menu = self._build_context_menu(include_show_hide=True)
+        self._tray_menu = new_menu
+        self._tray.setContextMenu(new_menu)
         self._tray.setIcon(_make_tray_icon(self._palette))
+        if old_menu is not None:
+            old_menu.deleteLater()
+
+    @staticmethod
+    def _format_tray_tooltip(
+        gpus: list[GpuMetrics],
+        sys_snap: SystemSnapshot,
+        llm_snap: LlmMetrics | None = None,
+        caution_alerts: list[str] | None = None,
+    ) -> str:
+        parts: list[str] = []
+        for g in gpus[:2]:
+            parts.append(f"G{g.index} {g.temp_c:.0f}°C {g.util_gpu_pct:.0f}%")
+        cpu = sys_snap.cpu
+        cpu_t = f"{cpu.temp_c:.0f}°C " if cpu.temp_c is not None else ""
+        parts.append(f"CPU {cpu_t}{cpu.util_total_pct:.0f}%")
+        mem = sys_snap.memory
+        parts.append(f"RAM {mem.used_app_gib:.0f}/{mem.total_gib:.0f}G")
+        if llm_snap is not None and llm_snap.active and llm_snap.tok_per_s >= 0.5:
+            parts.append(f"{llm_snap.tok_per_s:.1f} tok/s")
+        prefix = "⚠ Rigbay" if caution_alerts else "Rigbay"
+        tip = f"{prefix} · " + " · ".join(parts)
+        if caution_alerts:
+            tip += "\n" + " · ".join(caution_alerts[:2])
+        tip += "\nLeft-click: Show/Hide · Middle-click: Edge Bar"
+        return tip
 
     def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
         if reason == QSystemTrayIcon.ActivationReason.Trigger:
@@ -1558,6 +1621,9 @@ class RigbayWindow(QWidget):
             else:
                 active_w.show()
                 active_w.raise_()
+                active_w.activateWindow()
+        elif reason == QSystemTrayIcon.ActivationReason.MiddleClick:
+            self.toggle_dock_mode()
 
     # ---------------- 30 FPS Shared Animation Engine ----------------
 
@@ -1910,6 +1976,8 @@ class RigbayWindow(QWidget):
         self._dock_bar.update_telemetry(
             gpus, sys_snap, sto_snap, net_snap, llm_snap, llm_gpu_idx, caution_alerts
         )
+        if self._tray is not None:
+            self._tray.setToolTip(self._format_tray_tooltip(gpus, sys_snap, llm_snap, caution_alerts))
 
     # ---------------- 6 Distinct Architectural Chassis Painters ----------------
 
@@ -2431,6 +2499,11 @@ class RigbayWindow(QWidget):
         act_aura.setChecked(self._cfg.reactive_aura)
         act_aura.triggered.connect(self.toggle_reactive_aura)
         smenu.addAction(act_aura)
+        act_tray = QAction("Show System Tray Icon", smenu)
+        act_tray.setCheckable(True)
+        act_tray.setChecked(self._cfg.show_tray)
+        act_tray.triggered.connect(self.toggle_tray)
+        smenu.addAction(act_tray)
         smenu.addSeparator()
         cmenu = smenu.addMenu("CPU Core Meter")
         for ckey, clbl in (

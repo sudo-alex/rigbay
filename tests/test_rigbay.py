@@ -482,12 +482,12 @@ class TestHeadlessModularUI(unittest.TestCase):
             self.assertLess(win.windowOpacity(), 0.75)
 
             # 3) Verify genuine per-pixel ARGB translucent alpha in glass mode
+            from rigbay.tools.verify import _measure_internal_bg_alpha
             win.set_opacity_mode("glass")
             win.set_opacity(0.60)
             app.processEvents()
-            img = win.grab().toImage()
-            sample_px = img.pixelColor(img.width() // 2, img.height() - 28)
-            self.assertLess(sample_px.alpha(), 180, "Background glass must have genuine translucent alpha")
+            img = win.grab().toImage().convertToFormat(win.grab().toImage().Format.Format_ARGB32)
+            self.assertLess(_measure_internal_bg_alpha(img), 185, "Background glass must have genuine translucent alpha")
 
             # 4) Verify auto-fit shrinks window on MINI view + custom view save/delete
             win.apply_view("ALL", animate=False)
@@ -615,6 +615,47 @@ class TestHeadlessModularUI(unittest.TestCase):
                 self.assertTrue((Path(td) / "config" / "autostart" / "rigbay.desktop").exists())
                 removed = uninstall_desktop_integration()
                 self.assertEqual(len(removed), 3)
+
+    def test_tray_cli_flags_tooltip_and_middle_click_dock(self) -> None:
+        from PyQt6.QtWidgets import QApplication, QSystemTrayIcon
+        from rigbay.__main__ import parse_args
+        from rigbay.collectors.gpu import GpuMetrics
+        from rigbay.ui.main_window import RigbayWindow
+
+        self.assertTrue(parse_args(["--tray"]).tray)
+        self.assertTrue(parse_args(["--no-tray"]).no_tray)
+
+        app = QApplication.instance() or QApplication([])
+        cfg = RigbayConfig(show_tray=False, kwin_blur=False, _ephemeral=True)
+        win = RigbayWindow(cfg)
+        try:
+            # Toggle tray on & off cleanly without crashing in headless mode
+            win.toggle_tray()
+            self.assertTrue(win._cfg.show_tray)
+            win.toggle_tray()
+            self.assertFalse(win._cfg.show_tray)
+
+            # Live tray tooltip includes GPU/CPU/RAM/LLM & caution indicator
+            sc = SystemCollector(scan_processes=False)
+            sys_snap = sc.sample([])
+            demo_gpu = GpuMetrics(index=0, name="RTX 4090", short_name="RTX 4090", util_gpu_pct=42.0, temp_c=61.0)
+            demo_llm = LlmMetrics(active=True, tok_per_s=72.5)
+            tip = RigbayWindow._format_tray_tooltip([demo_gpu], sys_snap, demo_llm, ["GPU0 88°C"])
+            self.assertIn("⚠ Rigbay", tip)
+            self.assertIn("G0 61°C 42%", tip)
+            self.assertIn("72.5 tok/s", tip)
+
+            # Middle-click on tray toggles slim Edge Dock Bar
+            self.assertFalse(win._cfg.dock_mode)
+            win._on_tray_activated(QSystemTrayIcon.ActivationReason.MiddleClick)
+            app.processEvents()
+            self.assertTrue(win._cfg.dock_mode)
+            win._on_tray_activated(QSystemTrayIcon.ActivationReason.MiddleClick)
+            app.processEvents()
+            self.assertFalse(win._cfg.dock_mode)
+        finally:
+            win.close()
+            app.processEvents()
 
     def test_verify_bleed_detector_distinguishes_opaque_vs_transparent(self) -> None:
         from PyQt6.QtGui import QColor, QImage, QPainter

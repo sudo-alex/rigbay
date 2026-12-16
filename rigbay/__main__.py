@@ -41,6 +41,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--no-animations", action="store_true", help="Disable 30 FPS smooth animations")
     p.add_argument("--no-boot", action="store_true", help="Disable CRT power-on boot sequence")
     p.add_argument("--no-scanlines", action="store_true", help="Disable CRT micro-scanlines")
+    p.add_argument("--tray", action="store_true", help="Enable system tray icon")
     p.add_argument("--no-tray", action="store_true", help="Disable system tray icon")
     p.add_argument("--no-blur", action="store_true", help="Disable KWin X11 blur-behind")
     p.add_argument("--snapshot", metavar="PNG_PATH", help="Render a headless PNG snapshot and exit")
@@ -102,6 +103,8 @@ def main(argv: list[str] | None = None) -> int:
         cfg.boot_animation = False
     if args.no_scanlines:
         cfg.scanlines = False
+    if args.tray:
+        cfg.show_tray = True
     if args.no_tray:
         cfg.show_tray = False
     if args.no_blur:
