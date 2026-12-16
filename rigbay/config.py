@@ -6,10 +6,34 @@ from dataclasses import asdict, dataclass, field, fields
 import json
 import os
 from pathlib import Path
+import re
+import shutil
+import time
 from typing import Any
 
 
+CONFIG_SCHEMA_VERSION = 2
 VALID_DESIGNS = ("romulus", "fallout", "nerv", "lcars", "braun", "dotmatrix", "eink", "cyberdeck")
+VALID_OPACITY_MODES = ("glass", "window", "off")
+_HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+
+
+def _safe_int(val: Any, default: int, lo: int, hi: int) -> int:
+    try:
+        if isinstance(val, bool):
+            return default
+        return max(lo, min(hi, int(val)))
+    except (ValueError, TypeError):
+        return default
+
+
+def _safe_float(val: Any, default: float, lo: float, hi: float) -> float:
+    try:
+        if isinstance(val, bool):
+            return default
+        return max(lo, min(hi, float(val)))
+    except (ValueError, TypeError):
+        return default
 
 # Built-in one-click composite profiles binding Design + Palette + View + Opacity + Mode + Dock
 BUILTIN_PROFILES: dict[str, dict[str, Any]] = {
@@ -110,6 +134,9 @@ def config_path() -> Path:
 
 @dataclass
 class RigbayConfig:
+    # Schema version for safe forward upgrades & automatic migration backups
+    config_version: int = CONFIG_SCHEMA_VERSION
+
     # Window placement & behavior
     x: int = -1
     y: int = -1
@@ -123,8 +150,8 @@ class RigbayConfig:
     dock_edge: str = "top"       # "top" | "bottom"
 
     # Transparency & optional Terminator-style Background Image / Subtle Texture
-    opacity: float = 0.72        # 0.25 .. 1.00
-    opacity_mode: str = "auto"   # "auto" | "both" | "glass" | "window" | "pseudo"
+    opacity: float = 0.78        # 0.25 .. 1.00 (1.00 = true 100% solid)
+    opacity_mode: str = "glass"  # "glass" | "window" | "off" (100% solid)
     kwin_blur: bool = False
     background_image: str = ""   # Optional path to custom PNG/JPG/WebP backdrop
     background_preset: str = "none"  # "none" | "blueprint" | "hexmesh" | "starfield" | "topo"
@@ -179,33 +206,59 @@ class RigbayConfig:
     # Runtime-only flag (never serialized): prevents --snapshot / rigbay-verify from overwriting user config
     _ephemeral: bool = field(default=False, repr=False, compare=False)
 
+    @staticmethod
+    def _backup_file(src: Path, suffix: str) -> Path | None:
+        """Preserve a safety copy of a legacy or corrupt config without clobbering existing backups."""
+        try:
+            dst = src.with_name(f"{src.stem}.{suffix}")
+            if dst.exists():
+                return dst
+            shutil.copy2(src, dst)
+            return dst
+        except OSError:
+            return None
+
     @classmethod
     def load(cls, path: Path | None = None) -> "RigbayConfig":
         target = path or config_path()
+        migrated_from_legacy_dir = False
         if not target.exists():
             # Seamless one-way migration from pre-rebrand ~/.config/dashbox/config.json
             if path is None:
                 legacy = target.parent.parent / "dashbox" / "config.json"
                 if legacy.exists():
                     target = legacy
+                    migrated_from_legacy_dir = True
                 else:
                     return cls()
             else:
                 return cls()
+
         try:
             raw = json.loads(target.read_text(encoding="utf-8"))
         except Exception:
+            cls._backup_file(target, f"corrupt-{int(time.time())}.bak")
             return cls()
         if not isinstance(raw, dict):
+            cls._backup_file(target, f"corrupt-{int(time.time())}.bak")
             return cls()
+
+        old_ver = _safe_int(raw.get("config_version", 0 if migrated_from_legacy_dir else 1), 1, 0, 999)
+        if old_ver != CONFIG_SCHEMA_VERSION and not migrated_from_legacy_dir:
+            cls._backup_file(target, f"v{old_ver}.bak.json")
+
         valid = {f.name for f in fields(cls) if not f.name.startswith("_")}
         filtered = {k: v for k, v in raw.items() if k in valid}
         try:
             cfg = cls(**filtered)
         except TypeError:
-            return cls()
-        # Migrate legacy configs cleanly
-        if "design" not in raw and cfg.theme:
+            # Fall back key-by-key so one bad key never wipes custom views/profiles
+            cfg = cls()
+            for k, v in filtered.items():
+                setattr(cfg, k, v)
+
+        # Migrate legacy schema fields cleanly (v0/v1 -> v2)
+        if "design" not in raw and isinstance(cfg.theme, str) and cfg.theme:
             if "vault" in cfg.theme or "pipboy" in cfg.theme:
                 cfg.design = "fallout"
             elif "braun" in cfg.theme:
@@ -214,39 +267,120 @@ class RigbayConfig:
                 cfg.design = "cyberdeck"
             else:
                 cfg.design = "romulus"
-        try:
-            cfg.clamp()
-        except (ValueError, TypeError):
-            return cls()
+
+        # Migrate removed/legacy opacity modes cleanly ("auto", "both", "pseudo" -> "glass")
+        raw_om = str(raw.get("opacity_mode", cfg.opacity_mode)).strip().lower()
+        if raw_om in ("auto", "both", "pseudo"):
+            cfg.opacity_mode = "glass"
+        elif raw_om in ("solid", "none", "off"):
+            cfg.opacity_mode = "off"
+
+        cfg.config_version = CONFIG_SCHEMA_VERSION
+        cfg.clamp()
         return cfg
 
     def clamp(self) -> None:
-        self.width = max(360, min(1400, int(self.width)))
-        self.height = max(180, min(1600, int(self.height)))
-        self.opacity = max(0.25, min(1.0, float(self.opacity)))
-        self.refresh_ms = max(250, min(5000, int(self.refresh_ms)))
-        self.history_points = max(20, min(120, int(self.history_points)))
+        self.config_version = CONFIG_SCHEMA_VERSION
+        self.x = _safe_int(self.x, -1, -32768, 32768)
+        self.y = _safe_int(self.y, -1, -32768, 32768)
+        self.width = _safe_int(self.width, 472, 360, 1400)
+        self.height = _safe_int(self.height, 860, 180, 1600)
+        self.opacity = _safe_float(self.opacity, 0.78, 0.25, 1.0)
+        self.refresh_ms = _safe_int(self.refresh_ms, 1000, 250, 5000)
+        self.history_points = _safe_int(self.history_points, 48, 20, 120)
+
         if self.window_mode not in ("top", "float", "desktop"):
             self.window_mode = "top"
         if self.dock_edge not in ("top", "bottom"):
             self.dock_edge = "top"
-        if self.opacity_mode not in ("auto", "both", "glass", "window", "pseudo"):
-            self.opacity_mode = "auto"
+        if self.opacity_mode in ("auto", "both", "pseudo"):
+            self.opacity_mode = "glass"
+        elif self.opacity_mode in ("solid", "none"):
+            self.opacity_mode = "off"
+        elif self.opacity_mode not in VALID_OPACITY_MODES:
+            self.opacity_mode = "glass"
+
         if self.background_preset not in ("none", "blueprint", "hexmesh", "starfield", "topo"):
             self.background_preset = "none"
         if self.background_mode not in ("fill", "fit", "stretch", "tile"):
             self.background_mode = "fill"
-        self.background_darkness = max(0.35, min(0.95, float(self.background_darkness)))
+        self.background_image = str(self.background_image).strip() if isinstance(self.background_image, str) else ""
+        self.background_darkness = _safe_float(self.background_darkness, 0.78, 0.35, 0.95)
         self.background_blur = bool(self.background_blur)
+
         if self.design not in VALID_DESIGNS:
             self.design = "romulus"
+        if not isinstance(self.palette, str) or not self.palette.strip():
+            self.palette = "auto"
+        if not isinstance(self.accent_override, str) or not _HEX_COLOR_RE.match(self.accent_override.strip()):
+            self.accent_override = ""
+        else:
+            self.accent_override = self.accent_override.strip()
+
         if self.cpu_view not in ("htop", "heat", "eq"):
             self.cpu_view = "htop"
-        self.warn_gpu_temp_c = max(55.0, min(105.0, float(self.warn_gpu_temp_c)))
-        self.warn_cpu_temp_c = max(60.0, min(110.0, float(self.warn_cpu_temp_c)))
-        self.warn_vram_pct = max(70.0, min(100.0, float(self.warn_vram_pct)))
-        self.warn_nvme_temp_c = max(45.0, min(95.0, float(self.warn_nvme_temp_c)))
-        self.warn_ram_avail_gib = max(0.5, min(32.0, float(self.warn_ram_avail_gib)))
+        self.locked = bool(self.locked)
+        self.auto_fit = bool(self.auto_fit)
+        self.magnetic_snap = bool(self.magnetic_snap)
+        self.dock_mode = bool(self.dock_mode)
+        self.kwin_blur = bool(self.kwin_blur)
+        self.animations = bool(self.animations)
+        self.boot_animation = bool(self.boot_animation)
+        self.reactive_aura = bool(self.reactive_aura)
+        if self.scanlines is not None:
+            self.scanlines = bool(self.scanlines)
+        self.show_peaks = bool(self.show_peaks)
+        self.show_tray = bool(self.show_tray)
+        self.auto_profile = bool(self.auto_profile)
+
+        # Deep-sanitize collection fields so corrupted nested JSON never crashes UI
+        if isinstance(self.expanded, dict):
+            self.expanded = {str(k): bool(v) for k, v in self.expanded.items()}
+        else:
+            self.expanded = {}
+        if isinstance(self.hidden_modules, list):
+            self.hidden_modules = [str(x) for x in self.hidden_modules if isinstance(x, str)]
+        else:
+            self.hidden_modules = []
+        if isinstance(self.custom_views, dict):
+            self.custom_views = {
+                str(vk): {str(mk): bool(mv) for mk, mv in vv.items()}
+                for vk, vv in self.custom_views.items()
+                if isinstance(vv, dict)
+            }
+        else:
+            self.custom_views = {}
+        if isinstance(self.profiles, dict):
+            self.profiles = {
+                str(pk): dict(pv)
+                for pk, pv in self.profiles.items()
+                if isinstance(pv, dict)
+            }
+        else:
+            self.profiles = {}
+
+        if not isinstance(self.active_view, str) or not self.active_view.strip():
+            self.active_view = "ALL"
+        if not isinstance(self.active_profile, str):
+            self.active_profile = ""
+        if not isinstance(self.theme, str):
+            self.theme = ""
+        if not isinstance(self.auto_profile_game, str) or not self.auto_profile_game.strip():
+            self.auto_profile_game = "GAMING HUD"
+        if not isinstance(self.auto_profile_dcc, str) or not self.auto_profile_dcc.strip():
+            self.auto_profile_dcc = "DCC WORKSTATION"
+        if not isinstance(self.auto_profile_llm, str) or not self.auto_profile_llm.strip():
+            self.auto_profile_llm = "LLM OPS"
+        if not isinstance(self.llm_endpoint, str):
+            self.llm_endpoint = ""
+        if not isinstance(self.llm_api_key, str):
+            self.llm_api_key = ""
+
+        self.warn_gpu_temp_c = _safe_float(self.warn_gpu_temp_c, 82.0, 55.0, 105.0)
+        self.warn_cpu_temp_c = _safe_float(self.warn_cpu_temp_c, 86.0, 60.0, 110.0)
+        self.warn_vram_pct = _safe_float(self.warn_vram_pct, 94.0, 70.0, 100.0)
+        self.warn_nvme_temp_c = _safe_float(self.warn_nvme_temp_c, 68.0, 45.0, 95.0)
+        self.warn_ram_avail_gib = _safe_float(self.warn_ram_avail_gib, 4.5, 0.5, 32.0)
 
     def save(self, path: Path | None = None) -> None:
         self.clamp()
@@ -256,13 +390,12 @@ class RigbayConfig:
         data = {k: v for k, v in asdict(self).items() if not k.startswith("_")}
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
-            tmp = target.with_suffix(".tmp")
+            tmp = target.with_name(f"{target.name}.{os.getpid()}.tmp")
             tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-            if self.llm_api_key:
-                try:
-                    os.chmod(tmp, 0o600)
-                except OSError:
-                    pass
+            try:
+                os.chmod(tmp, 0o600 if self.llm_api_key else 0o644)
+            except OSError:
+                pass
             tmp.replace(target)
         except OSError:
             pass

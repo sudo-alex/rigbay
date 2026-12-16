@@ -178,8 +178,7 @@ class EdgeDockBar(QWidget):
         self._palette = palette
         self._design = design
         self._edge = edge if edge in ("top", "bottom") else "top"
-        self._shell_alpha = 0.72
-        self._pseudo_bg: QImage | None = None
+        self._shell_alpha = 0.78
         self._drag_offset: QPoint | None = None
         self._locked = False
         self._pulse = 0.5
@@ -242,7 +241,7 @@ class EdgeDockBar(QWidget):
         self.snap_to_edge()
 
     def set_opacity(self, shell_alpha: float, win_opacity: float) -> None:
-        self._shell_alpha = max(0.18, min(0.95, float(shell_alpha)))
+        self._shell_alpha = max(0.18, min(1.0, float(shell_alpha)))
         self.setWindowOpacity(win_opacity)
         if not is_wayland_platform() and self.isVisible():
             try:
@@ -253,14 +252,13 @@ class EdgeDockBar(QWidget):
                 set_x11_window_opacity(wid, win_opacity)
         self.update()
 
-    def set_pseudo_bg(self, img: QImage | None) -> None:
-        self._pseudo_bg = img
-        self.update()
-
     def set_window_flags_clean(self, flags: Qt.WindowType, keep_visible: bool) -> None:
+        saved_pos = self.pos()
         self.setWindowFlags(flags)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        if not is_wayland_platform():
+            self.move(saved_pos)
         if keep_visible:
             self.show()
 
@@ -480,8 +478,6 @@ class EdgeDockBar(QWidget):
             clip.addRect(r)
 
         p.setClipPath(clip)
-        if self._pseudo_bg is not None and not self._pseudo_bg.isNull():
-            p.drawImage(r, self._pseudo_bg)
 
         bg = QColor(pal.bg_shell)
         bg.setAlphaF(min(0.96, self._shell_alpha + 0.14) if is_light_palette(pal) else self._shell_alpha)

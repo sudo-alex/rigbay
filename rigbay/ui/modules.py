@@ -197,8 +197,13 @@ class GpuModuleBody(QWidget):
 
     @staticmethod
     def _open_url(url: str) -> None:
+        from urllib.parse import urlparse
+
+        parsed = urlparse(url.strip())
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            return
         try:
-            subprocess.Popen(["xdg-open", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.Popen(["xdg-open", parsed.geturl()], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except OSError:
             pass
 
@@ -1190,6 +1195,9 @@ class _ProcRow(QFrame):
             cb.setText(text)
 
     def _confirm_kill(self, entry: TopProcessEntry) -> None:
+        if entry.pid <= 1 or entry.pid == os.getpid():
+            QMessageBox.warning(self, "Protected Process", f"Refusing to terminate protected PID {entry.pid}.")
+            return
         ans = QMessageBox.question(
             self,
             "Terminate Process",
@@ -1198,6 +1206,32 @@ class _ProcRow(QFrame):
             QMessageBox.StandardButton.Cancel,
         )
         if ans == QMessageBox.StandardButton.Yes:
+            # Guard against PID reuse while the confirmation dialog was open
+            try:
+                import psutil
+
+                proc = psutil.Process(entry.pid)
+                live_name = (proc.name() or "").lower()
+                try:
+                    live_cmd = " ".join(proc.cmdline() or []).lower()
+                except Exception:
+                    live_cmd = live_name
+                exp_name = entry.name.lower()
+                exp_cmd = entry.cmd_short.lower()
+                matches = (
+                    (live_name and live_name == exp_name)
+                    or (live_name and live_name in exp_cmd)
+                    or (exp_cmd and exp_cmd[:24] in live_cmd)
+                )
+                if not matches:
+                    QMessageBox.warning(
+                        self,
+                        "Process Changed",
+                        f"PID {entry.pid} is now '{proc.name()}' instead of '{entry.name}'; aborting SIGTERM.",
+                    )
+                    return
+            except Exception:
+                pass
             try:
                 os.kill(entry.pid, signal.SIGTERM)
             except OSError as exc:
@@ -1542,8 +1576,11 @@ class _UsageRow(QFrame):
 
     def _open_fm(self) -> None:
         target = self._entry.path if self._entry.is_dir else os.path.dirname(self._entry.path)
+        real = os.path.realpath(target)
+        if not os.path.exists(real):
+            return
         try:
-            subprocess.Popen(["xdg-open", target], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.Popen(["xdg-open", real], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except OSError:
             pass
 

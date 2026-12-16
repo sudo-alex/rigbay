@@ -2,6 +2,29 @@
 
 All notable changes to Rigbay are documented here.
 
+## [0.10.0] - 2026-12-15
+
+### Trimmed Complexity & Clean 3-Mode Transparency
+- **Removed Pseudo-Glass Mode**: Dropped X11 root-grabbing/hide-sleep Pseudo-Glass (`pseudo` mode) and dead `_XROOTPMAP_ID` grab code for a faster, simpler, flicker-free experience.
+- **Clean 3-Mode Transparency (`Off` / `Glass` / `Window`) + True 100% Solid**: Added `--opaque` / `--solid` CLI flag and `Mode: Off (100% Solid)`, fixed the bug where `100%` opacity previously capped shell alpha at `0.68` (and Edge Dock Bar at `0.95`), and ensured switching composite profiles keeps `Off` mode solid.
+- **Crisp HiDPI (`1.5×` / `2×`) Shell Cache**: Cached shell `QPixmap` now renders at full physical `devicePixelRatioF()` resolution instead of `1×` logical pixels.
+
+### Reliability & UI Bug Fixes
+- **Fixed Ghost Mode (X11 Click-Through)**: Preserves `(x, y)` window position, keeps telemetry & animation timers running, displays `GHOST · TRAY TO EXIT` in the footer, refuses to engage without a visible tray icon, and automatically exits Ghost Mode if the tray icon is disabled.
+- **Fixed `Alt+F4` / `closeEvent` Zombie Freeze**: Closing the window when the system tray is visible now hides cleanly without stopping telemetry timers or shutting down collectors.
+- **Fixed KDE Plasma Tray `QMenu` Churn**: Reuses a single persistent `QMenu` (repopulated in-place via `aboutToShow` and state changes) for stable `QDBusMenuExporter` behavior, and keeps `Show Rigbay` / `Hide Rigbay` synchronized.
+- **Fixed Edge Dock Bar `QMenu` Leak, CRT Boot Overlay Failsafe, & Auto-Profile Guard**: Added `deleteLater()` for dock bar popup menus, a 600 ms hard failsafe timeout on the CRT boot overlay, and graceful handling if a configured auto-profile name was deleted.
+
+### Config Schema Versioning & Auto-Backups (`config_version = 2`)
+- **Automatic Migration & Downgrade Backups**: Automatically writes `config.v<old>.bak.json` before upgrading legacy v1 configs (`pseudo`/`auto`/`both` → `glass`, `solid`/`none` → `off`, legacy `theme` → `design`) or loading future schema versions.
+- **Corrupt JSON Preservation & Per-Field Sanitization**: Unparseable or non-object configs are preserved as `config.corrupt-<timestamp>.bak`; malformed field types are sanitized individually without wiping custom views or profiles; atomic saves now use PID-isolated temporary files (`config.json.<pid>.tmp`).
+
+### Security Hardening
+- **Single-Instance IPC Access Control**: Restricts `QLocalServer` to the owning user via `SocketOption.UserAccessOption`.
+- **SSRF & URL Scheme Guards**: `LlmCollector._http_get()` enforces `http`/`https` schemes and restricts `Authorization: Bearer` headers to loopback or the configured endpoint host; `_open_url()` rejects non-`http`/`https` URLs; `_open_fm()` resolves `os.path.realpath()` before launching `xdg-open`.
+- **Safe Process Termination**: Refuses `SIGTERM` on `PID <= 1` or Rigbay's own PID, and verifies live process identity right before `os.kill()` to guard against PID reuse races.
+- **Desktop Entry Quoting & Exact IPv6 Loopback**: Quotes spaces/special characters in `rigbay.desktop` `Exec=` arguments and matches exact `::1` in `/proc/net/tcp6`.
+
 ## [0.9.0] - 2026-12-15
 
 ### Major Performance Overhaul (~5×–10× Lower Idle CPU)

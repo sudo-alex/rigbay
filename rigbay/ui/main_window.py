@@ -67,9 +67,6 @@ from ..theme import (
 from ..x11_effects import (
     X11DiagInfo,
     active_qt_platform,
-    get_physical_window_rect,
-    grab_root_wallpaper_patch,
-    grab_x11_root_region,
     inspect_x11_window,
     is_wayland_platform,
     resume_kwin_compositor,
@@ -119,6 +116,8 @@ class _CrtBootOverlay(QWidget):
         self.raise_()
         self.setVisible(True)
         self.update()
+        # Hard failsafe: boot veil can never get stuck covering the HUD
+        QTimer.singleShot(600, self.skip)
 
     def skip(self) -> None:
         self._progress = 1.0
@@ -211,9 +210,8 @@ def _flags_for_mode(mode: str, ghost: bool = False) -> Qt.WindowType:
 
 class RigbayWindow(QWidget):
     """
-    Auto-generated, collapsible modular HUD supporting 4 architectural UI Designs
-    (Alien: Romulus, Fallout Pip-Boy, Braun/OP-1, Cyberdeck Glass) + independent palettes
-    + real X11 composited & pseudo-glass transparency.
+    Auto-generated, collapsible modular HUD supporting 8 architectural UI Designs
+    + independent palettes + clean Off/Glass/Window transparency + custom backdrops.
     """
 
     def __init__(self, config: RigbayConfig) -> None:
@@ -226,19 +224,17 @@ class RigbayWindow(QWidget):
         self._palette: ThemePalette = get_theme(config.palette, config.accent_override, config.design)
         self._drag_offset: QPoint | None = None
         self._ghost_mode = False
+        self._quitting = False
         self._tray: QSystemTrayIcon | None = None
         self._tray_menu: QMenu | None = None
         self._tray_retry_count = 0
         self._last_sample: tuple | None = None
         self._x11_diag: X11DiagInfo | None = None
-        self._pseudo_bg: QImage | None = None
-        self._pseudo_bg_rev = 0
         self._bg_img_path_loaded = ""
         self._bg_img_mtime = 0.0
         self._bg_img_raw: QImage | None = None
         self._shell_cache_key: tuple | None = None
         self._shell_cache_pm: QPixmap | None = None
-        self._capturing_backdrop = False
 
         # Centralized 30 FPS animation clock & reactive telemetry aura
         self._start_ts = time.monotonic()
@@ -427,13 +423,8 @@ class RigbayWindow(QWidget):
         self._dock_bar.module_clicked.connect(self._restore_and_focus_module)
         self._dock_bar.edge_toggle_requested.connect(self.toggle_dock_edge)
         self._dock_bar.design_cycle_requested.connect(self.cycle_design)
-        self._dock_bar.context_menu_requested.connect(
-            lambda pt: self._build_context_menu(include_show_hide=False).exec(pt)
-        )
+        self._dock_bar.context_menu_requested.connect(self._show_popup_menu)
         self._dock_bar.close_requested.connect(self._on_close_button)
-        self._dock_bar.drag_finished.connect(
-            lambda: QTimer.singleShot(30, self._capture_dock_backdrop) if self._effective_pseudo_mode() else None
-        )
 
         # CRT Power-on Boot Sequence Overlay + Inline Fuzzy Command Palette (/) + Help Overlay (?)
         self._boot_overlay = _CrtBootOverlay(self._palette, self)
@@ -850,8 +841,6 @@ class RigbayWindow(QWidget):
             self._cfg.x = nx
             self._cfg.y = ny
             self._cfg.save()
-        if self._effective_pseudo_mode():
-            QTimer.singleShot(30, self._capture_desktop_backdrop)
 
     def _apply_magnetic_snap(self, pt: QPoint) -> QPoint:
         if not self._cfg.magnetic_snap:
@@ -935,6 +924,8 @@ class RigbayWindow(QWidget):
                 ("act:auto_profile", "Toggle Workload Auto-Profile Switching", "auto profile game dcc llm"),
                 ("act:aura", "Toggle Reactive Telemetry Aura", "aura glow beam thermal"),
                 ("act:tray", "Toggle System Tray Icon", "tray icon systray minimize"),
+                ("act:trans_off", "Transparency → Off (100% Solid Opaque)", "transparency off solid opaque disable"),
+                ("act:trans_glass", "Transparency → Glass (Per-Pixel Translucent)", "transparency glass translucent on enable"),
                 ("act:bg_choose", "Background Image → Choose Image File…", "background wallpaper image terminator backdrop"),
                 ("act:bg_clear", "Background Image → Clear Custom Image", "background clear remove image"),
                 ("act:bg_blur", "Background Image → Toggle Soft Readability Blur", "background blur readability noise"),
@@ -1002,6 +993,12 @@ class RigbayWindow(QWidget):
             self.toggle_reactive_aura()
         elif cid == "act:tray":
             self.toggle_tray()
+        elif cid == "act:trans_off":
+            self.set_opacity_mode("off")
+        elif cid == "act:trans_glass":
+            self.set_opacity_mode("glass")
+            if self._cfg.opacity >= 0.99:
+                self.set_opacity(0.78)
         elif cid == "act:bg_choose":
             self.choose_background_image()
         elif cid == "act:bg_clear":
@@ -1048,8 +1045,6 @@ class RigbayWindow(QWidget):
             self.hide()
             self._dock_bar.show()
             self._dock_bar.raise_()
-            if self._effective_pseudo_mode():
-                QTimer.singleShot(60, self._capture_dock_backdrop)
             if self._cfg.animations and not self._anim_timer.isActive():
                 self._last_anim_ts = time.monotonic()
                 self._anim_timer.start()
@@ -1066,46 +1061,8 @@ class RigbayWindow(QWidget):
     def toggle_dock_edge(self) -> None:
         self._cfg.dock_edge = "bottom" if self._cfg.dock_edge == "top" else "top"
         self._dock_bar.set_edge(self._cfg.dock_edge)
-        if self._effective_pseudo_mode() and self._dock_bar.isVisible():
-            QTimer.singleShot(40, self._capture_dock_backdrop)
         self._cfg.save()
         self._rebuild_tray_menu()
-
-    def _capture_dock_backdrop(self) -> None:
-        """Capture exact physical X11 pixels beneath EdgeDockBar for Pseudo-Glass mode."""
-        if not self._effective_pseudo_mode():
-            self._dock_bar.set_pseudo_bg(None)
-            return
-        if self._capturing_backdrop or not self._dock_bar.isVisible():
-            return
-        if os.environ.get("QT_QPA_PLATFORM", "").lower() in ("offscreen", "minimal"):
-            return
-        try:
-            wid = int(self._dock_bar.winId())
-        except Exception:
-            wid = 0
-        phys = get_physical_window_rect(wid) if wid else None
-        if phys is None:
-            return
-        px, py, pw, ph = phys
-        pmap = grab_root_wallpaper_patch(px, py, pw, ph)
-        if pmap is not None and not pmap.isNull():
-            self._dock_bar.set_pseudo_bg(pmap)
-            return
-        self._capturing_backdrop = True
-        saved = self._dock_bar.pos()
-        try:
-            self._dock_bar.hide()
-            for _ in range(4):
-                QApplication.processEvents()
-                time.sleep(0.02)
-            img = grab_x11_root_region(px, py, pw, ph)
-            if img is not None and not img.isNull():
-                self._dock_bar.set_pseudo_bg(img.convertToFormat(QImage.Format.Format_ARGB32))
-        finally:
-            self._dock_bar.move(saved)
-            self._dock_bar.show()
-            self._capturing_backdrop = False
 
     def _restore_and_focus_module(self, module_id: str) -> None:
         self.set_dock_mode(False)
@@ -1138,7 +1095,7 @@ class RigbayWindow(QWidget):
         if "palette" in spec:
             self._cfg.palette = str(spec["palette"])
         self._palette = get_theme(self._cfg.palette, self._cfg.accent_override, self._cfg.design)
-        if "opacity" in spec:
+        if "opacity" in spec and self._cfg.opacity_mode != "off":
             self._cfg.opacity = max(0.25, min(1.0, float(spec["opacity"])))
         if "window_mode" in spec and spec["window_mode"] in ("top", "float", "desktop"):
             self._cfg.window_mode = str(spec["window_mode"])
@@ -1190,29 +1147,27 @@ class RigbayWindow(QWidget):
             self._cfg.save()
             self._rebuild_tray_menu()
 
-    # ---------------- Real Transparency + Pseudo-Glass Snapshot Fallback ----------------
+    # ---------------- Clean Transparency Engine (Off / Glass / Window) ----------------
 
-    def _effective_pseudo_mode(self) -> bool:
-        if is_wayland_platform():
-            return False
-        if self._cfg.opacity_mode == "pseudo":
-            return True
-        if self._cfg.opacity_mode == "auto" and self._x11_diag is not None and self._x11_diag.is_x11:
-            return not self._x11_diag.compositor_active
-        return False
+    def _is_solid_mode(self) -> bool:
+        return self._cfg.opacity_mode == "off" or self._cfg.opacity >= 0.99
+
+    def _shell_alpha(self) -> float:
+        if self._is_solid_mode():
+            return 1.0
+        if self._cfg.opacity_mode == "window":
+            return 0.96
+        # Glass mode: smooth usable translucent range (0.22 at 25% -> 0.95 at 98%)
+        return max(0.22, min(0.95, 0.08 + self._cfg.opacity * 0.87))
 
     def _apply_transparency(self) -> None:
         op = self._cfg.opacity
         mode = self._cfg.opacity_mode
         wl = is_wayland_platform()
-        if wl:
-            win_op = op if mode == "window" else 1.0
-        elif self._effective_pseudo_mode():
+        if self._is_solid_mode():
             win_op = 1.0
         elif mode == "window":
             win_op = op
-        elif mode in ("auto", "both"):
-            win_op = max(0.30, min(1.0, 0.25 + 0.75 * op))
         else:
             win_op = 1.0
 
@@ -1224,85 +1179,17 @@ class RigbayWindow(QWidget):
                 wid = 0
             if wid:
                 set_x11_window_opacity(wid, win_op)
+                if self._is_solid_mode():
+                    set_kwin_blur(wid, False)
+                elif self._cfg.kwin_blur:
+                    set_kwin_blur(wid, True, self.width(), self.height())
 
         self._dock_bar.set_opacity(self._shell_alpha(), win_op)
-        self._opacity_bar.set_value(op)
+        self._opacity_bar.set_value(1.0 if mode == "off" else op)
         self._update_footer()
         self.update()
 
-    def _capture_desktop_backdrop(self) -> None:
-        """
-        Capture exact physical X11 pixels directly beneath Rigbay for Pseudo-Glass mode
-        (works pixel-perfectly across HiDPI & multi-monitor KDE X11 even with compositing OFF!).
-        """
-        if not self._effective_pseudo_mode():
-            self._pseudo_bg = None
-            self._pseudo_bg_rev += 1
-            return
-        if self._capturing_backdrop or not self.isVisible() or self.width() <= 0 or self.height() <= 0:
-            return
-        if os.environ.get("QT_QPA_PLATFORM", "").lower() in ("offscreen", "minimal"):
-            return
-
-        try:
-            wid = int(self.winId())
-        except Exception:
-            wid = 0
-        phys = get_physical_window_rect(wid) if wid else None
-        if phys is not None:
-            px, py, pw, ph = phys
-            # 1) Try zero-flicker _XROOTPMAP_ID first
-            pmap_img = grab_root_wallpaper_patch(px, py, pw, ph)
-            if pmap_img is not None and not pmap_img.isNull():
-                self._pseudo_bg = pmap_img
-                self._pseudo_bg_rev += 1
-                self.update()
-                return
-
-            # 2) Direct physical XGetImage on root while briefly hidden (pump events so Xorg unmaps
-            #    Rigbay AND underlying windows process their Expose repaint before grabbing!)
-            self._capturing_backdrop = True
-            saved_pos = self.pos()
-            try:
-                self.hide()
-                for _ in range(5):
-                    QApplication.processEvents()
-                    time.sleep(0.025)
-                img = grab_x11_root_region(px, py, pw, ph)
-                if img is not None and not img.isNull():
-                    self._pseudo_bg = img.convertToFormat(QImage.Format.Format_ARGB32)
-                    self._pseudo_bg_rev += 1
-            finally:
-                self.move(saved_pos)
-                self.show()
-                self._capturing_backdrop = False
-                self._update_footer()
-                self.update()
-            return
-
-        # Non-X11 fallback
-        fg = self.frameGeometry()
-        scr = self.screen() or QApplication.primaryScreen()
-        if scr is None:
-            return
-        self._capturing_backdrop = True
-        try:
-            self.hide()
-            QApplication.processEvents()
-            time.sleep(0.03)
-            pm = scr.grabWindow(0, fg.x(), fg.y(), fg.width(), fg.height())
-            if not pm.isNull():
-                self._pseudo_bg = pm.toImage().convertToFormat(QImage.Format.Format_ARGB32)
-                self._pseudo_bg_rev += 1
-        finally:
-            self.show()
-            self._capturing_backdrop = False
-            self._update_footer()
-            self.update()
-
     def _probe_x11_state(self) -> None:
-        if self._capturing_backdrop:
-            return
         if is_wayland_platform():
             self._x11_diag = inspect_x11_window(0)
             self._apply_transparency()
@@ -1313,17 +1200,13 @@ class RigbayWindow(QWidget):
             wid = 0
         self._x11_diag = inspect_x11_window(wid)
         self._apply_transparency()
-        if wid and self._cfg.kwin_blur:
+        if wid and self._cfg.kwin_blur and not self._is_solid_mode():
             set_kwin_blur(wid, True, self.width(), self.height())
-        if self._effective_pseudo_mode() and self._pseudo_bg is None:
-            QTimer.singleShot(80, self._capture_desktop_backdrop)
 
     def _resume_kwin_action(self) -> None:
         ok, msg = resume_kwin_compositor()
         self._probe_x11_state()
         if ok:
-            self._pseudo_bg = None
-            self._pseudo_bg_rev += 1
             self.update()
         QMessageBox.information(self, "KWin Compositor", msg)
 
@@ -1335,7 +1218,7 @@ class RigbayWindow(QWidget):
             msg = (
                 f"Session: Native Wayland ({plat} · WAYLAND_DISPLAY={os.environ.get('WAYLAND_DISPLAY', '')})\n"
                 f"Compositor: ALWAYS ACTIVE (32-bit ARGB native glass)\n"
-                f"Opacity: {int(round(self._cfg.opacity * 100))}% (Mode: {self._cfg.opacity_mode})\n\n"
+                f"Mode: {self._cfg.opacity_mode.upper()} · Opacity: {int(round(self._cfg.opacity * 100))}%\n\n"
                 "KDE Plasma Wayland Tip:\n"
                 "Wayland restricts apps from forcing global position or Always-on-Top.\n"
                 "To pin Rigbay permanently, add a 1-time KWin Window Rule:\n"
@@ -1346,7 +1229,7 @@ class RigbayWindow(QWidget):
         elif d is None or not d.is_x11:
             msg = (
                 f"Platform: {plat}\n"
-                f"Opacity: {int(round(self._cfg.opacity * 100))}% (Mode: {self._cfg.opacity_mode})\n"
+                f"Mode: {self._cfg.opacity_mode.upper()} · Opacity: {int(round(self._cfg.opacity * 100))}%\n"
                 f"windowOpacity(): {self.windowOpacity():.2f}"
             )
         else:
@@ -1354,33 +1237,36 @@ class RigbayWindow(QWidget):
                 f"DISPLAY: {d.display} (Qt platform: {plat})\n"
                 f"X11 Compositor (_NET_WM_CM_S0): {'ACTIVE' if d.compositor_active else 'OFF / SUSPENDED'}\n"
                 f"Window Depth: {d.window_depth}-bit ({'32-bit ARGB OK' if d.window_depth == 32 else 'Opaque'})\n"
-                f"_NET_WM_WINDOW_OPACITY: {f'{d.opacity_atom_pct:.1f}%' if d.opacity_atom_pct is not None else '100%'}\n"
-                f"Active Mode: {self._cfg.opacity_mode} -> {'Snapshot Pseudo-Glass' if self._effective_pseudo_mode() else 'Live Composited'}\n\n"
+                f"Active Mode: {self._cfg.opacity_mode.upper()} · Opacity: {int(round(self._cfg.opacity * 100))}%\n\n"
                 f"{d.note}"
             )
         QMessageBox.information(self, "Display & Transparency Diagnostics", msg)
-
-    def _shell_alpha(self) -> float:
-        if self._cfg.opacity_mode == "window" and not self._effective_pseudo_mode():
-            return 0.94
-        return max(0.18, min(0.95, self._cfg.opacity * 0.68))
 
     def adjust_opacity(self, delta: float) -> None:
         self.set_opacity(self._cfg.opacity + delta)
 
     def set_opacity(self, val: float) -> None:
-        self._cfg.opacity = max(0.25, min(1.0, round(val, 2)))
+        clamped = max(0.25, min(1.0, round(val, 2)))
+        self._cfg.opacity = clamped
+        if clamped < 0.99 and self._cfg.opacity_mode == "off":
+            self._cfg.opacity_mode = "glass"
         self._apply_transparency()
         self._cfg.save()
         self._rebuild_tray_menu()
 
     def set_opacity_mode(self, mode: str) -> None:
+        if mode in ("auto", "both", "pseudo"):
+            mode = "glass"
+        elif mode in ("solid", "none"):
+            mode = "off"
+        if mode not in ("glass", "window", "off"):
+            return
         self._cfg.opacity_mode = mode
-        if mode != "pseudo":
-            self._pseudo_bg = None
+        if mode == "off":
+            self._cfg.opacity = 1.0
+        elif self._cfg.opacity >= 0.99:
+            self._cfg.opacity = 0.78
         self._apply_transparency()
-        if self._effective_pseudo_mode():
-            QTimer.singleShot(40, self._capture_desktop_backdrop)
         self._cfg.save()
         self._rebuild_tray_menu()
 
@@ -1511,13 +1397,24 @@ class RigbayWindow(QWidget):
 
     def _apply_window_flags(self) -> None:
         was_visible = self.isVisible()
+        saved_pos = self.pos()
         flags = _flags_for_mode(self._cfg.window_mode, self._ghost_mode)
         self.setWindowFlags(flags)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        if not is_wayland_platform():
+            self.move(saved_pos)
         self._dock_bar.set_window_flags_clean(flags, keep_visible=self._dock_bar.isVisible())
         if was_visible and not self._cfg.dock_mode:
             self.show()
+            if self._cfg.window_mode == "top":
+                self.raise_()
+        if not self._timer.isActive():
+            self._timer.start(self._cfg.refresh_ms)
+        if self._cfg.animations and (self.isVisible() or self._dock_bar.isVisible()) and not self._anim_timer.isActive():
+            self._last_anim_ts = time.monotonic()
+            self._anim_timer.start()
+        self._invalidate_shell_cache()
         self._apply_transparency()
         QTimer.singleShot(60, self._probe_x11_state)
 
@@ -1583,7 +1480,12 @@ class RigbayWindow(QWidget):
         tray = QSystemTrayIcon(_make_tray_icon(self._palette), self)
         tray.setToolTip("Rigbay — Modular System HUD")
         tray.activated.connect(self._on_tray_activated)
+        # Keep ONE persistent QMenu for KDE Plasma QDBusMenuExporter stability!
+        tray_menu = QMenu(self)
+        tray_menu.aboutToShow.connect(self._rebuild_tray_menu)
+        tray.setContextMenu(tray_menu)
         self._tray = tray
+        self._tray_menu = tray_menu
         self._rebuild_tray_menu()
         tray.show()
 
@@ -1596,6 +1498,11 @@ class RigbayWindow(QWidget):
             self._tray_retry_count = 0
             self._setup_tray()
         else:
+            # Never leave user trapped in click-through Ghost Mode without a tray icon!
+            if self._ghost_mode:
+                self._ghost_mode = False
+                self._sync_mode_buttons()
+                self._apply_window_flags()
             if self._tray is not None:
                 self._tray.hide()
                 if self._tray_menu is not None:
@@ -1610,15 +1517,10 @@ class RigbayWindow(QWidget):
         self._cfg.save()
 
     def _rebuild_tray_menu(self) -> None:
-        if self._tray is None:
+        if self._tray is None or self._tray_menu is None:
             return
-        old_menu = self._tray_menu
-        new_menu = self._build_context_menu(include_show_hide=True)
-        self._tray_menu = new_menu
-        self._tray.setContextMenu(new_menu)
+        self._populate_context_menu(self._tray_menu, include_show_hide=True)
         self._tray.setIcon(_make_tray_icon(self._palette))
-        if old_menu is not None:
-            old_menu.deleteLater()
 
     @staticmethod
     def _format_tray_tooltip(
@@ -1653,13 +1555,14 @@ class RigbayWindow(QWidget):
                 active_w.show()
                 active_w.raise_()
                 active_w.activateWindow()
+            self._rebuild_tray_menu()
         elif reason == QSystemTrayIcon.ActivationReason.MiddleClick:
             self.toggle_dock_mode()
 
     # ---------------- 30 FPS Shared Animation Engine ----------------
 
     def _on_anim_frame(self) -> None:
-        if not self._cfg.animations or self._capturing_backdrop:
+        if not self._cfg.animations:
             return
         if not self.isVisible() and not self._dock_bar.isVisible():
             return
@@ -1707,29 +1610,30 @@ class RigbayWindow(QWidget):
         self.update()
 
     def hideEvent(self, event) -> None:  # noqa: N802
-        if not self._capturing_backdrop and not self._dock_bar.isVisible():
+        if not self._dock_bar.isVisible():
             self._anim_timer.stop()
         super().hideEvent(event)
 
     def showEvent(self, event) -> None:  # noqa: N802
-        if not self._capturing_backdrop:
-            self._last_anim_ts = time.monotonic()
-            if self._cfg.animations and not self._anim_timer.isActive():
-                self._anim_timer.start()
-            # Trigger subtle 380ms CRT power-on beam sequence once on initial launch for CRT designs
-            if (
-                not self._boot_played
-                and self._cfg.boot_animation
-                and self._cfg.animations
-                and self._design.id in ("romulus", "fallout", "nerv")
-                and os.environ.get("QT_QPA_PLATFORM", "").lower() not in ("offscreen", "minimal")
-            ):
-                self._boot_played = True
-                self._boot_overlay.start(self._palette)
-            else:
-                self._boot_played = True
-            QTimer.singleShot(60, self._probe_x11_state)
-            QTimer.singleShot(280, self._probe_x11_state)
+        self._last_anim_ts = time.monotonic()
+        if not self._timer.isActive():
+            self._timer.start(self._cfg.refresh_ms)
+        if self._cfg.animations and not self._anim_timer.isActive():
+            self._anim_timer.start()
+        # Trigger subtle 380ms CRT power-on beam sequence once on initial launch for CRT designs
+        if (
+            not self._boot_played
+            and self._cfg.boot_animation
+            and self._cfg.animations
+            and self._design.id in ("romulus", "fallout", "nerv")
+            and os.environ.get("QT_QPA_PLATFORM", "").lower() not in ("offscreen", "minimal")
+        ):
+            self._boot_played = True
+            self._boot_overlay.start(self._palette)
+        else:
+            self._boot_played = True
+        QTimer.singleShot(60, self._probe_x11_state)
+        QTimer.singleShot(280, self._probe_x11_state)
         super().showEvent(event)
 
     # ---------------- Actions ----------------
@@ -1753,12 +1657,15 @@ class RigbayWindow(QWidget):
         self._rebuild_tray_menu()
 
     def toggle_ghost_mode(self) -> None:
+        if not self._ghost_mode and (self._tray is None or not self._tray.isVisible() or is_wayland_platform()):
+            return
         self._ghost_mode = not self._ghost_mode
         if self._ghost_mode and self._cfg.window_mode != "top":
             self._cfg.window_mode = "top"
         self._sync_mode_buttons()
         self._apply_window_flags()
         self._rebuild_tray_menu()
+        self.tick()
 
     def toggle_kwin_blur(self) -> None:
         self._cfg.kwin_blur = not self._cfg.kwin_blur
@@ -1798,29 +1705,31 @@ class RigbayWindow(QWidget):
         self._btn_mode.style().polish(self._btn_mode)
         self._btn_lock.setChecked(self._cfg.locked)
         self._btn_lock.setText("LCK" if self._cfg.locked else "MOV")
-        self._foot_right.setText("LOCKED · RMB" if self._cfg.locked else "drag · RMB menu")
+        if self._ghost_mode:
+            self._foot_right.setText("GHOST · TRAY TO EXIT")
+        else:
+            self._foot_right.setText("LOCKED · RMB" if self._cfg.locked else "drag · RMB menu")
 
     def _transparency_advice(self) -> tuple[str, str, str]:
         """Return (recommended_mode, human_status_banner, compact_footer_tag)."""
+        if self._is_solid_mode():
+            return (
+                "glass" if (is_wayland_platform() or (self._x11_diag and self._x11_diag.compositor_active)) else "off",
+                "Status: 100% Solid Opaque (Transparency Off)",
+                " · SOLID",
+            )
         if is_wayland_platform():
-            return "auto", "Status: Wayland Native Glass Active (Optimal)", " · WAYLAND"
+            return "glass", "Status: Wayland Native Glass Active (Optimal)", " · WAYLAND"
         if self._x11_diag is not None and self._x11_diag.is_x11:
             if not self._x11_diag.compositor_active:
-                if self._effective_pseudo_mode():
-                    tag = " · PSEUDO-GLASS" if self._pseudo_bg is not None else " · PSEUDO"
-                    return (
-                        "auto",
-                        "⚠ X11 Compositor OFF — Auto using Pseudo-Glass (enable KDE Compositor or Wayland for live glass)",
-                        tag,
-                    )
                 return (
-                    "auto",
-                    "⚠ X11 Compositor OFF — mode needs compositor (switch to Auto, enable KDE Compositor, or use Wayland)",
+                    "off",
+                    "⚠ X11 Compositor OFF — choose Mode: Off (Solid), or enable KDE Compositor / Wayland for Glass",
                     " · NO COMPOSITOR",
                 )
             if self._x11_diag.window_depth == 32:
-                return "auto", "Status: X11 32-bit Compositor Active (Optimal)", " · ARGB32"
-        return "auto", "Status: Auto Transparency Engine", ""
+                return "glass", "Status: X11 32-bit Compositor Active (Optimal)", " · ARGB32"
+        return "glass", "Status: Translucent Glass Mode", ""
 
     # ---------------- Terminator-style Custom Background Image & Subtle Backdrops ----------------
 
@@ -1978,8 +1887,9 @@ class RigbayWindow(QWidget):
     def _update_footer(self) -> None:
         _, _, cm_tag = self._transparency_advice()
         bg_tag = " · IMG" if self._cfg.background_image else (f" · {self._cfg.background_preset.upper()}" if self._cfg.background_preset != "none" else "")
+        pct = 100 if self._is_solid_mode() else int(round(self._cfg.opacity * 100))
         self._foot_left.setText(
-            f"{self._design.name.upper()} · {int(round(self._cfg.opacity * 100))}%{cm_tag}{bg_tag}"
+            f"{self._design.name.upper()} · {pct}%{cm_tag}{bg_tag}"
         )
 
     # ---------------- Telemetry Tick ----------------
@@ -2045,15 +1955,6 @@ class RigbayWindow(QWidget):
                 if base["dock_mode"] != self._cfg.dock_mode:
                     self.set_dock_mode(base["dock_mode"])
         else:
-            if self._auto_saved_baseline is None:
-                self._auto_saved_baseline = {
-                    "design": self._cfg.design,
-                    "palette": self._cfg.palette,
-                    "view": self._cfg.active_view,
-                    "opacity": self._cfg.opacity,
-                    "window_mode": self._cfg.window_mode,
-                    "dock_mode": self._cfg.dock_mode,
-                }
             target_map = {
                 "GAME": self._cfg.auto_profile_game,
                 "DCC": self._cfg.auto_profile_dcc,
@@ -2061,7 +1962,20 @@ class RigbayWindow(QWidget):
             }
             prof = target_map.get(workload, "")
             if prof:
-                self.apply_profile(prof, animate=False)
+                prev_baseline = self._auto_saved_baseline
+                if prev_baseline is None:
+                    cand_baseline = {
+                        "design": self._cfg.design,
+                        "palette": self._cfg.palette,
+                        "view": self._cfg.active_view,
+                        "opacity": self._cfg.opacity,
+                        "window_mode": self._cfg.window_mode,
+                        "dock_mode": self._cfg.dock_mode,
+                    }
+                else:
+                    cand_baseline = prev_baseline
+                if self.apply_profile(prof, animate=False):
+                    self._auto_saved_baseline = cand_baseline
 
     def _pick_llm_gpu_index(self, gpus, llm_snap: LlmMetrics | None) -> int:
         if not gpus or llm_snap is None or not llm_snap.active:
@@ -2185,7 +2099,9 @@ class RigbayWindow(QWidget):
 
     def _build_static_shell_pixmap(self) -> QPixmap:
         w, h = max(2, self.width()), max(2, self.height())
-        pm = QPixmap(w, h)
+        dpr = max(1.0, float(self.devicePixelRatioF()))
+        pm = QPixmap(int(round(w * dpr)), int(round(h * dpr)))
+        pm.setDevicePixelRatio(dpr)
         pm.fill(Qt.GlobalColor.transparent)
         p = QPainter(pm)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -2219,7 +2135,7 @@ class RigbayWindow(QWidget):
             clip.addRect(r)
         p.setClipPath(clip)
 
-        # 1) Optional custom background image (Terminator-style) or Pseudo-Glass desktop snapshot
+        # 1) Optional custom background image (Terminator-style)
         bg_img = self._get_loaded_bg_image()
         if bg_img is not None:
             iw, ih = max(1, int(r.width())), max(1, int(r.height()))
@@ -2258,18 +2174,18 @@ class RigbayWindow(QWidget):
                     p.drawImage(QPointF(dx, dy), scaled)
                 else:
                     p.drawImage(r, scaled)
-        elif self._pseudo_bg is not None and not self._pseudo_bg.isNull():
-            p.drawImage(r, self._pseudo_bg)
 
-        # 2) Translucent shell tint (when custom image is set, use background_darkness readability scrim)
+        # 2) Shell fill: 100% solid in off/100% mode, readability scrim over custom image, or clean glass
         bg = QColor(pal.bg_shell)
         if bg_img is not None:
             scrim_a = self._cfg.background_darkness
             if is_light_palette(pal):
                 scrim_a = max(0.76, scrim_a)
             bg.setAlphaF(scrim_a)
+        elif self._is_solid_mode():
+            bg.setAlphaF(1.0)
         else:
-            shell_a = min(0.95, self._shell_alpha() + 0.18) if is_light_palette(pal) else self._shell_alpha()
+            shell_a = min(0.96, self._shell_alpha() + 0.14) if is_light_palette(pal) else self._shell_alpha()
             bg.setAlphaF(shell_a)
         p.fillRect(r, bg)
 
@@ -2478,15 +2394,16 @@ class RigbayWindow(QWidget):
 
         pal = self._palette
         des = self._design
+        dpr = round(max(1.0, float(self.devicePixelRatioF())), 2)
         key = (
             self.width(),
             self.height(),
+            dpr,
             des.id,
             pal.id,
             self._cfg.accent_override,
             round(self._shell_alpha(), 3),
             self._scanlines_enabled(),
-            self._pseudo_bg_rev,
             self._cfg.background_image,
             self._cfg.background_preset,
             self._cfg.background_mode,
@@ -2497,9 +2414,10 @@ class RigbayWindow(QWidget):
             self._shell_cache_pm = self._build_static_shell_pixmap()
             self._shell_cache_key = key
 
-        # Single blit of cached static shell (zero scanline/dot-grid loops at 30 FPS!)
+        # HiDPI-exact single blit of cached static shell (zero scanline/dot-grid loops at 30 FPS!)
         er = event.rect()
-        p.drawPixmap(er, self._shell_cache_pm, er)
+        p.setClipRect(er)
+        p.drawPixmap(0, 0, self._shell_cache_pm)
 
         r = QRectF(self.rect()).adjusted(1.0, 1.0, -1.0, -1.0)
         # Dynamic reactive thermal aura (only when hot)
@@ -2557,12 +2475,11 @@ class RigbayWindow(QWidget):
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
         if self._drag_offset is not None:
             self._drag_offset = None
-            pos = self.pos()
-            self._cfg.x = pos.x()
-            self._cfg.y = pos.y()
-            self._cfg.save()
-            if self._effective_pseudo_mode():
-                QTimer.singleShot(30, self._capture_desktop_backdrop)
+            if not is_wayland_platform():
+                pos = self.pos()
+                self._cfg.x = pos.x()
+                self._cfg.y = pos.y()
+                self._cfg.save()
         super().mouseReleaseEvent(event)
 
     def resizeEvent(self, event) -> None:  # noqa: N802
@@ -2571,8 +2488,8 @@ class RigbayWindow(QWidget):
         self._cfg.height = self.height()
         if self._boot_overlay.isVisible():
             self._boot_overlay.setGeometry(self.rect())
-        if self.isVisible() and not self._capturing_backdrop:
-            if self._cfg.kwin_blur and not is_wayland_platform():
+        if self.isVisible():
+            if self._cfg.kwin_blur and not is_wayland_platform() and not self._is_solid_mode():
                 try:
                     set_kwin_blur(int(self.winId()), True, self.width(), self.height())
                 except Exception:
@@ -2580,16 +2497,33 @@ class RigbayWindow(QWidget):
 
     # ---------------- Clean, Human-Friendly Context Menu ----------------
 
+    def _show_popup_menu(self, global_pos: QPoint) -> None:
+        menu = self._build_context_menu(include_show_hide=False)
+        menu.exec(global_pos)
+        menu.deleteLater()
+
     def _build_context_menu(self, include_show_hide: bool = False) -> QMenu:
         menu = QMenu(self)
+        self._populate_context_menu(menu, include_show_hide=include_show_hide)
+        return menu
+
+    def _populate_context_menu(self, menu: QMenu, include_show_hide: bool = False) -> None:
+        menu.clear()
         menu.setStyleSheet(build_stylesheet(self._palette, self._design))
 
         if include_show_hide:
             active_w = self._dock_bar if self._cfg.dock_mode else self
             act_vis = QAction("Hide Rigbay" if active_w.isVisible() else "Show Rigbay", menu)
-            act_vis.triggered.connect(
-                lambda: active_w.hide() if active_w.isVisible() else (active_w.show(), active_w.raise_())
-            )
+
+            def _toggle_vis() -> None:
+                if active_w.isVisible():
+                    active_w.hide()
+                else:
+                    active_w.show()
+                    active_w.raise_()
+                self._rebuild_tray_menu()
+
+            act_vis.triggered.connect(_toggle_vis)
             menu.addAction(act_vis)
             menu.addSeparator()
 
@@ -2721,14 +2655,14 @@ class RigbayWindow(QWidget):
         act_lock.setChecked(self._cfg.locked)
         act_lock.triggered.connect(self.toggle_lock)
         wmenu.addAction(act_lock)
-        if self._tray is not None:
-            act_ghost = QAction("Click-Through Ghost Mode", wmenu)
+        if self._tray is not None and not is_wayland_platform():
+            act_ghost = QAction("Click-Through Ghost Mode (X11)", wmenu)
             act_ghost.setCheckable(True)
             act_ghost.setChecked(self._ghost_mode)
             act_ghost.triggered.connect(self.toggle_ghost_mode)
             wmenu.addAction(act_ghost)
 
-        # 6) Transparency & Background (Smart Advisor + Terminator-style Background Image!)
+        # 6) Transparency & Background (3 Clean Modes + Terminator-style Background Image!)
         tmenu = menu.addMenu("Transparency & Background")
         rec_mode, status_banner, _ = self._transparency_advice()
         act_status = QAction(status_banner, tmenu)
@@ -2736,23 +2670,27 @@ class RigbayWindow(QWidget):
         tmenu.addAction(act_status)
         tmenu.addSeparator()
 
-        for pct in (35, 50, 65, 72, 85, 100):
-            act = QAction(f"{pct}% Opacity", tmenu)
+        for pct in (35, 50, 65, 78, 90, 100):
+            plbl = "100% Solid (Transparency Off)" if pct == 100 else f"{pct}% Opacity"
+            act = QAction(plbl, tmenu)
             act.setCheckable(True)
-            act.setChecked(abs(self._cfg.opacity - pct / 100.0) < 0.04)
-            act.triggered.connect(lambda _c, v=pct / 100.0: self.set_opacity(v))
+            is_cur = (pct == 100 and self._is_solid_mode()) or (
+                pct < 100 and not self._is_solid_mode() and abs(self._cfg.opacity - pct / 100.0) < 0.04
+            )
+            act.setChecked(is_cur)
+            act.triggered.connect(
+                lambda _c, v=pct / 100.0, solid=(pct == 100): (
+                    self.set_opacity_mode("off") if solid else self.set_opacity(v)
+                )
+            )
             tmenu.addAction(act)
         tmenu.addSeparator()
 
-        mode_specs = [
-            ("auto", "Mode: Auto (Best for Current Session)"),
-            ("both", "Mode: Glass + Compositor"),
-            ("glass", "Mode: Per-Pixel Glass Only"),
-            ("window", "Mode: Full Window Opacity"),
-        ]
-        if not is_wayland_platform():
-            mode_specs.append(("pseudo", "Mode: Snapshot Pseudo-Glass (No Compositor)"))
-        for mkey, mlbl in mode_specs:
+        for mkey, mlbl in (
+            ("off", "Mode: Off (100% Solid — No Compositor Needed)"),
+            ("glass", "Mode: Glass (Per-Pixel Translucent)"),
+            ("window", "Mode: Window (Full Window Fade)"),
+        ):
             lbl = f"{mlbl}  ★ Recommended" if mkey == rec_mode else mlbl
             act = QAction(lbl, tmenu)
             act.setCheckable(True)
@@ -2816,7 +2754,6 @@ class RigbayWindow(QWidget):
 
         tmenu.addSeparator()
         if not is_wayland_platform():
-            tmenu.addAction("Refresh Desktop Backdrop (Pseudo-Glass)", self._capture_desktop_backdrop)
             tmenu.addAction("Resume KDE KWin Compositor", self._resume_kwin_action)
             act_blur = QAction("KWin Frosted Blur (X11)", tmenu)
             act_blur.setCheckable(True)
@@ -2883,12 +2820,12 @@ class RigbayWindow(QWidget):
         menu.addAction("Keybindings & Help (?)", self.toggle_help_overlay)
         menu.addSeparator()
         menu.addAction("Quit Rigbay", self.quit_app)
-        return menu
 
     def _on_close_button(self) -> None:
         if self._tray is not None and self._tray.isVisible():
             self.hide()
             self._dock_bar.hide()
+            self._rebuild_tray_menu()
         else:
             self.quit_app()
 
@@ -2905,6 +2842,7 @@ class RigbayWindow(QWidget):
         self._gpu_col.close()
 
     def quit_app(self) -> None:
+        self._quitting = True
         if not is_wayland_platform():
             pos = self.pos()
             self._cfg.x = pos.x()
@@ -2918,5 +2856,12 @@ class RigbayWindow(QWidget):
             app.quit()
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        # Never kill telemetry workers if window is simply closing/hiding to system tray!
+        if self._tray is not None and self._tray.isVisible() and not self._quitting:
+            event.ignore()
+            self.hide()
+            self._dock_bar.hide()
+            self._rebuild_tray_menu()
+            return
         self._shutdown_workers()
         super().closeEvent(event)

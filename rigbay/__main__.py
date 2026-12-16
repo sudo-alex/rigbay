@@ -31,12 +31,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--peaks", action="store_true", help="Show the Session Benchmark Peak-Hold strip on launch")
     p.add_argument("--dock-edge", choices=["top", "bottom"], help="Edge Dock Bar snap edge (top or bottom)")
     p.add_argument("--mode", choices=["top", "float", "desktop"], help="Window position mode")
-    p.add_argument("--opacity", type=float, help="Transparency level (0.25..1.0)")
+    p.add_argument("--opacity", type=float, help="Transparency level (0.25..1.0; 1.0 = solid)")
     p.add_argument(
         "--opacity-mode",
-        choices=["auto", "both", "glass", "window", "pseudo"],
-        help="Transparency engine (default: auto)",
+        choices=["glass", "window", "off"],
+        help="Transparency mode: glass (default), window, or off (100%% solid)",
     )
+    p.add_argument("--opaque", "--solid", dest="opaque", action="store_true", help="Disable transparency (100%% solid opaque window)")
     p.add_argument("--llm-endpoint", help="Explicit local LLM metrics base URL (e.g. http://127.0.0.1:8001)")
     p.add_argument("--refresh-ms", type=int, help="Telemetry polling interval in milliseconds")
     p.add_argument("--no-animations", action="store_true", help="Disable 30 FPS smooth animations")
@@ -101,6 +102,9 @@ def main(argv: list[str] | None = None) -> int:
         cfg.opacity = args.opacity
     if args.opacity_mode:
         cfg.opacity_mode = args.opacity_mode
+    if args.opaque:
+        cfg.opacity_mode = "off"
+        cfg.opacity = 1.0
     if args.llm_endpoint:
         cfg.llm_endpoint = args.llm_endpoint
     if args.refresh_ms is not None:
@@ -154,6 +158,7 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
             QLocalServer.removeServer(sock_name)
             ipc_server = QLocalServer(app)
+            ipc_server.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
             if not ipc_server.listen(sock_name):
                 ipc_server = None
         except Exception:

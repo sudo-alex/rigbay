@@ -370,7 +370,7 @@ def run_verify(live: bool, out_dir: Path, opacity: float = 0.55) -> int:
         boot_animation=False,
         theme="romulus-crt",
         opacity=opacity,
-        opacity_mode="both",
+        opacity_mode="glass",
         window_mode="top",
         _ephemeral=True,
     )
@@ -423,27 +423,20 @@ def run_verify(live: bool, out_dir: Path, opacity: float = 0.55) -> int:
     after_2 = first_sec.is_expanded
     click_collapse_ok = (after_1 != was_exp) and (after_2 == was_exp)
 
-    # Test all transparency modes including pseudo-glass snapshot fallback!
-    modes = ["both", "glass", "window"] if (not live or is_wl) else ["both", "glass", "window", "pseudo"]
+    # Test all 3 clean transparency modes: off (100% solid), glass, window
+    modes = ["off", "glass", "window"]
     results: list[ModeResult] = []
     sheet_panels: list[tuple[str, QImage]] = []
     primary_saved = False
 
     for mode in modes:
         win.set_opacity_mode(mode)
-        win.set_opacity(opacity)
+        win.set_opacity(1.0 if mode == "off" else opacity)
         if backdrop_win is not None:
             backdrop_win.setGeometry(gx, gy, gw, gh)
             backdrop_win.raise_()
         win.setGeometry(gx, gy, gw, gh)
         win.raise_()
-        for _ in range(10):
-            app.processEvents()
-            time.sleep(0.025)
-        if mode == "pseudo" and live:
-            win._capture_desktop_backdrop()
-            win.setGeometry(gx, gy, gw, gh)
-            win.raise_()
         for _ in range(10):
             app.processEvents()
             time.sleep(0.025)
@@ -460,8 +453,8 @@ def run_verify(live: bool, out_dir: Path, opacity: float = 0.55) -> int:
             qt_grab.setDevicePixelRatio(1.0)
         internal_alpha = _measure_internal_bg_alpha(qt_grab)
 
-        win_op_expected = opacity if mode == "window" else (max(0.30, 0.25 + 0.75 * opacity) if mode == "both" else 1.0)
-        sim_img = qt_grab if (mode == "pseudo" and live) else _composite_reference(backdrop_img, qt_grab, win_op_expected)
+        win_op_expected = opacity if mode == "window" else 1.0
+        sim_img = _composite_reference(backdrop_img, qt_grab, win_op_expected)
 
         if live:
             raw_live = grab_x11_root_region(cpx, cpy, cpw, cph) or _capture_live_screen_region(
@@ -477,20 +470,28 @@ def run_verify(live: bool, out_dir: Path, opacity: float = 0.55) -> int:
         bleed = _measure_checkerboard_bleed(live_img)
         mae, heat = _image_mae_and_heatmap(sim_img, live_img)
 
-        passed = bleed >= 12.0
-        if passed:
-            reason = f"PASS: real backdrop bleed={bleed:.1f}% (MAE vs ref={mae})"
-        elif live and diag.is_x11 and not diag.compositor_active:
-            reason = "FAIL: X11 compositor is INACTIVE (_NET_WM_CM_S0 has no owner — press Alt+Shift+F12 in KDE or uncheck 'Allow apps to block compositing')"
-        elif live and diag.is_x11 and diag.window_depth != 32 and mode == "glass":
-            reason = f"FAIL: X11 assigned {diag.window_depth}-bit opaque visual instead of 32-bit ARGB"
+        if mode == "off":
+            passed = internal_alpha >= 250.0 and bleed <= 2.0
+            reason = (
+                f"PASS: 100% solid opaque (alpha={internal_alpha:.0f}, bleed={bleed:.1f}%)"
+                if passed
+                else f"FAIL: expected solid opaque in off mode (alpha={internal_alpha:.0f}, bleed={bleed:.1f}%)"
+            )
         else:
-            reason = f"FAIL: backdrop bleed={bleed:.1f}% (<12% threshold); check compositor / KWin window rules"
+            passed = bleed >= 12.0
+            if passed:
+                reason = f"PASS: real backdrop bleed={bleed:.1f}% (MAE vs ref={mae})"
+            elif live and diag.is_x11 and not diag.compositor_active:
+                reason = "INFO: X11 compositor is OFF — Glass/Window require KDE Compositor or Wayland (use Mode: Off for solid)"
+            elif live and diag.is_x11 and diag.window_depth != 32 and mode == "glass":
+                reason = f"FAIL: X11 assigned {diag.window_depth}-bit opaque visual instead of 32-bit ARGB"
+            else:
+                reason = f"FAIL: backdrop bleed={bleed:.1f}% (<12% threshold); check compositor / KWin window rules"
 
         results.append(
             ModeResult(
                 mode=mode,
-                opacity_requested=opacity,
+                opacity_requested=1.0 if mode == "off" else opacity,
                 internal_alpha_avg=internal_alpha,
                 live_bleed_pct=bleed,
                 sim_vs_live_mae=mae,
@@ -502,7 +503,7 @@ def run_verify(live: bool, out_dir: Path, opacity: float = 0.55) -> int:
             )
         )
 
-        if not primary_saved or (mode == "pseudo" and passed and not any(r.passed for r in results[:-1])):
+        if not primary_saved or (mode == "glass" and passed):
             primary_saved = True
             sim_img.save(str(out_dir / ("live_reference.png" if live else "offline_reference.png")))
             live_img.save(str(out_dir / ("live_capture.png" if live else "offline_capture.png")))

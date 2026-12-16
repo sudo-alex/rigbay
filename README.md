@@ -34,7 +34,7 @@ Most Linux system monitors are either terminal TUIs (`btop`, `nvtop`), heavy Ele
 - **htop Per-Core Bars & 256-Core Heatmap (`HTOP | HEAT | EQ`)**: Single-read `/proc/stat` `USR / SYS / IOWait` per-core stacked bars (1/2/4/8 columns) + ultra-dense 2D `HEAT` tile grid with CCD/NUMA group spacing and hover inspection (`C095 94% (U78 S12 W4)`).
 - **Slim 42px Edge Dock Bar (`B`) & Composite Profiles**: Collapse the full HUD into a sleek horizontal top/bottom ticker bar with clickable telemetry pills, or switch Design + Palette + View + Opacity + Mode in one click.
 - **Collapsible Modules & Custom Views (`1–5`)**: Click any section header to collapse/expand, save your own layouts, inspect disk hotspots & read-only `RECLAIM` space cleanup commands (old Ubuntu/Debian kernels, APT/Pip/UV caches, DCC caches), and browse installed packages (`APT`, `Snap`, `Flatpak`, `RPM`, `Pacman`, `pip`, `Cargo`, `npm`).
-- **Native Wayland + X11 Transparency & Custom Backdrops**: True 32-bit ARGB translucent glass and compositor drag (`startSystemMove`) on Wayland, automatic real-pixel **Pseudo-Glass** fallback when X11 compositing is disabled, a **Smart Transparency Advisor** marking the best mode for your live session, plus optional **Terminator-style custom background images** (`--bg-image`) with soft readability blur, darkness scrim, and subtle built-in architectural textures (`--bg-preset`).
+- **Native Wayland + X11 Transparency & Custom Backdrops**: Three clean modes — **Off (`100%` Solid)**, **Glass** (32-bit ARGB per-pixel translucency), and **Window** (whole-window fade) — with a **Smart Transparency Advisor** marking the best mode for your live session, plus optional **Terminator-style custom background images** (`--bg-image`) with soft readability blur, darkness scrim, and subtle built-in architectural textures (`--bg-preset`).
 
 ---
 
@@ -114,6 +114,7 @@ rigbay --profile "LLM OPS"               # Romulus CRT · Multi-GPU VRAM + Live 
 rigbay --bar                             # Slim 42px Edge Dock Bar
 rigbay --cpu-view heat                   # High-core 2D CPU heatmap (scales to 256+ threads)
 rigbay --peaks                           # Show Session Benchmark Peak-Hold strip
+rigbay --opaque                          # 100% solid opaque mode (zero compositing needed)
 rigbay --bg-image ~/Pictures/art.png     # Custom backdrop with soft readability blur & tint
 rigbay --bg-preset hexmesh               # Subtle low-noise procedural backdrop texture
 rigbay --llm-endpoint http://127.0.0.1:8000
@@ -149,7 +150,8 @@ Rigbay runs natively on **Wayland** (`qt6-wayland`) and **X11** across KDE Plasm
 - **Persistent Always-on-Top & Position on KDE Wayland**: Because Wayland does not allow applications to force Always-on-Top or global `(x, y)` coordinates programmatically, add a 1-time KWin Window Rule (**System Settings → Window Management → Window Rules → Add New**):
   - Match `Window class` = `rigbay` (or `Window title` = `Rigbay`)
   - Enable **Keep above other windows** (`Force` → `Yes`) and **Position** (`Remember`)
-- **X11 Fallback**: If a fullscreen game or Unreal Editor suspends KWin X11 compositing, Rigbay automatically switches to real-pixel **Pseudo-Glass** transparency.
+- **X11 Without Compositor**: If X11 compositing is disabled or blocked by a fullscreen game/Unreal Editor, choose **Transparency → Mode: Off (100% Solid)** (or pass `--opaque`) for a crisp, zero-flicker opaque HUD, or pair it with a custom background image / subtle procedural texture.
+- **Safe Config Upgrades**: Rigbay versions `~/.config/rigbay/config.json` (`config_version`), automatically saves safety backups (`config.v1.bak.json`, `config.corrupt-*.bak`) before schema migrations or corrupt-file recovery, and uses PID-isolated atomic writes.
 
 ---
 

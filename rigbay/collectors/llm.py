@@ -10,6 +10,7 @@ import re
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 
@@ -224,8 +225,13 @@ class LlmCollector:
             return LlmMetrics(**self._latest.__dict__)
 
     def _http_get(self, url: str, timeout: float = 0.35) -> tuple[int, str]:
+        parsed_u = urllib.parse.urlparse(url)
+        if parsed_u.scheme not in ("http", "https") or not parsed_u.hostname:
+            return 0, ""
         headers = {"Accept": "text/plain, application/json"}
-        if self._api_key:
+        # Only attach Bearer API key to loopback or the user's explicit endpoint host
+        explicit_host = urllib.parse.urlparse(self._explicit_endpoint).hostname if self._explicit_endpoint else None
+        if self._api_key and (parsed_u.hostname in ("127.0.0.1", "localhost", "::1") or parsed_u.hostname == explicit_host):
             headers["Authorization"] = f"Bearer {self._api_key}"
         req = urllib.request.Request(url, headers=headers, method="GET")
         try:

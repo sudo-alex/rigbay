@@ -112,7 +112,7 @@ def parse_proc_net_tcp(text: str, ipv6: bool = False) -> list[tuple[int, str]]:
         except ValueError:
             continue
         if ipv6:
-            addr = "::1" if ip_hex.endswith("01000000") else "::"
+            addr = "::1" if ip_hex.upper() == "00000000000000000000000001000000" else "::"
         else:
             addr = _decode_ipv4_hex(ip_hex)
         out.append((port, addr))

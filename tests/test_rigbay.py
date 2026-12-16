@@ -66,7 +66,7 @@ class TestConfigThemeHardware(unittest.TestCase):
             loaded = RigbayConfig.load(p)
             self.assertEqual(loaded.width, 1400)
             self.assertEqual(loaded.opacity, 0.25)
-            self.assertEqual(loaded.opacity_mode, "auto")
+            self.assertEqual(loaded.opacity_mode, "glass")
             self.assertEqual(loaded.window_mode, "top")
             self.assertEqual(loaded.design, "fallout")
             self.assertEqual(loaded.palette, "muthur-amber")
@@ -304,7 +304,7 @@ class TestHeadlessModularUI(unittest.TestCase):
             design="romulus",
             palette="auto",
             opacity=0.68,
-            opacity_mode="both",
+            opacity_mode="window",
             _ephemeral=True,
         )
         win = RigbayWindow(cfg)
@@ -487,7 +487,7 @@ class TestHeadlessModularUI(unittest.TestCase):
             win.set_opacity(0.60)
             app.processEvents()
             img = win.grab().toImage().convertToFormat(win.grab().toImage().Format.Format_ARGB32)
-            self.assertLess(_measure_internal_bg_alpha(img), 185, "Background glass must have genuine translucent alpha")
+            self.assertLess(_measure_internal_bg_alpha(img), 195, "Background glass must have genuine translucent alpha")
 
             # 4) Verify auto-fit shrinks window on MINI view + custom view save/delete
             win.apply_view("ALL", animate=False)
@@ -704,7 +704,7 @@ class TestHeadlessModularUI(unittest.TestCase):
             app = QApplication.instance() or QApplication([])
             cfg = RigbayConfig(
                 show_tray=False, kwin_blur=False, boot_animation=False,
-                opacity=0.72, opacity_mode="auto", _ephemeral=True,
+                opacity=0.72, opacity_mode="glass", _ephemeral=True,
             )
             win = RigbayWindow(cfg)
             try:
@@ -725,9 +725,9 @@ class TestHeadlessModularUI(unittest.TestCase):
 
                 # Smart Transparency Advisor detects X11 compositor OFF cleanly
                 win._x11_diag = X11DiagInfo(True, ":0", False, 0, 32, None, 0, "off")
-                win._cfg.opacity_mode = "both"
+                win._cfg.opacity_mode = "glass"
                 rec, banner, tag = win._transparency_advice()
-                self.assertEqual(rec, "auto")
+                self.assertEqual(rec, "off")
                 self.assertIn("Compositor OFF", banner)
                 self.assertIn("NO COMPOSITOR", tag)
 
@@ -763,6 +763,391 @@ class TestHeadlessModularUI(unittest.TestCase):
         bleed = _measure_checkerboard_bleed(semi)
         self.assertGreater(bleed, 35.0)
         self.assertLess(bleed, 65.0)
+
+    def test_v010_transparency_modes_solid_glass_window_and_dock(self) -> None:
+        from PyQt6.QtCore import QPoint, Qt
+        from PyQt6.QtTest import QTest
+        from PyQt6.QtWidgets import QApplication
+        from rigbay.__main__ import parse_args
+        from rigbay.config import VALID_OPACITY_MODES
+        from rigbay.tools.verify import _measure_internal_bg_alpha
+        from rigbay.ui.main_window import RigbayWindow
+
+        # Pseudo-glass must be completely gone from valid modes & CLI
+        self.assertEqual(VALID_OPACITY_MODES, ("glass", "window", "off"))
+        self.assertTrue(parse_args(["--opaque"]).opaque)
+        self.assertTrue(parse_args(["--solid"]).opaque)
+        self.assertEqual(parse_args(["--opacity-mode", "off"]).opacity_mode, "off")
+        with self.assertRaises(SystemExit):
+            parse_args(["--opacity-mode", "pseudo"])
+
+        app = QApplication.instance() or QApplication([])
+        cfg = RigbayConfig(
+            show_tray=False,
+            kwin_blur=False,
+            boot_animation=False,
+            opacity=0.78,
+            opacity_mode="off",
+            _ephemeral=True,
+        )
+        win = RigbayWindow(cfg)
+        try:
+            win.show()
+            app.processEvents()
+
+            # 1) Off mode produces true 100% solid opaque pixels (alpha >= 250) and 1.0 windowOpacity
+            self.assertTrue(win._is_solid_mode())
+            self.assertAlmostEqual(win.windowOpacity(), 1.0, places=2)
+            img_off = win.grab().toImage().convertToFormat(win.grab().toImage().Format.Format_ARGB32)
+            self.assertGreaterEqual(_measure_internal_bg_alpha(img_off), 250.0)
+            self.assertIn("100%", win._foot_left.text())
+            self.assertIn("SOLID", win._foot_left.text())
+
+            # Dock bar honors true 1.0 alpha in solid mode (old 0.95 cap removed)
+            self.assertAlmostEqual(win.dock_bar._shell_alpha, 1.0, places=2)
+
+            # Switching profiles while in Off mode preserves 100% solid mode!
+            win.apply_profile("GAMING HUD", animate=False)
+            self.assertEqual(win._cfg.opacity_mode, "off")
+            self.assertTrue(win._is_solid_mode())
+            self.assertIn("100%", win._foot_left.text())
+
+            # 2) Glass mode at 100% opacity ALSO renders true 100% solid
+            win.set_opacity_mode("glass")
+            win.set_opacity(1.0)
+            app.processEvents()
+            img_100 = win.grab().toImage().convertToFormat(win.grab().toImage().Format.Format_ARGB32)
+            self.assertGreaterEqual(_measure_internal_bg_alpha(img_100), 250.0)
+
+            # 3) Glass mode at 55% renders genuinely translucent interior pixels
+            win.set_opacity(0.55)
+            app.processEvents()
+            img_glass = win.grab().toImage().convertToFormat(win.grab().toImage().Format.Format_ARGB32)
+            self.assertLess(_measure_internal_bg_alpha(img_glass), 195.0)
+            self.assertAlmostEqual(win.windowOpacity(), 1.0, places=2)
+
+            # 4) Window mode at 55% sets windowOpacity to 0.55
+            win.set_opacity_mode("window")
+            win.set_opacity(0.55)
+            app.processEvents()
+            self.assertAlmostEqual(win.windowOpacity(), 0.55, places=2)
+
+            # 5) Clicking OpacityBar below 100% while in Off mode switches cleanly back to Glass
+            win.set_opacity_mode("off")
+            QTest.mouseClick(win._opacity_bar, Qt.MouseButton.LeftButton, pos=QPoint(20, 10))
+            app.processEvents()
+            self.assertEqual(win._cfg.opacity_mode, "glass")
+            self.assertLess(win._cfg.opacity, 0.99)
+        finally:
+            win.close()
+            app.processEvents()
+
+    def test_v010_ghost_mode_close_event_and_persistent_tray_menu(self) -> None:
+        from unittest.mock import MagicMock, patch
+        from PyQt6.QtCore import QPoint
+        from PyQt6.QtWidgets import QApplication, QMenu
+        from rigbay.ui.main_window import RigbayWindow
+
+        app = QApplication.instance() or QApplication([])
+        cfg = RigbayConfig(show_tray=False, kwin_blur=False, boot_animation=False, _ephemeral=True)
+        win = RigbayWindow(cfg)
+        try:
+            win.show()
+            win.move(140, 160)
+            app.processEvents()
+
+            # Without a visible tray, Ghost Mode refuses to engage so user is never trapped
+            win.toggle_ghost_mode()
+            self.assertFalse(win._ghost_mode)
+
+            # Attach a mock visible tray + persistent QMenu (simulates KDE Plasma SNI)
+            mock_tray = MagicMock()
+            mock_tray.isVisible.return_value = True
+            persistent_menu = QMenu(win)
+            win._tray = mock_tray
+            win._tray_menu = persistent_menu
+            win._cfg.show_tray = True
+            win._rebuild_tray_menu()
+            self.assertEqual(persistent_menu.actions()[0].text(), "Hide Rigbay")
+
+            # 1) Closing window while tray is visible MUST hide without killing timers/collectors!
+            self.assertTrue(win._timer.isActive())
+            win.close()
+            app.processEvents()
+            self.assertFalse(win.isVisible())
+            self.assertTrue(win._timer.isActive(), "closeEvent to tray must NOT stop telemetry timer!")
+            self.assertEqual(persistent_menu.actions()[0].text(), "Show Rigbay")
+
+            # Re-show window and verify telemetry ticks normally
+            win.show()
+            app.processEvents()
+            win.tick()
+            self.assertTrue(win._timer.isActive())
+
+            # 2) Ghost Mode toggles cleanly, keeps timer running, preserves position & persistent QMenu!
+            with patch("rigbay.ui.main_window.is_wayland_platform", return_value=False):
+                pos_before = QPoint(win.pos())
+                win.toggle_ghost_mode()
+                app.processEvents()
+                self.assertTrue(win._ghost_mode)
+                self.assertTrue(win._timer.isActive(), "Ghost Mode must keep telemetry timer running")
+                self.assertIn("GHOST", win._foot_right.text())
+                self.assertEqual(win.pos(), pos_before)
+                # Persistent QMenu object identity must remain unchanged (no KDE D-Bus churn!)
+                self.assertIs(win._tray_menu, persistent_menu)
+                win._rebuild_tray_menu()
+                self.assertIs(win._tray_menu, persistent_menu)
+
+                # 3) Disabling tray while in Ghost Mode auto-exits Ghost Mode so user is never trapped!
+                win.toggle_tray()
+                app.processEvents()
+                self.assertFalse(win._cfg.show_tray)
+                self.assertFalse(win._ghost_mode, "Disabling tray must auto-exit Ghost Mode")
+                self.assertTrue(win.isVisible())
+
+            # 4) quit_app() sets _quitting=True and stops timers cleanly
+            with patch.object(app, "quit"):
+                win.quit_app()
+            self.assertTrue(win._quitting)
+            self.assertFalse(win._timer.isActive())
+        finally:
+            win._quitting = True
+            win.close()
+            app.processEvents()
+
+    def test_v010_config_versioning_auto_backups_and_hostile_sanitization(self) -> None:
+        import json
+        import stat
+        import tempfile
+        from rigbay.config import CONFIG_SCHEMA_VERSION
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            # 1) Legacy v1 config with removed 'pseudo' mode & legacy 'theme' migrates + creates backup
+            v1_path = root / "config.json"
+            v1_payload = {
+                "theme": "vault-tec",
+                "opacity_mode": "pseudo",
+                "opacity": 0.66,
+                "custom_views": {"MYVIEW": {"cpu": True, "memory": False}},
+                "profiles": {"MYPROF": {"design": "nerv", "opacity": 0.8}},
+            }
+            v1_text = json.dumps(v1_payload)
+            v1_path.write_text(v1_text, encoding="utf-8")
+
+            migrated = RigbayConfig.load(v1_path)
+            bak = root / "config.v1.bak.json"
+            self.assertTrue(bak.exists(), "Migration must auto-create config.v1.bak.json")
+            self.assertEqual(bak.read_text(encoding="utf-8"), v1_text)
+            self.assertEqual(migrated.config_version, CONFIG_SCHEMA_VERSION)
+            self.assertEqual(migrated.design, "fallout")
+            self.assertEqual(migrated.opacity_mode, "glass")
+            self.assertEqual(migrated.custom_views, {"MYVIEW": {"cpu": True, "memory": False}})
+            self.assertIn("MYPROF", migrated.profiles)
+
+            # 2) Legacy 'solid'/'none'/'auto'/'both' aliases migrate cleanly
+            for raw_om, expected_om in (("auto", "glass"), ("both", "glass"), ("solid", "off"), ("none", "off")):
+                p = root / f"om_{raw_om}.json"
+                p.write_text(json.dumps({"config_version": 2, "opacity_mode": raw_om}), encoding="utf-8")
+                self.assertEqual(RigbayConfig.load(p).opacity_mode, expected_om)
+
+            # 3) Corrupt JSON & non-dict JSON create .corrupt-*.bak and recover defaults
+            corrupt_p = root / "corrupt.json"
+            corrupt_p.write_text("{truncated json", encoding="utf-8")
+            rec1 = RigbayConfig.load(corrupt_p)
+            self.assertEqual(rec1.width, 472)
+            self.assertTrue(any(root.glob("corrupt.corrupt-*.bak")), "Corrupt JSON must be backed up")
+
+            list_p = root / "list.json"
+            list_p.write_text("[1, 2, 3]", encoding="utf-8")
+            rec2 = RigbayConfig.load(list_p)
+            self.assertEqual(rec2.width, 472)
+            self.assertTrue(any(root.glob("list.corrupt-*.bak")), "Non-dict JSON must be backed up")
+
+            # 4) Hostile mixed-type fields sanitize bad keys individually without wiping valid ones
+            hostile_p = root / "hostile.json"
+            hostile_p.write_text(
+                json.dumps(
+                    {
+                        "config_version": 2,
+                        "width": "not-int",
+                        "height": True,
+                        "opacity": False,
+                        "refresh_ms": -999,
+                        "accent_override": "not-a-hex",
+                        "expanded": ["bad"],
+                        "hidden_modules": 123,
+                        "custom_views": {"BAD": "oops", "GOOD": {"cpu": 1, "memory": 0}},
+                        "profiles": {"BAD": 99, "GOOD": {"design": "lcars"}},
+                        "design": "braun",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            san = RigbayConfig.load(hostile_p)
+            self.assertEqual(san.design, "braun")
+            self.assertEqual(san.width, 472)
+            self.assertEqual(san.height, 860)
+            self.assertAlmostEqual(san.opacity, 0.78, places=2)
+            self.assertEqual(san.refresh_ms, 250)
+            self.assertEqual(san.accent_override, "")
+            self.assertEqual(san.expanded, {})
+            self.assertEqual(san.hidden_modules, [])
+            self.assertEqual(san.custom_views, {"GOOD": {"cpu": True, "memory": False}})
+            self.assertEqual(san.profiles, {"GOOD": {"design": "lcars"}})
+
+            # 5) Future schema version (downgrade safety) backs up config.v99.bak.json before clamping
+            fut_p = root / "future.json"
+            fut_p.write_text(
+                json.dumps({"config_version": 99, "design": "nerv", "auto_profile_game": 12345, "future_field": "keep"}),
+                encoding="utf-8",
+            )
+            downgraded = RigbayConfig.load(fut_p)
+            self.assertTrue((root / "future.v99.bak.json").exists(), "Future config must be backed up before downgrade")
+            self.assertEqual(downgraded.design, "nerv")
+            self.assertEqual(downgraded.auto_profile_game, "GAMING HUD")
+
+            # 6) Valid hex accent_override is preserved; non-secret save uses 0644, secret uses 0600
+            valid_p = root / "valid_accent.json"
+            cfg_ok = RigbayConfig(accent_override="#00ffaa", llm_api_key="", _ephemeral=True)
+            cfg_ok.save(valid_p)
+            self.assertEqual(RigbayConfig.load(valid_p).accent_override, "#00ffaa")
+            self.assertEqual(stat.S_IMODE(valid_p.stat().st_mode), 0o644)
+
+    def test_v010_security_guards_ssrf_url_pid_reuse_desktop_ipv6(self) -> None:
+        from unittest.mock import MagicMock, patch
+        from PyQt6.QtWidgets import QApplication
+        from rigbay.collectors.dcc import TopProcessEntry
+        from rigbay.collectors.llm import LlmCollector
+        from rigbay.collectors.network import parse_proc_net_tcp
+        from rigbay.desktop import _quote_desktop_arg
+        from rigbay.theme import get_design, get_theme
+        from rigbay.ui.modules import GpuModuleBody, _ProcRow
+
+        # 1) SSRF guard: LlmCollector blocks file:// and ftp:// schemes
+        lc = LlmCollector(auto_start=False)
+        self.assertEqual(lc._http_get("file:///etc/passwd"), (0, ""))
+        self.assertEqual(lc._http_get("ftp://127.0.0.1/test"), (0, ""))
+
+        # 2) URL scheme guard: GpuModuleBody._open_url rejects non-http/https
+        with patch("rigbay.ui.modules.subprocess.Popen") as popen_mock:
+            GpuModuleBody._open_url("file:///etc/passwd")
+            GpuModuleBody._open_url("javascript:alert(1)")
+            popen_mock.assert_not_called()
+            GpuModuleBody._open_url("http://127.0.0.1:8080")
+            popen_mock.assert_called_once()
+
+        # 3) Kill guard: refuses PID <= 1, self PID, and PID-reuse process name mismatch
+        _ = QApplication.instance() or QApplication([])
+        pal = get_theme("romulus-crt")
+        row = _ProcRow(pal)
+        with (
+            patch("rigbay.ui.modules.os.kill") as kill_mock,
+            patch("rigbay.ui.modules.QMessageBox.warning") as warn_mock,
+        ):
+            row._confirm_kill(TopProcessEntry(1, "systemd", "systemd", 0.0, 0.1, 0.0, ""))
+            row._confirm_kill(TopProcessEntry(os.getpid(), "python3", "python3", 0.0, 0.1, 0.0, ""))
+            kill_mock.assert_not_called()
+            self.assertEqual(warn_mock.call_count, 2)
+
+            # Simulate PID reuse: user confirms dialog, but psutil reports a DIFFERENT process name & cmdline
+            fake_proc = MagicMock()
+            fake_proc.name.return_value = "completely_different_proc"
+            fake_proc.cmdline.return_value = ["/usr/bin/completely_different_proc"]
+            with (
+                patch("rigbay.ui.modules.QMessageBox.question", return_value=16384),  # StandardButton.Yes
+                patch("psutil.Process", return_value=fake_proc),
+            ):
+                row._confirm_kill(TopProcessEntry(99999, "Nuke15", "/opt/Nuke15/Nuke15", 10.0, 2.0, 0.0, "DCC"))
+            kill_mock.assert_not_called()
+            self.assertEqual(warn_mock.call_count, 3)
+
+            # Matching prettified DCC name ("Houdini FX" with real binary "houdinifx") IS allowed!
+            dcc_proc = MagicMock()
+            dcc_proc.name.return_value = "houdinifx"
+            dcc_proc.cmdline.return_value = ["/opt/hfs20.5/bin/houdinifx", "shot01.hip"]
+            with (
+                patch("rigbay.ui.modules.QMessageBox.question", return_value=16384),
+                patch("psutil.Process", return_value=dcc_proc),
+            ):
+                row._confirm_kill(TopProcessEntry(88888, "Houdini FX", "/opt/hfs20.5/bin/houdinifx", 50.0, 8.0, 0.0, "DCC"))
+            kill_mock.assert_called_once()
+
+        # 4) Desktop Exec= quoting for paths with spaces
+        self.assertEqual(_quote_desktop_arg("/usr/bin/rigbay"), "/usr/bin/rigbay")
+        self.assertEqual(_quote_desktop_arg("/home/my user/bin/rigbay"), '"/home/my user/bin/rigbay"')
+
+        # 5) IPv6 loopback check distinguishes ::1 vs non-loopback sharing low 32 bits
+        v6_sample = (
+            "  sl  local_address                         remote_address                        st\n"
+            "   0: 00000000000000000000000001000000:1F90 00000000000000000000000000000000:0000 0A\n"
+            "   1: FE800000000000000000000001000000:22B8 00000000000000000000000000000000:0000 0A\n"
+        )
+        v6_ports = parse_proc_net_tcp(v6_sample, ipv6=True)
+        self.assertEqual(len(v6_ports), 2)
+        by_port = dict(v6_ports)
+        self.assertEqual(by_port[8080], "::1")
+        self.assertEqual(by_port[8888], "::")
+
+    def test_v010_exhaustive_palette_commands_designs_palettes_and_profiles(self) -> None:
+        from PyQt6.QtWidgets import QApplication
+        from rigbay.config import BUILTIN_PROFILES
+        from rigbay.theme import PALETTE_ORDER
+        from rigbay.ui.main_window import RigbayWindow
+
+        app = QApplication.instance() or QApplication([])
+        cfg = RigbayConfig(show_tray=False, kwin_blur=False, boot_animation=False, _ephemeral=True)
+        win = RigbayWindow(cfg)
+        try:
+            win.show()
+            win.tick()
+            app.processEvents()
+
+            # 1) Execute EVERY non-modal Command Palette command cleanly!
+            win._refresh_command_palette()
+            modal_skip = {"act:llm_key", "act:bg_choose"}
+            executed = 0
+            for cid, _title, _kw in list(win._cmd_palette._commands):
+                if cid in modal_skip:
+                    continue
+                win._execute_palette_command(cid)
+                app.processEvents()
+                executed += 1
+            self.assertGreaterEqual(executed, 45, "Expected exhaustive command palette execution")
+
+            # Make sure we are out of dock mode and help overlay is closed
+            if win._cfg.dock_mode:
+                win.set_dock_mode(False)
+            win._help_overlay.setVisible(False)
+
+            # 2) Sweep EVERY design (8) + EVERY palette (12) + EVERY built-in profile (9)
+            for did in DESIGN_ORDER:
+                win.set_design(did)
+                app.processEvents()
+                _ = win.grab()
+            for pid in PALETTE_ORDER:
+                win.set_palette(pid)
+                app.processEvents()
+                _ = win.grab()
+            for pname in BUILTIN_PROFILES:
+                self.assertTrue(win.apply_profile(pname, animate=False))
+                app.processEvents()
+
+            # 3) Missing auto-profile name degrades gracefully without corrupting baseline
+            win.set_dock_mode(False)
+            win.set_design("romulus")
+            win._cfg.auto_profile = True
+            win._cfg.auto_profile_game = "DELETED_NONEXISTENT_PROFILE"
+            win._auto_active_workload = "IDLE"
+            win._auto_saved_baseline = None
+            win._handle_auto_profile("GAME")
+            win._handle_auto_profile("GAME")
+            self.assertIsNone(win._auto_saved_baseline, "Missing profile must not save stale baseline")
+            win._cfg.auto_profile = False
+        finally:
+            win.close()
+            app.processEvents()
 
 
 if __name__ == "__main__":

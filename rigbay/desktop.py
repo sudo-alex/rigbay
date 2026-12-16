@@ -19,11 +19,19 @@ def _xdg_config_home() -> Path:
     return Path(val) if val else (Path.home() / ".config")
 
 
+def _quote_desktop_arg(arg: str) -> str:
+    """Quote a path for FreeDesktop Exec= if it contains spaces or reserved chars."""
+    if not any(ch in arg for ch in ' \t\n"\'\\$`<>~|&;()*?#'):
+        return arg
+    escaped = arg.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$").replace("`", "\\`")
+    return f'"{escaped}"'
+
+
 def _resolve_exec_cmd() -> str:
     found = shutil.which("rigbay")
     if found:
-        return found
-    return f"{sys.executable} -m rigbay"
+        return _quote_desktop_arg(found)
+    return f"{_quote_desktop_arg(sys.executable)} -m rigbay"
 
 
 def _desktop_entry_text(exec_cmd: str) -> str:

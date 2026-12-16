@@ -1,6 +1,6 @@
 """
 Direct X11 (libX11.so.6) helpers for Rigbay transparency, compositor detection,
-KWin blur, taskbar hints, and Conky-style _XROOTPMAP_ID pseudo-transparency.
+KWin blur, and read-only live verification screen capture.
 Zero external Python dependencies; safely no-ops on Wayland or offscreen platforms.
 """
 
@@ -533,113 +533,6 @@ def grab_x11_root_region(x: int, y: int, width: int, height: int) -> QImage | No
             ch,
             ctypes.c_ulong(0xFFFFFFFF),
             2,  # ZPixmap
-        )
-        if not ximg_ptr:
-            return None
-        try:
-            ximg = ximg_ptr.contents
-            if ximg.bits_per_pixel != 32 or not ximg.data:
-                return None
-            nbytes = ximg.bytes_per_line * ximg.height
-            buf = ctypes.string_at(ximg.data, nbytes)
-            img = QImage(buf, ximg.width, ximg.height, ximg.bytes_per_line, QImage.Format.Format_RGB32)
-            return img.copy()
-        finally:
-            x11.XDestroyImage(ximg_ptr)
-    except Exception:
-        return None
-    finally:
-        x11.XCloseDisplay(ctypes.c_void_p(dpy))
-
-
-def grab_root_wallpaper_patch(x: int, y: int, width: int, height: int) -> QImage | None:
-    """
-    Conky-style X11 root wallpaper patch capture via _XROOTPMAP_ID (zero flicker!).
-    Used for Pseudo-Glass mode or automatically when X11 compositing is disabled/blocked.
-    """
-    if width <= 0 or height <= 0:
-        return None
-    x11 = _load_x11()
-    if x11 is None:
-        return None
-    dpy = _open_display(x11)
-    if not dpy:
-        return None
-    try:
-        x11.XDefaultScreen.argtypes = [ctypes.c_void_p]
-        x11.XDefaultScreen.restype = ctypes.c_int
-        x11.XRootWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
-        x11.XRootWindow.restype = ctypes.c_ulong
-        x11.XGetGeometry.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_ulong,
-            ctypes.POINTER(ctypes.c_ulong),
-            ctypes.POINTER(ctypes.c_int),
-            ctypes.POINTER(ctypes.c_int),
-            ctypes.POINTER(ctypes.c_uint),
-            ctypes.POINTER(ctypes.c_uint),
-            ctypes.POINTER(ctypes.c_uint),
-            ctypes.POINTER(ctypes.c_uint),
-        ]
-        x11.XGetGeometry.restype = ctypes.c_int
-        x11.XGetImage.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_ulong,
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.c_uint,
-            ctypes.c_uint,
-            ctypes.c_ulong,
-            ctypes.c_int,
-        ]
-        x11.XGetImage.restype = ctypes.POINTER(_XImage)
-        x11.XDestroyImage.argtypes = [ctypes.POINTER(_XImage)]
-
-        scr = x11.XDefaultScreen(ctypes.c_void_p(dpy))
-        root = int(x11.XRootWindow(ctypes.c_void_p(dpy), scr))
-        pmap = (
-            _get_cardinal_prop(x11, dpy, root, b"_XROOTPMAP_ID")
-            or _get_cardinal_prop(x11, dpy, root, b"ESETROOT_PMAP_ID")
-            or 0
-        )
-        if not pmap:
-            return None
-
-        r_root = ctypes.c_ulong(0)
-        rx = ctypes.c_int(0)
-        ry = ctypes.c_int(0)
-        rw = ctypes.c_uint(0)
-        rh = ctypes.c_uint(0)
-        rbw = ctypes.c_uint(0)
-        rdepth = ctypes.c_uint(0)
-        if x11.XGetGeometry(
-            ctypes.c_void_p(dpy),
-            ctypes.c_ulong(pmap),
-            ctypes.byref(r_root),
-            ctypes.byref(rx),
-            ctypes.byref(ry),
-            ctypes.byref(rw),
-            ctypes.byref(rh),
-            ctypes.byref(rbw),
-            ctypes.byref(rdepth),
-        ) == 0:
-            return None
-
-        cx = max(0, min(int(rw.value) - 1, x))
-        cy = max(0, min(int(rh.value) - 1, y))
-        cw = max(1, min(width, int(rw.value) - cx))
-        ch = max(1, min(height, int(rh.value) - cy))
-
-        # ZPixmap = 2, AllPlanes = ~0UL
-        ximg_ptr = x11.XGetImage(
-            ctypes.c_void_p(dpy),
-            ctypes.c_ulong(pmap),
-            cx,
-            cy,
-            cw,
-            ch,
-            ctypes.c_ulong(0xFFFFFFFF),
-            2,
         )
         if not ximg_ptr:
             return None
