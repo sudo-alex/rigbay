@@ -188,12 +188,11 @@ def probe_hardware(
             for mid in all_ids
         }
 
-    # DCC preset (VFX/3D: GPUs + CPU + Memory/Swap + Storage IOPS + Top Processes & DCC)
-    if gpus or sys_snap.memory.total_gib >= 24.0:
-        presets["DCC"] = {
-            mid: (mid.startswith("gpu:") or mid in ("cpu", "memory", "storage", "processes"))
-            for mid in all_ids
-        }
+    # DCC preset (Workstation / VFX / 3D: GPUs if present + CPU + Memory/Swap + Storage IOPS + Top Processes & DCC)
+    presets["DCC"] = {
+        mid: (mid.startswith("gpu:") or mid in ("cpu", "memory", "storage", "processes"))
+        for mid in all_ids
+    }
 
     # GAME preset (primary GPU + CPU + Thermals)
     if gpus:
