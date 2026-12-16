@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "rigbay"
 dynamic = ["version"]
-description = "Conky-light, auto-generated multi-design Linux desktop HUD for GPUs, local LLMs, VFX/3D DCCs, and htop per-core telemetry."
+description = "Conky-light, auto-generated multi-design workstation HUD (Linux, Windows, macOS) for GPUs, local LLMs, VFX/3D DCCs, and htop per-core telemetry."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -19,6 +19,9 @@ dependencies = [
 ]
 keywords = [
     "linux",
+    "windows",
+    "macos",
+    "cross-platform",
     "hud",
     "conky",
     "system-monitor",
@@ -45,6 +48,8 @@ classifiers = [
     "Intended Audience :: End Users/Desktop",
     "Intended Audience :: System Administrators",
     "Operating System :: POSIX :: Linux",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: MacOS",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
@@ -65,6 +70,9 @@ Changelog = "https://github.com/sudo-alex/rigbay/blob/main/CHANGELOG.md"
 [project.scripts]
 rigbay = "rigbay.__main__:main"
 rigbay-verify = "rigbay.tools.verify:main"
+
+[project.gui-scripts]
+rigbayw = "rigbay.__main__:main"
 
 [tool.setuptools.dynamic]
 version = { attr = "rigbay.__version__" }

@@ -54,6 +54,13 @@ from ..collectors import (
 )
 from ..config import BUILTIN_PROFILES, RigbayConfig
 from ..hardware import HardwareProfile, ModuleSpec, probe_hardware
+from ..platform_os import (
+    IS_LINUX,
+    IS_MACOS,
+    IS_WINDOWS,
+    set_windows_click_through,
+    set_windows_dwm_blur,
+)
 from ..theme import (
     DESIGN_ORDER,
     PALETTE_ORDER,
@@ -1172,7 +1179,7 @@ class RigbayWindow(QWidget):
             win_op = 1.0
 
         self.setWindowOpacity(win_op)
-        if not wl:
+        if IS_LINUX and not wl:
             try:
                 wid = int(self.winId())
             except Exception:
@@ -1183,6 +1190,13 @@ class RigbayWindow(QWidget):
                     set_kwin_blur(wid, False)
                 elif self._cfg.kwin_blur:
                     set_kwin_blur(wid, True, self.width(), self.height())
+        elif IS_WINDOWS:
+            try:
+                wid = int(self.winId())
+            except Exception:
+                wid = 0
+            if wid:
+                set_windows_dwm_blur(wid, bool(self._cfg.kwin_blur and not self._is_solid_mode()))
 
         self._dock_bar.set_opacity(self._shell_alpha(), win_op)
         self._opacity_bar.set_value(1.0 if mode == "off" else op)
@@ -1190,8 +1204,8 @@ class RigbayWindow(QWidget):
         self.update()
 
     def _probe_x11_state(self) -> None:
-        if is_wayland_platform():
-            self._x11_diag = inspect_x11_window(0)
+        if not IS_LINUX or is_wayland_platform():
+            self._x11_diag = inspect_x11_window(0) if IS_LINUX else None
             self._apply_transparency()
             return
         try:
@@ -1214,7 +1228,22 @@ class RigbayWindow(QWidget):
         self._probe_x11_state()
         d = self._x11_diag
         plat = active_qt_platform()
-        if is_wayland_platform():
+        if IS_WINDOWS:
+            msg = (
+                f"Session: Native Windows DWM ({plat})\n"
+                f"Compositor: ALWAYS ACTIVE (32-bit ARGB native glass)\n"
+                f"Mode: {self._cfg.opacity_mode.upper()} · Opacity: {int(round(self._cfg.opacity * 100))}%\n"
+                f"DWM Acrylic Blur: {'ON' if self._cfg.kwin_blur else 'OFF'}\n"
+                f"windowOpacity(): {self.windowOpacity():.2f}"
+            )
+        elif IS_MACOS:
+            msg = (
+                f"Session: Native macOS Quartz / Cocoa ({plat})\n"
+                f"Compositor: ALWAYS ACTIVE (32-bit ARGB native glass)\n"
+                f"Mode: {self._cfg.opacity_mode.upper()} · Opacity: {int(round(self._cfg.opacity * 100))}%\n"
+                f"windowOpacity(): {self.windowOpacity():.2f}"
+            )
+        elif is_wayland_platform():
             msg = (
                 f"Session: Native Wayland ({plat} · WAYLAND_DISPLAY={os.environ.get('WAYLAND_DISPLAY', '')})\n"
                 f"Compositor: ALWAYS ACTIVE (32-bit ARGB native glass)\n"
@@ -1409,6 +1438,11 @@ class RigbayWindow(QWidget):
             self.show()
             if self._cfg.window_mode == "top":
                 self.raise_()
+        if IS_WINDOWS:
+            try:
+                set_windows_click_through(int(self.winId()), self._ghost_mode)
+            except Exception:
+                pass
         if not self._timer.isActive():
             self._timer.start(self._cfg.refresh_ms)
         if self._cfg.animations and (self.isVisible() or self._dock_bar.isVisible()) and not self._anim_timer.isActive():
@@ -1656,8 +1690,11 @@ class RigbayWindow(QWidget):
         self._cfg.save()
         self._rebuild_tray_menu()
 
+    def _ghost_supported(self) -> bool:
+        return (IS_LINUX and not is_wayland_platform()) or IS_WINDOWS
+
     def toggle_ghost_mode(self) -> None:
-        if not self._ghost_mode and (self._tray is None or not self._tray.isVisible() or is_wayland_platform()):
+        if not self._ghost_mode and (self._tray is None or not self._tray.isVisible() or not self._ghost_supported()):
             return
         self._ghost_mode = not self._ghost_mode
         if self._ghost_mode and self._cfg.window_mode != "top":
@@ -1669,10 +1706,16 @@ class RigbayWindow(QWidget):
 
     def toggle_kwin_blur(self) -> None:
         self._cfg.kwin_blur = not self._cfg.kwin_blur
-        if not is_wayland_platform():
+        if IS_LINUX and not is_wayland_platform():
             try:
                 wid = int(self.winId())
-                set_kwin_blur(wid, self._cfg.kwin_blur, self.width(), self.height())
+                set_kwin_blur(wid, self._cfg.kwin_blur and not self._is_solid_mode(), self.width(), self.height())
+            except Exception:
+                pass
+        elif IS_WINDOWS:
+            try:
+                wid = int(self.winId())
+                set_windows_dwm_blur(wid, self._cfg.kwin_blur and not self._is_solid_mode())
             except Exception:
                 pass
         self._cfg.save()
@@ -1712,12 +1755,17 @@ class RigbayWindow(QWidget):
 
     def _transparency_advice(self) -> tuple[str, str, str]:
         """Return (recommended_mode, human_status_banner, compact_footer_tag)."""
+        native_composited = IS_WINDOWS or IS_MACOS or is_wayland_platform()
         if self._is_solid_mode():
             return (
-                "glass" if (is_wayland_platform() or (self._x11_diag and self._x11_diag.compositor_active)) else "off",
+                "glass" if (native_composited or (self._x11_diag and self._x11_diag.compositor_active)) else "off",
                 "Status: 100% Solid Opaque (Transparency Off)",
                 " · SOLID",
             )
+        if IS_WINDOWS:
+            return "glass", "Status: Windows DWM Native Glass Active (Optimal)", " · DWM"
+        if IS_MACOS:
+            return "glass", "Status: macOS Quartz Native Glass Active (Optimal)", " · QUARTZ"
         if is_wayland_platform():
             return "glass", "Status: Wayland Native Glass Active (Optimal)", " · WAYLAND"
         if self._x11_diag is not None and self._x11_diag.is_x11:
@@ -2655,8 +2703,9 @@ class RigbayWindow(QWidget):
         act_lock.setChecked(self._cfg.locked)
         act_lock.triggered.connect(self.toggle_lock)
         wmenu.addAction(act_lock)
-        if self._tray is not None and not is_wayland_platform():
-            act_ghost = QAction("Click-Through Ghost Mode (X11)", wmenu)
+        if self._tray is not None and self._ghost_supported():
+            ghost_lbl = "Click-Through Ghost Mode (Windows)" if IS_WINDOWS else "Click-Through Ghost Mode (X11)"
+            act_ghost = QAction(ghost_lbl, wmenu)
             act_ghost.setCheckable(True)
             act_ghost.setChecked(self._ghost_mode)
             act_ghost.triggered.connect(self.toggle_ghost_mode)
@@ -2753,17 +2802,25 @@ class RigbayWindow(QWidget):
         bgmenu.addAction(act_bblur)
 
         tmenu.addSeparator()
-        if not is_wayland_platform():
+        if IS_LINUX and not is_wayland_platform():
             tmenu.addAction("Resume KDE KWin Compositor", self._resume_kwin_action)
             act_blur = QAction("KWin Frosted Blur (X11)", tmenu)
             act_blur.setCheckable(True)
             act_blur.setChecked(self._cfg.kwin_blur)
             act_blur.triggered.connect(self.toggle_kwin_blur)
             tmenu.addAction(act_blur)
-        tmenu.addAction(
-            "Wayland Diagnostics & KWin Rule Tip…" if is_wayland_platform() else "Live X11 Diagnostics…",
-            self.show_transparency_diagnostics,
+        elif IS_WINDOWS:
+            act_blur = QAction("Windows 11 DWM Acrylic Blur", tmenu)
+            act_blur.setCheckable(True)
+            act_blur.setChecked(self._cfg.kwin_blur)
+            act_blur.triggered.connect(self.toggle_kwin_blur)
+            tmenu.addAction(act_blur)
+        diag_lbl = (
+            "Wayland Diagnostics & KWin Rule Tip…"
+            if is_wayland_platform()
+            else ("Live X11 Diagnostics…" if IS_LINUX else "Display & Transparency Diagnostics…")
         )
+        tmenu.addAction(diag_lbl, self.show_transparency_diagnostics)
 
         # 7) Display & Speed
         smenu = menu.addMenu("Display & Speed")

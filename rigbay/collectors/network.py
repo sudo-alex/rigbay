@@ -1,13 +1,38 @@
-"""Zero-subprocess Linux network throughput (/proc/net/dev) & local services (/proc/net/tcp) collector."""
+"""Cross-platform network throughput & local services collector (/proc on Linux, psutil on Windows/macOS)."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
+import sys
 import time
 
+import psutil
 
-SKIP_IFACE_PREFIXES = ("lo", "docker", "veth", "br-", "virbr", "cni", "flannel", "cali", "kube")
+
+SKIP_IFACE_PREFIXES = (
+    "lo",
+    "docker",
+    "veth",
+    "br-",
+    "virbr",
+    "cni",
+    "flannel",
+    "cali",
+    "kube",
+    "utun",
+    "awdl",
+    "llw",
+    "anpi",
+    "gif",
+    "stf",
+    "bridge",
+    "loopback",
+    "isatap",
+    "teredo",
+    "vethernet (wsl)",
+    "pseudo-interface",
+)
 
 KNOWN_LOCAL_SERVICES: dict[int, tuple[str, str]] = {
     22: ("SSH", "SYS"),
@@ -57,7 +82,8 @@ class NetworkSnapshot:
 
 
 def _is_skipped_iface(name: str) -> bool:
-    return any(name == p or name.startswith(p) for p in SKIP_IFACE_PREFIXES)
+    low = name.lower()
+    return any(low == p or low.startswith(p) for p in SKIP_IFACE_PREFIXES)
 
 
 def parse_proc_net_dev(text: str) -> dict[str, tuple[int, int]]:
@@ -138,11 +164,22 @@ class NetworkCollector:
         self._prev_ts = time.monotonic()
 
     def _read_dev(self) -> dict[str, tuple[int, int]]:
+        if sys.platform.startswith("linux"):
+            try:
+                raw = Path("/proc/net/dev").read_text(encoding="utf-8", errors="ignore")
+                return parse_proc_net_dev(raw)
+            except OSError:
+                return {}
+        out: dict[str, tuple[int, int]] = {}
         try:
-            raw = Path("/proc/net/dev").read_text(encoding="utf-8", errors="ignore")
-        except OSError:
-            return {}
-        return parse_proc_net_dev(raw)
+            counters = psutil.net_io_counters(pernic=True) or {}
+            for name, c in counters.items():
+                if not name or _is_skipped_iface(name):
+                    continue
+                out[name] = (int(c.bytes_recv), int(c.bytes_sent))
+        except Exception:
+            pass
+        return out
 
     def _sample_services(self) -> list[ListeningService]:
         now = time.monotonic()
@@ -151,12 +188,20 @@ class NetworkCollector:
         self._last_svc_ts = now
 
         sockets: list[tuple[int, str]] = []
-        for path, is_v6 in (("/proc/net/tcp", False), ("/proc/net/tcp6", True)):
+        if sys.platform.startswith("linux"):
+            for path, is_v6 in (("/proc/net/tcp", False), ("/proc/net/tcp6", True)):
+                try:
+                    txt = Path(path).read_text(encoding="utf-8", errors="ignore")
+                    sockets.extend(parse_proc_net_tcp(txt, ipv6=is_v6))
+                except OSError:
+                    continue
+        else:
             try:
-                txt = Path(path).read_text(encoding="utf-8", errors="ignore")
-                sockets.extend(parse_proc_net_tcp(txt, ipv6=is_v6))
-            except OSError:
-                continue
+                for conn in psutil.net_connections(kind="tcp"):
+                    if conn.status == psutil.CONN_LISTEN and conn.laddr:
+                        sockets.append((int(conn.laddr.port), str(conn.laddr.ip or "0.0.0.0")))
+            except Exception:
+                pass
 
         by_port: dict[int, ListeningService] = {}
         for port, addr in sockets:
@@ -180,6 +225,13 @@ class NetworkCollector:
         tot_rx = 0.0
         tot_tx = 0.0
 
+        if_stats: dict = {}
+        if not sys.platform.startswith("linux"):
+            try:
+                if_stats = psutil.net_if_stats() or {}
+            except Exception:
+                if_stats = {}
+
         for name in sorted(cur.keys()):
             rx_b, tx_b = cur[name]
             prev = self._prev.get(name)
@@ -190,14 +242,20 @@ class NetworkCollector:
             rx_mbps = (rx_bs * 8.0) / 1_000_000.0
             tx_mbps = (tx_bs * 8.0) / 1_000_000.0
 
-            oper = _read_sys_str(f"/sys/class/net/{name}/operstate").lower()
-            is_up = oper in ("up", "unknown", "")
-            spd_s = _read_sys_str(f"/sys/class/net/{name}/speed")
             link_mbps: int | None = None
-            if spd_s.isdigit():
-                sp = int(spd_s)
-                if 0 < sp < 1_000_000:
-                    link_mbps = sp
+            if sys.platform.startswith("linux"):
+                oper = _read_sys_str(f"/sys/class/net/{name}/operstate").lower()
+                is_up = oper in ("up", "unknown", "")
+                spd_s = _read_sys_str(f"/sys/class/net/{name}/speed")
+                if spd_s.isdigit():
+                    sp = int(spd_s)
+                    if 0 < sp < 1_000_000:
+                        link_mbps = sp
+            else:
+                st = if_stats.get(name)
+                is_up = bool(st.isup) if st is not None else True
+                if st is not None and 0 < int(st.speed) < 1_000_000:
+                    link_mbps = int(st.speed)
 
             ifaces.append(
                 InterfaceMetrics(

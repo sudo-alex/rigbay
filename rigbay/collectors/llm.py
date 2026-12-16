@@ -107,25 +107,40 @@ def _extract_model_from_args(args: list[str]) -> str:
 
 
 def _discover_llm_ports_from_proc() -> list[tuple[int, str, str]]:
-    """Inspect /proc/<pid>/cmdline for local vllm / llama-server / llama-swap / ollama (port, engine, model_hint)."""
+    """Inspect local running processes for vllm / llama-server / llama-swap / ollama (port, engine, model_hint)."""
     found: list[tuple[int, str, str]] = []
     seen: set[int] = set()
-    proc_root = Path("/proc")
-    if not proc_root.exists():
-        return found
 
-    for entry in proc_root.iterdir():
-        if not entry.name.isdigit():
-            continue
+    arg_lists: list[list[str]] = []
+    proc_root = Path("/proc")
+    if proc_root.exists():
+        for entry in proc_root.iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                raw = (entry / "cmdline").read_bytes()
+            except OSError:
+                continue
+            if not raw:
+                continue
+            args = [a for a in raw.decode("utf-8", errors="ignore").split("\x00") if a]
+            if args:
+                arg_lists.append(args)
+    else:
         try:
-            raw = (entry / "cmdline").read_bytes()
-        except OSError:
-            continue
-        if not raw:
-            continue
-        args = [a for a in raw.decode("utf-8", errors="ignore").split("\x00") if a]
-        if not args:
-            continue
+            import psutil
+
+            for p in psutil.process_iter(["cmdline"]):
+                try:
+                    args = p.info.get("cmdline") or []
+                    if args:
+                        arg_lists.append([str(a) for a in args])
+                except Exception:
+                    continue
+        except Exception:
+            return found
+
+    for args in arg_lists:
         joined = " ".join(args).lower()
         engine = ""
         if "vllm" in joined and ("serve" in joined or "api_server" in joined or "enginecore" in joined):

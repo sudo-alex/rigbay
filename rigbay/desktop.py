@@ -1,9 +1,10 @@
-"""User desktop launcher, SVG icon, and autostart integration for pip/pipx/uv installs."""
+"""Cross-platform user desktop launcher, icon, and autostart integration (Linux, Windows, macOS)."""
 
 from __future__ import annotations
 
 import os
 from pathlib import Path
+import plistlib
 import shutil
 import subprocess
 import sys
@@ -51,11 +52,141 @@ def _desktop_entry_text(exec_cmd: str) -> str:
 
 
 def bundled_icon_path() -> Path:
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        cand = Path(meipass) / "rigbay" / "assets" / "rigbay.svg"
+        if cand.exists():
+            return cand
     return Path(__file__).resolve().parent / "assets" / "rigbay.svg"
 
 
+def _resolve_windows_launch() -> tuple[str, str]:
+    """Return (executable, arguments) for windowless launch on Windows."""
+    if getattr(sys, "frozen", False):
+        return sys.executable, ""
+    for name in ("rigbayw", "rigbayw.exe", "rigbay", "rigbay.exe"):
+        found = shutil.which(name)
+        if found:
+            return found, ""
+    py = Path(sys.executable)
+    pyw = py.with_name("pythonw.exe")
+    return str(pyw if pyw.exists() else py), "-m rigbay"
+
+
+def _install_windows(autostart: bool = False) -> list[Path]:
+    written: list[Path] = []
+    appdata = Path(os.environ.get("APPDATA") or (Path.home() / "AppData" / "Roaming"))
+    programs_dir = appdata / "Microsoft" / "Windows" / "Start Menu" / "Programs"
+    programs_dir.mkdir(parents=True, exist_ok=True)
+    lnk_path = programs_dir / "Rigbay.lnk"
+
+    exe, args = _resolve_windows_launch()
+    ps_lnk = str(lnk_path).replace("'", "''")
+    ps_exe = exe.replace("'", "''")
+    ps_args = args.replace("'", "''")
+    ps_script = (
+        "$ws = New-Object -ComObject WScript.Shell; "
+        f"$sc = $ws.CreateShortcut('{ps_lnk}'); "
+        f"$sc.TargetPath = '{ps_exe}'; "
+        f"$sc.Arguments = '{ps_args}'; "
+        "$sc.Description = 'Rigbay Workstation HUD'; "
+        "$sc.Save()"
+    )
+    try:
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script],
+            capture_output=True,
+            timeout=8,
+            check=False,
+        )
+        if proc.returncode == 0 and lnk_path.exists():
+            written.append(lnk_path)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+    if autostart:
+        try:
+            import winreg  # type: ignore[import-not-found]
+
+            run_val = f'"{exe}" {args}'.strip() if args else f'"{exe}"'
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\Run",
+                0,
+                winreg.KEY_SET_VALUE,
+            ) as key:
+                winreg.SetValueEx(key, "Rigbay", 0, winreg.REG_SZ, run_val)
+            written.append(Path(r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Rigbay"))
+        except Exception:
+            pass
+    return written
+
+
+def _uninstall_windows() -> list[Path]:
+    removed: list[Path] = []
+    appdata = Path(os.environ.get("APPDATA") or (Path.home() / "AppData" / "Roaming"))
+    lnk_path = appdata / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Rigbay.lnk"
+    if lnk_path.exists():
+        try:
+            lnk_path.unlink()
+            removed.append(lnk_path)
+        except OSError:
+            pass
+    try:
+        import winreg  # type: ignore[import-not-found]
+
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Run",
+            0,
+            winreg.KEY_SET_VALUE,
+        ) as key:
+            winreg.DeleteValue(key, "Rigbay")
+        removed.append(Path(r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Rigbay"))
+    except Exception:
+        pass
+    return removed
+
+
+def _install_macos(autostart: bool = False) -> list[Path]:
+    written: list[Path] = []
+    agents_dir = Path.home() / "Library" / "LaunchAgents"
+    agents_dir.mkdir(parents=True, exist_ok=True)
+    plist_path = agents_dir / "com.rigbay.hud.plist"
+    found = shutil.which("rigbay")
+    prog_args = [found] if found else [sys.executable, "-m", "rigbay"]
+    payload = {
+        "Label": "com.rigbay.hud",
+        "ProgramArguments": prog_args,
+        "RunAtLoad": bool(autostart),
+        "KeepAlive": False,
+        "ProcessType": "Interactive",
+    }
+    with plist_path.open("wb") as fh:
+        plistlib.dump(payload, fh)
+    written.append(plist_path)
+    return written
+
+
+def _uninstall_macos() -> list[Path]:
+    removed: list[Path] = []
+    plist_path = Path.home() / "Library" / "LaunchAgents" / "com.rigbay.hud.plist"
+    if plist_path.exists():
+        try:
+            plist_path.unlink()
+            removed.append(plist_path)
+        except OSError:
+            pass
+    return removed
+
+
 def install_desktop_integration(autostart: bool = False) -> list[Path]:
-    """Install user .desktop menu entry, scalable SVG icon, and optional autostart entry."""
+    """Install OS-native user app launcher/shortcut and optional login autostart."""
+    if sys.platform == "win32":
+        return _install_windows(autostart=autostart)
+    if sys.platform == "darwin":
+        return _install_macos(autostart=autostart)
+
     written: list[Path] = []
     data_home = _xdg_data_home()
     apps_dir = data_home / "applications"
@@ -97,7 +228,12 @@ def install_desktop_integration(autostart: bool = False) -> list[Path]:
 
 
 def uninstall_desktop_integration() -> list[Path]:
-    """Remove user .desktop launcher, icon, and autostart entry."""
+    """Remove OS-native user app launcher/shortcut and autostart entry."""
+    if sys.platform == "win32":
+        return _uninstall_windows()
+    if sys.platform == "darwin":
+        return _uninstall_macos()
+
     data_home = _xdg_data_home()
     candidates = [
         data_home / "applications" / "rigbay.desktop",

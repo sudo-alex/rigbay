@@ -1,4 +1,4 @@
-"""Direct NVML GPU collector with zero-subprocess hot path and nvidia-smi fallback."""
+"""Cross-platform GPU collector: NVML ctypes (Linux/Windows), AMD sysfs (Linux), winreg (Windows), IOAccelerator (macOS)."""
 
 from __future__ import annotations
 
@@ -9,6 +9,8 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
+import time
 
 
 @dataclass
@@ -79,18 +81,31 @@ def shorten_gpu_name(name: str) -> str:
 
 
 def _classify_process(pid: int) -> tuple[str, str]:
-    """Read process name and cmdline from /proc without raising."""
+    """Read process name and cmdline cleanly across Linux (/proc), Windows, and macOS (psutil)."""
     comm = ""
     cmdline = ""
-    try:
-        comm = Path(f"/proc/{pid}/comm").read_text(encoding="utf-8", errors="ignore").strip()
-    except OSError:
-        pass
-    try:
-        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
-        cmdline = raw.replace(b"\x00", b" ").decode("utf-8", errors="ignore").strip()
-    except OSError:
-        pass
+    if sys.platform.startswith("linux"):
+        try:
+            comm = Path(f"/proc/{pid}/comm").read_text(encoding="utf-8", errors="ignore").strip()
+        except OSError:
+            pass
+        try:
+            raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+            cmdline = raw.replace(b"\x00", b" ").decode("utf-8", errors="ignore").strip()
+        except OSError:
+            pass
+    else:
+        try:
+            import psutil
+
+            p = psutil.Process(pid)
+            comm = (p.name() or "").strip()
+            try:
+                cmdline = " ".join(p.cmdline() or []).strip()
+            except Exception:
+                cmdline = comm
+        except Exception:
+            pass
 
     haystack = f"{comm} {cmdline}"
     tag = ""
@@ -103,6 +118,9 @@ def _classify_process(pid: int) -> tuple[str, str]:
 
     label = comm or f"pid:{pid}"
     low_lbl = label.lower()
+    if low_lbl.endswith(".exe"):
+        low_lbl = low_lbl[:-4]
+        label = label[:-4]
     # Expand Linux 15-char truncated /proc/comm names (e.g. VLLM::EngineCor -> vLLM Engine)
     if low_lbl.startswith("vllm"):
         label = "vLLM Engine"
@@ -187,8 +205,60 @@ class _NvmlProcessInfoV1(ctypes.Structure):
     ]
 
 
+def parse_macos_ioreg_gpu(text: str, start_index: int = 0) -> list[GpuMetrics]:
+    """Parse `ioreg -r -d 1 -w 0 -c IOAccelerator` output for Apple Silicon / Metal GPUs."""
+    out: list[GpuMetrics] = []
+    idx = start_index
+    blocks = re.split(r"(?=^\+-o\s+)", text, flags=re.MULTILINE)
+    for blk in blocks:
+        if "PerformanceStatistics" not in blk and "model" not in blk:
+            continue
+        m_model = re.search(r'"model"\s*=\s*"([^"]+)"', blk)
+        if not m_model:
+            m_model = re.search(r'"IOClass"\s*=\s*"([^"]+)"', blk)
+        if not m_model:
+            continue
+        name = m_model.group(1).strip()
+        if not name:
+            continue
+        util_gpu = 0.0
+        m_util = re.search(r'"Device Utilization %"\s*=\s*(\d+)', blk)
+        if m_util:
+            util_gpu = float(m_util.group(1))
+        vram_used_mib = 0.0
+        m_used = re.search(r'"In use system memory"\s*=\s*(\d+)', blk)
+        if not m_used:
+            m_used = re.search(r'"vramUsedBytes"\s*=\s*(\d+)', blk)
+        if m_used:
+            vram_used_mib = int(m_used.group(1)) / (1024.0 * 1024.0)
+        vram_tot_mib = 0.0
+        m_tot = re.search(r'"Alloc system memory"\s*=\s*(\d+)', blk)
+        if not m_tot:
+            m_tot = re.search(r'"VRAM,totalMB"\s*=\s*(\d+)', blk)
+            if m_tot:
+                vram_tot_mib = float(m_tot.group(1))
+        else:
+            vram_tot_mib = int(m_tot.group(1)) / (1024.0 * 1024.0)
+        if vram_tot_mib < vram_used_mib:
+            vram_tot_mib = max(vram_used_mib, 1024.0)
+        short = shorten_gpu_name(re.sub(r"^Apple\s+", "Apple ", name))[:24]
+        out.append(
+            GpuMetrics(
+                index=idx,
+                name=name,
+                short_name=short,
+                util_gpu_pct=min(100.0, max(0.0, util_gpu)),
+                vram_used_mib=vram_used_mib,
+                vram_total_mib=vram_tot_mib,
+                vram_free_mib=max(0.0, vram_tot_mib - vram_used_mib),
+            )
+        )
+        idx += 1
+    return out
+
+
 class GpuCollector:
-    """Polls NVIDIA GPUs via direct NVML ctypes (sub-ms, zero subprocesses)."""
+    """Polls GPUs via direct NVML ctypes (Linux/Windows), AMD sysfs (Linux), winreg (Windows), or IOKit (macOS)."""
 
     NVML_SUCCESS = 0
     NVML_ERROR_INSUFFICIENT_SIZE = 7
@@ -201,12 +271,30 @@ class GpuCollector:
         self._nvml: ctypes.CDLL | None = None
         self._handles: list[tuple[int, ctypes.c_void_p, str, str]] = []
         self._use_smi_fallback = False
+        self._win_reg_cache: list[tuple[str, float]] | None = None
+        self._mac_cache_ts: float = 0.0
+        self._mac_cache: list[GpuMetrics] = []
         self._init_nvml()
 
     def _init_nvml(self) -> None:
-        for libname in ("libnvidia-ml.so.1", "libnvidia-ml.so"):
+        if sys.platform == "darwin":
+            return
+        if sys.platform == "win32":
+            sysroot = os.environ.get("SystemRoot", r"C:\Windows")
+            progfiles = os.environ.get("ProgramFiles", r"C:\Program Files")
+            candidates: list[str] = [
+                "nvml.dll",
+                os.path.join(sysroot, "System32", "nvml.dll"),
+                os.path.join(progfiles, "NVIDIA Corporation", "NVSMI", "nvml.dll"),
+            ]
+            loader = getattr(ctypes, "WinDLL", ctypes.CDLL)
+        else:
+            candidates = ["libnvidia-ml.so.1", "libnvidia-ml.so"]
+            loader = ctypes.CDLL
+
+        for libname in candidates:
             try:
-                lib = ctypes.CDLL(libname)
+                lib = loader(libname)
             except OSError:
                 continue
             try:
@@ -302,17 +390,118 @@ class GpuCollector:
         return results
 
     def sample(self) -> list[GpuMetrics]:
+        if sys.platform == "darwin":
+            return self._sample_macos_ioreg()
+
         nv_gpus: list[GpuMetrics] = []
         if self._nvml is not None and self._handles:
             nv_gpus = self._sample_nvml()
         elif self._use_smi_fallback:
             nv_gpus = self._sample_nvidia_smi()
 
-        amd_gpus = self._sample_amd_sysfs(
-            start_index=len(nv_gpus),
-            skip_tiny_igpu=bool(nv_gpus),
-        )
-        return nv_gpus + amd_gpus
+        if sys.platform.startswith("linux"):
+            amd_gpus = self._sample_amd_sysfs(
+                start_index=len(nv_gpus),
+                skip_tiny_igpu=bool(nv_gpus),
+            )
+            return nv_gpus + amd_gpus
+
+        if sys.platform == "win32":
+            extra = self._sample_windows_registry_gpus(
+                start_index=len(nv_gpus),
+                skip_nvidia=bool(nv_gpus),
+                skip_tiny_igpu=bool(nv_gpus),
+            )
+            return nv_gpus + extra
+
+        return nv_gpus
+
+    def _sample_windows_registry_gpus(
+        self,
+        start_index: int = 0,
+        skip_nvidia: bool = False,
+        skip_tiny_igpu: bool = False,
+    ) -> list[GpuMetrics]:
+        """Zero-subprocess Windows display adapter discovery via HKLM registry (AMD/Intel fallback)."""
+        if self._win_reg_cache is None:
+            found: list[tuple[str, float]] = []
+            try:
+                import winreg  # type: ignore[import-not-found]
+
+                base_key = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
+                with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, base_key) as root:
+                    for i in range(16):
+                        try:
+                            subname = winreg.EnumKey(root, i)
+                        except OSError:
+                            break
+                        if not subname.isdigit():
+                            continue
+                        try:
+                            with winreg.OpenKey(root, subname) as sub:
+                                desc, _ = winreg.QueryValueEx(sub, "DriverDesc")
+                                name = str(desc).strip()
+                                if not name or "microsoft basic" in name.lower():
+                                    continue
+                                vram_bytes = 0
+                                for vkey in ("HardwareInformation.qwMemorySize", "HardwareInformation.MemorySize"):
+                                    try:
+                                        raw_v, _ = winreg.QueryValueEx(sub, vkey)
+                                        if isinstance(raw_v, int) and raw_v > 0:
+                                            vram_bytes = raw_v
+                                            break
+                                        if isinstance(raw_v, bytes) and len(raw_v) >= 4:
+                                            vram_bytes = int.from_bytes(raw_v[:8], "little", signed=False)
+                                            break
+                                    except OSError:
+                                        continue
+                                found.append((name, vram_bytes / (1024.0 * 1024.0)))
+                        except OSError:
+                            continue
+            except Exception:
+                pass
+            self._win_reg_cache = found
+
+        out: list[GpuMetrics] = []
+        idx = start_index
+        for name, vram_mib in self._win_reg_cache:
+            low = name.lower()
+            if skip_nvidia and "nvidia" in low:
+                continue
+            if skip_tiny_igpu and vram_mib < 1536.0:
+                continue
+            out.append(
+                GpuMetrics(
+                    index=idx,
+                    name=name,
+                    short_name=shorten_gpu_name(name)[:24],
+                    vram_total_mib=vram_mib,
+                    vram_free_mib=vram_mib,
+                )
+            )
+            idx += 1
+        return out
+
+    def _sample_macos_ioreg(self) -> list[GpuMetrics]:
+        """Zero-sudo macOS Apple Silicon / Metal GPU telemetry via IOAccelerator."""
+        now = time.monotonic()
+        if (now - self._mac_cache_ts) < 2.0 and self._mac_cache:
+            return self._mac_cache
+        self._mac_cache_ts = now
+        try:
+            proc = subprocess.run(
+                ["ioreg", "-r", "-d", "1", "-w", "0", "-c", "IOAccelerator"],
+                capture_output=True,
+                text=True,
+                timeout=2,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout:
+                self._mac_cache = parse_macos_ioreg_gpu(proc.stdout)
+                return self._mac_cache
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        return self._mac_cache
 
     @staticmethod
     def _read_sys_str(path: Path) -> str:

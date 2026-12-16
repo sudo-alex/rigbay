@@ -1,4 +1,4 @@
-"""Async installed-package inventory across APT/dpkg, Snap, Flatpak, RPM, Pacman, Pip, and Cargo."""
+"""Async installed-package inventory across Linux (APT/Snap/Flatpak/RPM/Pacman), Windows (WinReg/Scoop), macOS (Homebrew/Apps), Pip, and Cargo."""
 
 from __future__ import annotations
 
@@ -7,9 +7,11 @@ import importlib.metadata as importlib_metadata
 import json
 import os
 from pathlib import Path
+import plistlib
 import re
 import shutil
 import subprocess
+import sys
 
 
 @dataclass
@@ -342,8 +344,230 @@ class PackageCollector:
                 )
         return entries
 
+    @staticmethod
+    def _collect_windows_apps() -> list[PackageEntry]:
+        """Zero-subprocess Windows installed apps scan via HKLM & HKCU Uninstall registry."""
+        if sys.platform != "win32":
+            return []
+        entries: list[PackageEntry] = []
+        seen: set[str] = set()
+        try:
+            import winreg  # type: ignore[import-not-found]
+        except ImportError:
+            return entries
+
+        hives = [
+            (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+            (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
+            (winreg.HKEY_CURRENT_USER, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+        ]
+        for hive, subkey in hives:
+            try:
+                root = winreg.OpenKey(hive, subkey)
+            except OSError:
+                continue
+            with root:
+                count = winreg.QueryInfoKey(root)[0]
+                for i in range(count):
+                    try:
+                        cname = winreg.EnumKey(root, i)
+                        with winreg.OpenKey(root, cname) as appk:
+                            try:
+                                disp, _ = winreg.QueryValueEx(appk, "DisplayName")
+                            except OSError:
+                                continue
+                            name = str(disp).strip()
+                            if not name:
+                                continue
+                            key = name.lower()
+                            if key in seen:
+                                continue
+                            seen.add(key)
+                            ver = ""
+                            pub = ""
+                            size_kb = 0
+                            try:
+                                v, _ = winreg.QueryValueEx(appk, "DisplayVersion")
+                                ver = str(v).strip()
+                            except OSError:
+                                pass
+                            try:
+                                p, _ = winreg.QueryValueEx(appk, "Publisher")
+                                pub = str(p).strip()
+                            except OSError:
+                                pass
+                            try:
+                                sz, _ = winreg.QueryValueEx(appk, "EstimatedSize")
+                                if isinstance(sz, int) and sz > 0:
+                                    size_kb = sz
+                            except OSError:
+                                pass
+                            entries.append(
+                                PackageEntry(
+                                    name=name[:48],
+                                    version=ver[:24],
+                                    source="win",
+                                    size_kb=size_kb,
+                                    section="windows",
+                                    summary=pub[:80],
+                                )
+                            )
+                    except OSError:
+                        continue
+        return entries
+
+    @staticmethod
+    def _collect_scoop() -> list[PackageEntry]:
+        """Zero-subprocess Windows Scoop package scan (~/scoop/apps)."""
+        entries: list[PackageEntry] = []
+        scoop_dir = Path.home() / "scoop" / "apps"
+        if not scoop_dir.is_dir():
+            return entries
+        try:
+            for app_dir in sorted(scoop_dir.iterdir()):
+                if not app_dir.is_dir() or app_dir.name == "scoop":
+                    continue
+                cur = app_dir / "current"
+                ver = ""
+                if cur.is_symlink():
+                    ver = os.path.basename(os.path.realpath(cur))
+                entries.append(
+                    PackageEntry(
+                        name=app_dir.name,
+                        version=ver,
+                        source="scoop",
+                        size_kb=0,
+                        section="scoop",
+                        summary="Scoop package",
+                    )
+                )
+        except OSError:
+            pass
+        return entries
+
+    @staticmethod
+    def _collect_homebrew() -> list[PackageEntry]:
+        """Collect Homebrew formulae & casks on macOS/Linuxbrew."""
+        entries: list[PackageEntry] = []
+        if not shutil.which("brew"):
+            return entries
+        for extra_flag, kind in (([], "formula"), (["--cask"], "cask")):
+            try:
+                proc = subprocess.run(
+                    ["brew", "list", "--versions", *extra_flag],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+            if proc.returncode != 0:
+                continue
+            for line in proc.stdout.splitlines():
+                cols = line.split()
+                if len(cols) >= 1:
+                    entries.append(
+                        PackageEntry(
+                            name=cols[0],
+                            version=cols[1] if len(cols) > 1 else "",
+                            source="brew",
+                            size_kb=0,
+                            section=kind,
+                            summary=f"Homebrew {kind}",
+                        )
+                    )
+        return entries
+
+    @staticmethod
+    def _collect_macos_apps() -> list[PackageEntry]:
+        """Zero-subprocess scan of /Applications and ~/Applications .app bundles on macOS."""
+        if sys.platform != "darwin":
+            return []
+        entries: list[PackageEntry] = []
+        seen: set[str] = set()
+        for app_root in (Path("/Applications"), Path.home() / "Applications"):
+            if not app_root.is_dir():
+                continue
+            try:
+                for p in sorted(app_root.iterdir()):
+                    if p.suffix != ".app" or not p.is_dir():
+                        continue
+                    name = p.stem
+                    key = name.lower()
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    ver = ""
+                    bid = ""
+                    info_plist = p / "Contents" / "Info.plist"
+                    if info_plist.is_file():
+                        try:
+                            with info_plist.open("rb") as fh:
+                                meta = plistlib.load(fh)
+                            ver = str(meta.get("CFBundleShortVersionString") or meta.get("CFBundleVersion") or "")
+                            bid = str(meta.get("CFBundleIdentifier") or "")
+                        except Exception:
+                            pass
+                    entries.append(
+                        PackageEntry(
+                            name=name[:48],
+                            version=ver[:24],
+                            source="app",
+                            size_kb=0,
+                            section="macos",
+                            summary=bid[:80],
+                        )
+                    )
+            except OSError:
+                continue
+        return entries
+
     @classmethod
     def collect_all(cls) -> PackageInventory:
+        if sys.platform == "win32":
+            win_entries = cls._collect_windows_apps()
+            scoop_entries = cls._collect_scoop()
+            pip_entries = cls._collect_pip()
+            cargo_entries = cls._collect_cargo()
+            all_entries = win_entries + scoop_entries + pip_entries + cargo_entries
+            all_entries.sort(key=lambda e: (-e.size_kb, e.name.lower()))
+            counts = {
+                "win": len(win_entries),
+                "scoop": len(scoop_entries),
+                "pip": len(pip_entries),
+                "cargo": len(cargo_entries),
+            }
+            sizes = {
+                "win": sum(e.size_kb for e in win_entries),
+                "scoop": 0,
+                "pip": 0,
+                "cargo": sum(e.size_kb for e in cargo_entries),
+            }
+            return PackageInventory(entries=all_entries, counts=counts, total_size_kb=sizes)
+
+        if sys.platform == "darwin":
+            brew_entries = cls._collect_homebrew()
+            app_entries = cls._collect_macos_apps()
+            pip_entries = cls._collect_pip()
+            cargo_entries = cls._collect_cargo()
+            all_entries = brew_entries + app_entries + pip_entries + cargo_entries
+            all_entries.sort(key=lambda e: (-e.size_kb, e.name.lower()))
+            counts = {
+                "brew": len(brew_entries),
+                "app": len(app_entries),
+                "pip": len(pip_entries),
+                "cargo": len(cargo_entries),
+            }
+            sizes = {
+                "brew": 0,
+                "app": 0,
+                "pip": 0,
+                "cargo": sum(e.size_kb for e in cargo_entries),
+            }
+            return PackageInventory(entries=all_entries, counts=counts, total_size_kb=sizes)
+
+        # Linux paths (100% unchanged)
         apt_entries, _ = cls._collect_apt()
         snap_entries = cls._collect_snap()
         flatpak_entries = cls._collect_flatpak()

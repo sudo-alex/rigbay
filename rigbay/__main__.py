@@ -11,6 +11,7 @@ import sys
 from . import __version__
 from .config import RigbayConfig
 from .desktop import bundled_icon_path, install_desktop_integration, uninstall_desktop_integration
+from .platform_os import current_user_tag
 from .theme import DESIGN_ORDER, PALETTE_ORDER, THEME_ALIASES
 
 
@@ -18,7 +19,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     valid_palettes = ["auto"] + list(PALETTE_ORDER) + list(THEME_ALIASES.keys())
     p = argparse.ArgumentParser(
         prog="rigbay",
-        description="Conky-light, auto-generated multi-design Linux resource HUD.",
+        description="Conky-light, auto-generated multi-design workstation HUD (Linux, Windows, macOS).",
     )
     p.add_argument("--version", action="version", version=f"rigbay {__version__}")
     p.add_argument("--profile", help="Apply a composite profile (e.g. 'LLM OPS', 'GAMING HUD', 'NERV TACTICAL', 'MINIMAL BAR')")
@@ -45,7 +46,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--no-scanlines", action="store_true", help="Disable CRT micro-scanlines")
     p.add_argument("--tray", action="store_true", help="Enable system tray icon")
     p.add_argument("--no-tray", action="store_true", help="Disable system tray icon")
-    p.add_argument("--no-blur", action="store_true", help="Disable KWin X11 blur-behind")
+    p.add_argument("--no-blur", action="store_true", help="Disable desktop backdrop blur (KWin X11 / Windows 11 DWM)")
     p.add_argument("--bg-image", metavar="IMG_PATH", help="Set custom background image (PNG/JPG/WebP) with readability tint")
     p.add_argument(
         "--bg-preset",
@@ -54,9 +55,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     p.add_argument("--new-instance", action="store_true", help="Launch a new instance instead of raising an existing Rigbay window")
     p.add_argument("--snapshot", metavar="PNG_PATH", help="Render a headless PNG snapshot and exit")
-    p.add_argument("--install-desktop", action="store_true", help="Install user .desktop app launcher & SVG icon (for pip/pipx/uv installs)")
+    p.add_argument("--install-desktop", action="store_true", help="Install OS app launcher / shortcut (and optional --autostart)")
     p.add_argument("--autostart", action="store_true", help="With --install-desktop, also enable login autostart")
-    p.add_argument("--uninstall-desktop", action="store_true", help="Remove user .desktop launcher, icon, and autostart entry")
+    p.add_argument("--uninstall-desktop", action="store_true", help="Remove user app launcher / shortcut and autostart entry")
     return p.parse_args(argv)
 
 
@@ -147,7 +148,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             from PyQt6.QtNetwork import QLocalServer, QLocalSocket
 
-            sock_name = f"rigbay-ipc-{os.getuid()}"
+            sock_name = f"rigbay-ipc-{current_user_tag()}"
             probe = QLocalSocket()
             probe.connectToServer(sock_name)
             if probe.waitForConnected(150):
@@ -176,7 +177,10 @@ def main(argv: list[str] | None = None) -> int:
     if not app_icon.isNull():
         app.setWindowIcon(app_icon)
 
-    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    try:
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
+    except (ValueError, OSError, AttributeError):
+        pass
 
     win = RigbayWindow(cfg)
     if ipc_server is not None:

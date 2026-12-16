@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import os
 from pathlib import Path
 import re
+import sys
 
 
 @dataclass(frozen=True)
@@ -556,21 +557,50 @@ def _read_kdeglobals() -> dict[str, dict[str, str]]:
 
 def _build_kde_adaptive(accent_override: str = "") -> ThemePalette:
     base = PRESETS["cyber-neon"]
-    kde = _read_kdeglobals()
-    scheme_name = kde.get("General", {}).get("ColorScheme", "")
-    sel_bg = _parse_kde_rgb(kde.get("Colors:Selection", {}).get("BackgroundNormal", ""))
-    accent_kde = _parse_kde_rgb(kde.get("General", {}).get("AccentColor", ""))
-
     accent_rgb: tuple[int, int, int] | None = None
+    brand_title = "KDE Adaptive"
+    clean_scheme = "KDE"
+    banner_prefix = "KDE PLASMA"
+
     if accent_override and re.fullmatch(r"#?[0-9a-fA-F]{6}", accent_override):
         accent_rgb = _hex_to_rgb(accent_override)
-    elif accent_kde is not None:
-        accent_rgb = accent_kde
-    elif sel_bg is not None:
-        accent_rgb = sel_bg
+    elif sys.platform == "win32":
+        from .platform_os import read_windows_accent_hex
+
+        brand_title = "Windows Adaptive"
+        clean_scheme = "DWM Accent"
+        banner_prefix = "WINDOWS"
+        win_hex = read_windows_accent_hex()
+        if win_hex:
+            accent_rgb = _hex_to_rgb(win_hex)
+    elif sys.platform == "darwin":
+        brand_title = "macOS Adaptive"
+        clean_scheme = "System Accent"
+        banner_prefix = "MACOS"
+        try:
+            from PyQt6.QtGui import QPalette
+            from PyQt6.QtWidgets import QApplication
+
+            app = QApplication.instance()
+            if app is not None:
+                c = app.palette().color(QPalette.ColorRole.Highlight)
+                if c.isValid():
+                    accent_rgb = (c.red(), c.green(), c.blue())
+        except Exception:
+            pass
+    else:
+        kde = _read_kdeglobals()
+        scheme_name = kde.get("General", {}).get("ColorScheme", "")
+        sel_bg = _parse_kde_rgb(kde.get("Colors:Selection", {}).get("BackgroundNormal", ""))
+        accent_kde = _parse_kde_rgb(kde.get("General", {}).get("AccentColor", ""))
+        if accent_kde is not None:
+            accent_rgb = accent_kde
+        elif sel_bg is not None:
+            accent_rgb = sel_bg
+        clean_scheme = re.sub(r"([a-z])([A-Z])", r"\1 \2", scheme_name).strip() if scheme_name else "KDE"
 
     if accent_rgb is None:
-        return ThemePalette(**{**base.__dict__, "id": "kde-adaptive", "name": "KDE Adaptive", "subtitle": "Desktop Fallback"})
+        return ThemePalette(**{**base.__dict__, "id": "kde-adaptive", "name": brand_title, "subtitle": "Desktop Fallback"})
 
     ah, al, asat = colorsys.rgb_to_hls(*(c / 255.0 for c in accent_rgb))
     ph_s = max(0.75, min(0.96, asat if asat > 0.25 else 0.85))
@@ -578,12 +608,11 @@ def _build_kde_adaptive(accent_override: str = "") -> ThemePalette:
     accent_hex = _hsl_hex(ah, ph_s, ph_l)
     accent2_hex = _hsl_hex((ah + 0.14) % 1.0, min(0.92, ph_s), 0.72)
 
-    clean_scheme = re.sub(r"([a-z])([A-Z])", r"\1 \2", scheme_name).strip() if scheme_name else "KDE"
     return ThemePalette(
         id="kde-adaptive",
-        name="KDE Adaptive",
+        name=brand_title,
         subtitle=f"{clean_scheme}",
-        corp_banner=f"KDE PLASMA // {clean_scheme.upper()}",
+        corp_banner=f"{banner_prefix} // {clean_scheme.upper()}",
         unit_code="LOCAL HOST",
         bg_shell=_hsl_hex(ah, 0.32, 0.038),
         bg_card=_hsl_hex(ah, 0.34, 0.082),
@@ -637,16 +666,36 @@ def load_color(pct: float, palette: ThemePalette) -> str:
 
 
 _MONO_FONT_CACHE: str | None = None
-_PREFERRED_MONO_FONTS = (
-    "Hack",
-    "JetBrains Mono",
-    "Ubuntu Mono",
-    "Fira Code",
-    "Noto Sans Mono",
-    "DejaVu Sans Mono",
-    "Liberation Mono",
-    "Monospace",
-)
+if sys.platform == "win32":
+    _PREFERRED_MONO_FONTS: tuple[str, ...] = (
+        "Cascadia Mono",
+        "JetBrains Mono",
+        "Consolas",
+        "Fira Code",
+        "Courier New",
+        "Monospace",
+    )
+elif sys.platform == "darwin":
+    _PREFERRED_MONO_FONTS = (
+        "SF Mono",
+        "JetBrains Mono",
+        "Menlo",
+        "Monaco",
+        "Fira Code",
+        "Courier New",
+        "Monospace",
+    )
+else:
+    _PREFERRED_MONO_FONTS = (
+        "Hack",
+        "JetBrains Mono",
+        "Ubuntu Mono",
+        "Fira Code",
+        "Noto Sans Mono",
+        "DejaVu Sans Mono",
+        "Liberation Mono",
+        "Monospace",
+    )
 
 
 def pick_mono_font_family() -> str:

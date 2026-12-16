@@ -7,7 +7,7 @@ on:
     branches: [main]
 
 jobs:
-  test:
+  test-linux:
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -54,3 +54,59 @@ jobs:
           bash -n install.sh bin/rigbay bin/rigbay-verify scripts/build_deb.sh
           ./scripts/build_deb.sh dist
           dpkg-deb --info dist/rigbay_*_all.deb
+
+  test-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Rigbay and PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e . pyinstaller
+
+      - name: Run unit and headless UI tests on Windows
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python -m unittest discover -s tests -v
+
+      - name: Run offline verification on Windows
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: rigbay-verify --offline --out "$env:TEMP\rigbay-verify-offline"
+
+      - name: Smoke-test portable Windows PyInstaller bundle
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          pyinstaller --noconfirm --clean --onedir --windowed --name rigbay --hidden-import PyQt6.QtNetwork --add-data "rigbay\assets;rigbay\assets" scripts\pyinstaller_entry.py
+          $p = Start-Process -FilePath ".\dist\rigbay\rigbay.exe" -ArgumentList "--snapshot", "$env:TEMP\win-smoke.png", "--no-tray", "--no-boot" -Wait -PassThru
+          if ($p.ExitCode -ne 0 -or -not (Test-Path "$env:TEMP\win-smoke.png")) { throw "Portable Windows snapshot failed (exit=$($p.ExitCode))" }
+
+  test-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Rigbay
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e .
+
+      - name: Run unit and headless UI tests on macOS
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python -m unittest discover -s tests -v
+
+      - name: Run offline verification on macOS
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: rigbay-verify --offline --out /tmp/rigbay-verify-offline

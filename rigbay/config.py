@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import sys
 import time
 from typing import Any
 
@@ -125,6 +126,13 @@ def config_dir() -> Path:
     base = os.environ.get("XDG_CONFIG_HOME")
     if base:
         return Path(base) / "rigbay"
+    if sys.platform == "win32":
+        appdata = os.environ.get("APPDATA")
+        if appdata:
+            return Path(appdata) / "rigbay"
+        return Path.home() / "AppData" / "Roaming" / "rigbay"
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "rigbay"
     return Path.home() / ".config" / "rigbay"
 
 
@@ -392,10 +400,11 @@ class RigbayConfig:
             target.parent.mkdir(parents=True, exist_ok=True)
             tmp = target.with_name(f"{target.name}.{os.getpid()}.tmp")
             tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-            try:
-                os.chmod(tmp, 0o600 if self.llm_api_key else 0o644)
-            except OSError:
-                pass
+            if not sys.platform == "win32":
+                try:
+                    os.chmod(tmp, 0o600 if self.llm_api_key else 0o644)
+                except OSError:
+                    pass
             tmp.replace(target)
         except OSError:
             pass

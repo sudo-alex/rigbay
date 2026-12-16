@@ -297,7 +297,7 @@ def _probe_environment() -> dict:
         "XDG_CURRENT_DESKTOP": os.environ.get("XDG_CURRENT_DESKTOP", ""),
         "QT_QPA_PLATFORM": os.environ.get("QT_QPA_PLATFORM", ""),
     }
-    if os.environ.get("DISPLAY") and not is_wayland_platform() and os.environ.get("QT_QPA_PLATFORM", "") != "offscreen":
+    if sys.platform.startswith("linux") and os.environ.get("DISPLAY") and not is_wayland_platform() and os.environ.get("QT_QPA_PLATFORM", "") != "offscreen":
         info["wm_check"] = _run_cmd(["xprop", "-root", "_NET_SUPPORTING_WM_CHECK"])
         info["kwin_dbus_compositing"] = (
             _run_cmd(["qdbus6", "org.kde.KWin", "/Compositor", "active"])
@@ -386,9 +386,10 @@ def run_verify(live: bool, out_dir: Path, opacity: float = 0.55) -> int:
 
     # Sync calibration backdrop directly behind Rigbay at its EXACT physical X11 rect!
     is_wl = live and is_wayland_platform()
+    is_x11_live = live and sys.platform.startswith("linux") and not is_wl
     fg = win.frameGeometry()
     gx, gy, gw, gh = fg.x(), fg.y(), fg.width(), fg.height()
-    phys = get_physical_window_rect(int(win.winId())) if (live and not is_wl) else None
+    phys = get_physical_window_rect(int(win.winId())) if is_x11_live else None
     px, py, pw_phys, ph_phys = phys if phys else (gx, gy, gw, gh)
 
     if live and backdrop_win is not None:
@@ -516,7 +517,7 @@ def run_verify(live: bool, out_dir: Path, opacity: float = 0.55) -> int:
 
     # Extra xprop capture of test window in live X11 mode
     xprop_dump = ""
-    if live and not is_wl:
+    if is_x11_live:
         xprop_dump = _run_cmd(["xprop", "-id", str(int(win.winId()))])
 
     win.close()

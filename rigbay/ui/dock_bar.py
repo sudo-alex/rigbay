@@ -24,6 +24,7 @@ from PyQt6.QtWidgets import (
 )
 
 from ..collectors import GpuMetrics, LlmMetrics, NetworkSnapshot, StorageSnapshot, SystemSnapshot
+from ..platform_os import IS_LINUX
 from ..theme import DESIGNS, ThemePalette, UIDesignSpec, build_stylesheet, hex_rgba, is_light_palette, thermal_color
 from ..x11_effects import is_wayland_platform, set_x11_window_opacity
 from .widgets import mono_font
@@ -243,7 +244,7 @@ class EdgeDockBar(QWidget):
     def set_opacity(self, shell_alpha: float, win_opacity: float) -> None:
         self._shell_alpha = max(0.18, min(1.0, float(shell_alpha)))
         self.setWindowOpacity(win_opacity)
-        if not is_wayland_platform() and self.isVisible():
+        if IS_LINUX and not is_wayland_platform() and self.isVisible():
             try:
                 wid = int(self.winId())
             except Exception:

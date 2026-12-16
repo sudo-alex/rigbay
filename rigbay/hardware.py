@@ -6,6 +6,9 @@ from dataclasses import dataclass, field
 import glob
 from pathlib import Path
 import shutil
+import sys
+
+import psutil
 
 from .collectors import GpuCollector, NetworkCollector, StorageCollector, SystemCollector
 
@@ -58,14 +61,39 @@ class HardwareProfile:
 
 
 def _detect_battery() -> bool:
-    for p in glob.glob("/sys/class/power_supply/BAT*"):
-        if Path(p, "capacity").exists():
+    if sys.platform.startswith("linux"):
+        for p in glob.glob("/sys/class/power_supply/BAT*"):
+            if Path(p, "capacity").exists():
+                return True
+    try:
+        bat = psutil.sensors_battery()
+        if bat is not None:
             return True
+    except Exception:
+        pass
     return False
 
 
 def _detect_pkg_sources() -> list[str]:
     sources: list[str] = []
+    if sys.platform == "win32":
+        sources.append("win")
+        if (Path.home() / "scoop" / "apps").is_dir():
+            sources.append("scoop")
+        sources.append("pip")
+        if (Path.home() / ".cargo").exists() or shutil.which("cargo"):
+            sources.append("cargo")
+        return sources
+    if sys.platform == "darwin":
+        if shutil.which("brew"):
+            sources.append("brew")
+        if Path("/Applications").is_dir():
+            sources.append("app")
+        sources.append("pip")
+        if (Path.home() / ".cargo").exists() or shutil.which("cargo"):
+            sources.append("cargo")
+        return sources
+
     if shutil.which("dpkg-query"):
         sources.extend(["apt-manual", "apt-all"])
     elif shutil.which("rpm"):
@@ -76,7 +104,7 @@ def _detect_pkg_sources() -> list[str]:
         sources.append("snap")
     if shutil.which("flatpak"):
         sources.append("flatpak")
-    if shutil.which("python3"):
+    if shutil.which("python3") or sys.executable:
         sources.append("pip")
     if (Path.home() / ".cargo").exists() or shutil.which("cargo"):
         sources.append("cargo")

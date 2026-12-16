@@ -1,4 +1,4 @@
-"""Disk IOPS/throughput, mounted volume telemetry, and async storage breakdown scanner."""
+"""Cross-platform disk IOPS/throughput, mounted volume telemetry, and async storage breakdown scanner."""
 
 from __future__ import annotations
 
@@ -6,7 +6,9 @@ from dataclasses import dataclass, field
 import glob
 import os
 from pathlib import Path
+import platform
 import re
+import sys
 import threading
 import time
 
@@ -159,26 +161,45 @@ def _read_sys(path: str) -> str:
 def _read_diskstats() -> dict[str, tuple[int, int, int, int, int]]:
     """Return {dev: (reads_completed, sectors_read, writes_completed, sectors_written, io_ms)}."""
     out: dict[str, tuple[int, int, int, int, int]] = {}
-    try:
-        raw = Path("/proc/diskstats").read_text(encoding="utf-8", errors="ignore")
-    except OSError:
-        return out
-    for line in raw.splitlines():
-        parts = line.split()
-        if len(parts) < 14:
-            continue
-        dev = parts[2]
-        if not WHOLE_DISK_RE.match(dev):
-            continue
+    if sys.platform.startswith("linux"):
         try:
-            reads = int(parts[3])
-            sec_r = int(parts[5])
-            writes = int(parts[7])
-            sec_w = int(parts[9])
-            io_ms = int(parts[12])
-            out[dev] = (reads, sec_r, writes, sec_w, io_ms)
-        except ValueError:
-            continue
+            raw = Path("/proc/diskstats").read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            return out
+        for line in raw.splitlines():
+            parts = line.split()
+            if len(parts) < 14:
+                continue
+            dev = parts[2]
+            if not WHOLE_DISK_RE.match(dev):
+                continue
+            try:
+                reads = int(parts[3])
+                sec_r = int(parts[5])
+                writes = int(parts[7])
+                sec_w = int(parts[9])
+                io_ms = int(parts[12])
+                out[dev] = (reads, sec_r, writes, sec_w, io_ms)
+            except ValueError:
+                continue
+        return out
+
+    try:
+        counters = psutil.disk_io_counters(perdisk=True) or {}
+        for dev, c in counters.items():
+            # On macOS, skip partition slices like disk0s1 if whole disk0 exists
+            if sys.platform == "darwin" and re.match(r"^disk\d+s\d+", dev):
+                continue
+            io_ms = int(getattr(c, "busy_time", 0) or (getattr(c, "read_time", 0) + getattr(c, "write_time", 0)))
+            out[dev] = (
+                int(c.read_count),
+                int(c.read_bytes // 512),
+                int(c.write_count),
+                int(c.write_bytes // 512),
+                io_ms,
+            )
+    except Exception:
+        pass
     return out
 
 
@@ -221,12 +242,18 @@ class StorageCollector:
 
         by_dev: dict[str, list[MountMetrics]] = {}
         for part in psutil.disk_partitions(all=False):
-            if part.fstype.lower() in VIRTUAL_FS:
-                continue
-            if part.device.startswith("/dev/loop"):
-                continue
-            if part.mountpoint.startswith(("/snap/", "/boot/efi", "/etc/", "/usr/")) or part.mountpoint in ("/boot", "/etc"):
-                continue
+            if sys.platform == "win32":
+                if not part.fstype or "cdrom" in (part.opts or "").lower():
+                    continue
+            else:
+                if part.fstype.lower() in VIRTUAL_FS:
+                    continue
+                if part.device.startswith("/dev/loop"):
+                    continue
+                if part.mountpoint.startswith(("/snap/", "/boot/efi", "/etc/", "/usr/")) or part.mountpoint in ("/boot", "/etc"):
+                    continue
+                if sys.platform == "darwin" and part.mountpoint.startswith("/System/Volumes/"):
+                    continue
             try:
                 usage = psutil.disk_usage(part.mountpoint)
             except OSError:
@@ -250,7 +277,13 @@ class StorageCollector:
             dev_mounts.sort(key=lambda m: (len(m.mountpoint), m.mountpoint))
             mounts.append(dev_mounts[0])
 
-        mounts.sort(key=lambda m: (0 if m.mountpoint == "/" else 1, -m.total_gib, m.mountpoint))
+        mounts.sort(
+            key=lambda m: (
+                0 if m.mountpoint in ("/", "C:\\", "C:/") else 1,
+                -m.total_gib,
+                m.mountpoint,
+            )
+        )
         self._cached_mounts = mounts
         return mounts
 
@@ -359,12 +392,13 @@ def _dir_size_fast(
                     if entry.is_dir(follow_symlinks=False):
                         stack.append(entry.path)
                     else:
-                        if st.st_nlink > 1:
+                        if st.st_nlink > 1 and st.st_ino:
                             key = (st.st_dev, st.st_ino)
                             if key in seen_inodes:
                                 continue
                             seen_inodes.add(key)
-                        total += st.st_blocks * 512 if st.st_blocks > 0 else st.st_size
+                        blocks = getattr(st, "st_blocks", 0)
+                        total += blocks * 512 if blocks > 0 else st.st_size
         except OSError:
             continue
     return total
@@ -408,7 +442,8 @@ class DiskUsageScanner:
             if is_dir:
                 sz = _dir_size_fast(child.path, cancel, root_dev=root_dev)
             else:
-                sz = st.st_blocks * 512 if st.st_blocks > 0 else st.st_size
+                blocks = getattr(st, "st_blocks", 0)
+                sz = blocks * 512 if blocks > 0 else st.st_size
             if sz > 0:
                 entries.append(
                     DirEntryUsage(
@@ -426,34 +461,71 @@ class DiskUsageScanner:
     def scan_hotspots(cancel: threading.Event) -> list[DirEntryUsage]:
         """Scan high-signal LLM, gaming, container, system, and home storage buckets."""
         home = Path.home()
-        candidates: list[tuple[str, str, Path]] = [
-            ("LLM", "HuggingFace Cache", home / ".cache" / "huggingface"),
-            ("LLM", "Ollama Models", home / ".ollama"),
-            ("LLM", "Ollama (System)", Path("/usr/share/ollama")),
-            ("LLM", "LLM Stack Models", Path("/var/lib/llm-stack")),
-            ("LLM", "LM Studio Models", home / ".lmstudio"),
-            ("LLM", "vLLM Cache", home / ".cache" / "vllm"),
-            ("DCC", "Unreal Engine DDC", home / ".cache" / "UnrealEngine" / "Common" / "DerivedDataCache"),
-            ("DCC", "Houdini User Prefs", home / "houdini20.5"),
-            ("DCC", "Nuke User Dir", home / ".nuke"),
-            ("GAMES", "Steam Library", home / ".local" / "share" / "Steam"),
-            ("GAMES", "Steam (Legacy)", home / ".steam" / "steam"),
-            ("GAMES", "Games Folder", home / "Games"),
-            ("GAMES", "Heroic / Lutris", home / ".local" / "share" / "lutris"),
-            ("APPS", "Flatpak (User)", home / ".local" / "share" / "flatpak"),
-            ("APPS", "Flatpak (System)", Path("/var/lib/flatpak")),
-            ("DEV", "Repos", home / "repos"),
-            ("DEV", "Cargo / Rust", home / ".cargo"),
-            ("DEV", "Pip / UV Cache", home / ".cache" / "pip"),
-            ("DEV", "Docker Data", Path("/var/lib/docker")),
-            ("DEV", "Podman / Containers", home / ".local" / "share" / "containers"),
-            ("MEDIA", "Downloads", home / "Downloads"),
-            ("MEDIA", "Videos", home / "Videos"),
-            ("SYS", "/var/cache", Path("/var/cache")),
-            ("SYS", "/var/log", Path("/var/log")),
-            ("SYS", "/usr", Path("/usr")),
-            ("SYS", "/opt", Path("/opt")),
-        ]
+        if sys.platform == "win32":
+            local_app = Path(os.environ.get("LOCALAPPDATA") or (home / "AppData" / "Local"))
+            prog_x86 = Path(os.environ.get("ProgramFiles(x86)") or r"C:\Program Files (x86)")
+            candidates: list[tuple[str, str, Path]] = [
+                ("LLM", "HuggingFace Cache", home / ".cache" / "huggingface"),
+                ("LLM", "Ollama Models", home / ".ollama"),
+                ("LLM", "LM Studio Models", home / ".lmstudio"),
+                ("DCC", "Unreal Engine DDC", local_app / "UnrealEngine" / "Common" / "DerivedDataCache"),
+                ("DCC", "Nuke User Dir", home / ".nuke"),
+                ("GAMES", "Steam Library", prog_x86 / "Steam" / "steamapps"),
+                ("GAMES", "Games Folder", home / "Games"),
+                ("DEV", "Repos", home / "repos"),
+                ("DEV", "Cargo / Rust", home / ".cargo"),
+                ("DEV", "Pip Cache", local_app / "pip" / "Cache"),
+                ("DEV", "UV Cache", local_app / "uv" / "cache"),
+                ("MEDIA", "Downloads", home / "Downloads"),
+                ("MEDIA", "Videos", home / "Videos"),
+            ]
+        elif sys.platform == "darwin":
+            caches = home / "Library" / "Caches"
+            appsup = home / "Library" / "Application Support"
+            candidates = [
+                ("LLM", "HuggingFace Cache", home / ".cache" / "huggingface"),
+                ("LLM", "Ollama Models", home / ".ollama"),
+                ("LLM", "LM Studio Models", home / ".lmstudio"),
+                ("DCC", "Unreal Engine DDC", caches / "UnrealEngine" / "Common" / "DerivedDataCache"),
+                ("DCC", "Nuke User Dir", home / ".nuke"),
+                ("GAMES", "Steam Library", appsup / "Steam"),
+                ("APPS", "Applications", Path("/Applications")),
+                ("DEV", "Homebrew Cache", caches / "Homebrew"),
+                ("DEV", "Repos", home / "repos"),
+                ("DEV", "Cargo / Rust", home / ".cargo"),
+                ("DEV", "Pip / UV Cache", caches / "pip"),
+                ("MEDIA", "Downloads", home / "Downloads"),
+                ("MEDIA", "Movies", home / "Movies"),
+            ]
+        else:
+            candidates = [
+                ("LLM", "HuggingFace Cache", home / ".cache" / "huggingface"),
+                ("LLM", "Ollama Models", home / ".ollama"),
+                ("LLM", "Ollama (System)", Path("/usr/share/ollama")),
+                ("LLM", "LLM Stack Models", Path("/var/lib/llm-stack")),
+                ("LLM", "LM Studio Models", home / ".lmstudio"),
+                ("LLM", "vLLM Cache", home / ".cache" / "vllm"),
+                ("DCC", "Unreal Engine DDC", home / ".cache" / "UnrealEngine" / "Common" / "DerivedDataCache"),
+                ("DCC", "Houdini User Prefs", home / "houdini20.5"),
+                ("DCC", "Nuke User Dir", home / ".nuke"),
+                ("GAMES", "Steam Library", home / ".local" / "share" / "Steam"),
+                ("GAMES", "Steam (Legacy)", home / ".steam" / "steam"),
+                ("GAMES", "Games Folder", home / "Games"),
+                ("GAMES", "Heroic / Lutris", home / ".local" / "share" / "lutris"),
+                ("APPS", "Flatpak (User)", home / ".local" / "share" / "flatpak"),
+                ("APPS", "Flatpak (System)", Path("/var/lib/flatpak")),
+                ("DEV", "Repos", home / "repos"),
+                ("DEV", "Cargo / Rust", home / ".cargo"),
+                ("DEV", "Pip / UV Cache", home / ".cache" / "pip"),
+                ("DEV", "Docker Data", Path("/var/lib/docker")),
+                ("DEV", "Podman / Containers", home / ".local" / "share" / "containers"),
+                ("MEDIA", "Downloads", home / "Downloads"),
+                ("MEDIA", "Videos", home / "Videos"),
+                ("SYS", "/var/cache", Path("/var/cache")),
+                ("SYS", "/var/log", Path("/var/log")),
+                ("SYS", "/usr", Path("/usr")),
+                ("SYS", "/opt", Path("/opt")),
+            ]
 
         results: list[DirEntryUsage] = []
         seen_real: set[str] = set()
@@ -496,10 +568,10 @@ class DiskUsageScanner:
 
         # 1) Obsolete installed Linux kernel packages (pure /var/lib/dpkg/status parse)
         dpkg_status = Path("/var/lib/dpkg/status")
-        if dpkg_status.exists() and not cancel.is_set():
+        if sys.platform.startswith("linux") and dpkg_status.exists() and not cancel.is_set():
             try:
                 raw = dpkg_status.read_text(encoding="utf-8", errors="ignore")
-                running_rel = os.uname().release
+                running_rel = os.uname().release if hasattr(os, "uname") else platform.release()
                 old_vers, kbytes = detect_old_kernels_from_dpkg_status(raw, running_rel)
                 if old_vers:
                     ver_preview = ", ".join(old_vers[:3]) + ("…" if len(old_vers) > 3 else "")
@@ -516,79 +588,144 @@ class DiskUsageScanner:
                 pass
 
         # 2) Directory-backed safe cache buckets
-        buckets: list[tuple[str, str, list[Path], str, str]] = [
-            (
-                "APT Package Cache",
-                "APT",
-                [Path("/var/cache/apt/archives")],
-                "/var/cache/apt/archives",
-                "sudo apt clean",
-            ),
-            (
-                "DNF Package Cache",
-                "RPM",
-                [Path("/var/cache/dnf"), Path("/var/cache/libdnf5")],
-                "/var/cache/dnf",
-                "sudo dnf clean all",
-            ),
-            (
-                "Pacman Package Cache",
-                "PACMAN",
-                [Path("/var/cache/pacman/pkg")],
-                "/var/cache/pacman/pkg",
-                "sudo paccache -rk2",
-            ),
-            (
-                "Python Pip / UV Cache",
-                "PYTHON",
-                [home / ".cache" / "pip", home / ".cache" / "uv"],
-                "~/.cache/pip + ~/.cache/uv",
-                "rm -rf ~/.cache/pip ~/.cache/uv",
-            ),
-            (
-                "Systemd Journal Logs",
-                "LOGS",
-                [Path("/var/log/journal")],
-                "/var/log/journal",
-                "sudo journalctl --vacuum-time=7d",
-            ),
-            (
-                "Trash & Thumbnails",
-                "CACHE",
-                [home / ".local" / "share" / "Trash", home / ".cache" / "thumbnails"],
-                "~/.local/share/Trash + ~/.cache/thumbnails",
-                "rm -rf ~/.cache/thumbnails/* ~/.local/share/Trash/files/*",
-            ),
-            (
-                "Node / Go Build Caches",
-                "CACHE",
-                [home / ".npm" / "_cacache", home / ".cache" / "go-build"],
-                "~/.npm/_cacache + ~/.cache/go-build",
-                "rm -rf ~/.npm/_cacache ~/.cache/go-build",
-            ),
-            (
-                "Shader / Mesa / NV Cache",
-                "CACHE",
-                [home / ".cache" / "nvidia", home / ".cache" / "mesa_shader_cache"],
-                "~/.cache/nvidia + mesa_shader_cache",
-                "rm -rf ~/.cache/nvidia ~/.cache/mesa_shader_cache",
-            ),
-            (
-                "Unreal Engine DDC",
-                "DCC",
-                [
-                    home / ".cache" / "UnrealEngine" / "Common" / "DerivedDataCache",
-                    home / ".config" / "Epic" / "UnrealEngine" / "Common" / "DerivedDataCache",
-                ],
-                "Unreal DerivedDataCache",
-                "rm -rf ~/.cache/UnrealEngine/Common/DerivedDataCache/*",
-            ),
-        ]
-
-        # Dynamically include active Nuke Disk Cache & Houdini Temp / Sim Cache dirs if present
         from .dcc import safe_rm_command
 
-        nuke_paths = [Path(p) for p in glob.glob("/var/tmp/nuke*") + glob.glob("/tmp/nuke*") if os.path.isdir(p)]
+        if sys.platform == "win32":
+            local_app = Path(os.environ.get("LOCALAPPDATA") or (home / "AppData" / "Local"))
+            temp_dir = Path(os.environ.get("TEMP") or (local_app / "Temp"))
+            buckets: list[tuple[str, str, list[Path], str, str]] = [
+                (
+                    "Windows User Temp",
+                    "CACHE",
+                    [temp_dir],
+                    str(temp_dir),
+                    safe_rm_command(temp_dir, contents_only=True) or "",
+                ),
+                (
+                    "NVIDIA Shader DXCache",
+                    "CACHE",
+                    [local_app / "NVIDIA" / "DXCache", local_app / "NVIDIA" / "GLCache"],
+                    r"%LOCALAPPDATA%\NVIDIA\DXCache + GLCache",
+                    safe_rm_command(local_app / "NVIDIA" / "DXCache", contents_only=True) or "",
+                ),
+                (
+                    "Python Pip / UV Cache",
+                    "PYTHON",
+                    [local_app / "pip" / "Cache", local_app / "uv" / "cache"],
+                    r"%LOCALAPPDATA%\pip\Cache + uv\cache",
+                    "pip cache purge",
+                ),
+                (
+                    "Unreal Engine DDC",
+                    "DCC",
+                    [local_app / "UnrealEngine" / "Common" / "DerivedDataCache"],
+                    "Unreal DerivedDataCache",
+                    safe_rm_command(local_app / "UnrealEngine" / "Common" / "DerivedDataCache", contents_only=True) or "",
+                ),
+            ]
+            buckets = [b for b in buckets if b[4]]
+            nuke_paths = [Path(p) for p in glob.glob(str(temp_dir / "nuke*")) if os.path.isdir(p)]
+            houdini_paths = [Path(p) for p in glob.glob(str(temp_dir / "houdini_temp*")) if os.path.isdir(p)]
+        elif sys.platform == "darwin":
+            caches = home / "Library" / "Caches"
+            buckets = [
+                (
+                    "Homebrew Cache",
+                    "BREW",
+                    [caches / "Homebrew"],
+                    "~/Library/Caches/Homebrew",
+                    "brew cleanup --prune=all",
+                ),
+                (
+                    "Python Pip / UV Cache",
+                    "PYTHON",
+                    [caches / "pip", caches / "uv"],
+                    "~/Library/Caches/pip + uv",
+                    "rm -rf ~/Library/Caches/pip ~/Library/Caches/uv",
+                ),
+                (
+                    "Unreal Engine DDC",
+                    "DCC",
+                    [caches / "UnrealEngine" / "Common" / "DerivedDataCache"],
+                    "Unreal DerivedDataCache",
+                    "rm -rf ~/Library/Caches/UnrealEngine/Common/DerivedDataCache/*",
+                ),
+            ]
+            nuke_paths = [Path(p) for p in glob.glob("/var/tmp/nuke*") + glob.glob("/tmp/nuke*") if os.path.isdir(p)]
+            houdini_paths = [Path(p) for p in glob.glob("/tmp/houdini_temp*") + glob.glob("/var/tmp/houdini_temp*") if os.path.isdir(p)]
+        else:
+            buckets = [
+                (
+                    "APT Package Cache",
+                    "APT",
+                    [Path("/var/cache/apt/archives")],
+                    "/var/cache/apt/archives",
+                    "sudo apt clean",
+                ),
+                (
+                    "DNF Package Cache",
+                    "RPM",
+                    [Path("/var/cache/dnf"), Path("/var/cache/libdnf5")],
+                    "/var/cache/dnf",
+                    "sudo dnf clean all",
+                ),
+                (
+                    "Pacman Package Cache",
+                    "PACMAN",
+                    [Path("/var/cache/pacman/pkg")],
+                    "/var/cache/pacman/pkg",
+                    "sudo paccache -rk2",
+                ),
+                (
+                    "Python Pip / UV Cache",
+                    "PYTHON",
+                    [home / ".cache" / "pip", home / ".cache" / "uv"],
+                    "~/.cache/pip + ~/.cache/uv",
+                    "rm -rf ~/.cache/pip ~/.cache/uv",
+                ),
+                (
+                    "Systemd Journal Logs",
+                    "LOGS",
+                    [Path("/var/log/journal")],
+                    "/var/log/journal",
+                    "sudo journalctl --vacuum-time=7d",
+                ),
+                (
+                    "Trash & Thumbnails",
+                    "CACHE",
+                    [home / ".local" / "share" / "Trash", home / ".cache" / "thumbnails"],
+                    "~/.local/share/Trash + ~/.cache/thumbnails",
+                    "rm -rf ~/.cache/thumbnails/* ~/.local/share/Trash/files/*",
+                ),
+                (
+                    "Node / Go Build Caches",
+                    "CACHE",
+                    [home / ".npm" / "_cacache", home / ".cache" / "go-build"],
+                    "~/.npm/_cacache + ~/.cache/go-build",
+                    "rm -rf ~/.npm/_cacache ~/.cache/go-build",
+                ),
+                (
+                    "Shader / Mesa / NV Cache",
+                    "CACHE",
+                    [home / ".cache" / "nvidia", home / ".cache" / "mesa_shader_cache"],
+                    "~/.cache/nvidia + mesa_shader_cache",
+                    "rm -rf ~/.cache/nvidia ~/.cache/mesa_shader_cache",
+                ),
+                (
+                    "Unreal Engine DDC",
+                    "DCC",
+                    [
+                        home / ".cache" / "UnrealEngine" / "Common" / "DerivedDataCache",
+                        home / ".config" / "Epic" / "UnrealEngine" / "Common" / "DerivedDataCache",
+                    ],
+                    "Unreal DerivedDataCache",
+                    "rm -rf ~/.cache/UnrealEngine/Common/DerivedDataCache/*",
+                ),
+            ]
+            nuke_paths = [Path(p) for p in glob.glob("/var/tmp/nuke*") + glob.glob("/tmp/nuke*") if os.path.isdir(p)]
+            houdini_paths = [Path(p) for p in glob.glob("/tmp/houdini_temp*") + glob.glob("/var/tmp/houdini_temp*") if os.path.isdir(p)]
+
+        # Dynamically include active Nuke Disk Cache & Houdini Temp / Sim Cache dirs if present
         if os.environ.get("NUKE_DISK_CACHE") and os.path.isdir(os.environ["NUKE_DISK_CACHE"]):
             nuke_paths.insert(0, Path(os.environ["NUKE_DISK_CACHE"]))
         if nuke_paths:
@@ -596,7 +733,6 @@ class DiskUsageScanner:
             if ncmd:
                 buckets.append(("Nuke Disk Cache", "DCC", nuke_paths, str(nuke_paths[0]), ncmd))
 
-        houdini_paths = [Path(p) for p in glob.glob("/tmp/houdini_temp*") + glob.glob("/var/tmp/houdini_temp*") if os.path.isdir(p)]
         if os.environ.get("HOUDINI_TEMP_DIR") and os.path.isdir(os.environ["HOUDINI_TEMP_DIR"]):
             houdini_paths.insert(0, Path(os.environ["HOUDINI_TEMP_DIR"]))
         if houdini_paths:

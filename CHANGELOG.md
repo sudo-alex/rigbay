@@ -2,6 +2,19 @@
 
 All notable changes to Rigbay are documented here.
 
+## [0.11.0] - 2026-12-16
+
+### Cross-Platform Support (Linux Primary · Windows Tier-1 · macOS Tier-2)
+- **Zero Linux Regressions**: Every Linux zero-subprocess path (`/proc/*`, `/sys/class/hwmon`, `amdgpu` sysfs, `libnvidia-ml.so.1`, `libX11`, APT/Snap/Flatpak/RPM/Pacman, `~/.config/rigbay`) remains intact behind OS dispatch guards.
+- **Tier-1 Windows Support (Zero Admin, Zero New Dependencies)**:
+  - **NVIDIA Telemetry via `nvml.dll`**: Direct `ctypes.WinDLL` NVML loading for full multi-GPU utilization, VRAM, temperature, power, fan, clocks, P-state, and per-process VRAM tagging.
+  - **AMD / Intel GPU Registry Fallback & Optional LibreHardwareMonitor Bridge**: Reads Windows display adapters via `winreg` when NVML is absent, and auto-detects optional LibreHardwareMonitor web server (`http://127.0.0.1:8085/data.json`, 30s idle backoff) for CPU, motherboard, NVMe temperatures & fan RPMs (cleanly hides `Thermals & Fans` when no sensors are present).
+  - **Native Windows Desktop Polish**: OS-native `%APPDATA%\rigbay\config.json`, Windows 11 DWM Acrylic blur toggle, Win32 click-through Ghost Mode (`WS_EX_TRANSPARENT`), Windows DWM Adaptive accent palette, `Cascadia Mono` / `Consolas` font priority, `rigbayw` windowless GUI script, Start Menu `.lnk` + `HKCU\...\Run` autostart via `rigbay --install-desktop --autostart`, Windows `.exe` VFX/DCC & LLM process classification, `winreg` + Scoop installed apps inventory, Windows `RECLAIM` cache advisor, and portable `rigbay-v<ver>-windows-x64.zip` GitHub Releases.
+- **Tier-2 macOS Support**:
+  - Zero-sudo Apple Silicon / Metal GPU telemetry (`ioreg -c IOAccelerator`), native Quartz ARGB glass & adaptive accent, `SF Mono` / `Menlo` font priority, `~/Library/Application Support/rigbay/config.json`, Homebrew + `/Applications` `.app` inventory, macOS `RECLAIM` caches, and `~/Library/LaunchAgents/com.rigbay.hud.plist` via `--install-desktop --autostart`.
+- **Cross-Platform Collector & UI Fixes**:
+  - Guarded POSIX-only calls (`os.getuid()`, `os.uname()`, `os.getloadavg()`, `st_blocks`, `os.kill(SIGTERM)`), unified cross-platform URL/folder opening in `platform_os.py`, added `psutil.sensors_battery()` laptop battery support, and expanded GitHub Actions CI to test **Linux (`ubuntu-24.04`), Windows (`windows-latest`), and macOS (`macos-latest`)**.
+
 ## [0.10.0] - 2026-12-15
 
 ### Trimmed Complexity & Clean 3-Mode Transparency

@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import sys
 import threading
 import time
 
@@ -61,53 +62,82 @@ class ProcessDccSnapshot:
 
 
 _DCC_RULES: list[tuple[re.Pattern[str], str, str]] = [
-    (re.compile(r"(?:^|/)(?:nukestudio|nukex|nuke\d*\.?\d*)(?:\b|$)", re.I), "Nuke", "COMP"),
-    (re.compile(r"(?:^|/)houdinifx\b", re.I), "Houdini FX", "SIM/COOK"),
-    (re.compile(r"(?:^|/)hindie\b", re.I), "Houdini Indie", "SIM/COOK"),
-    (re.compile(r"(?:^|/)(?:houdinicore|houdini)\b", re.I), "Houdini", "SIM/COOK"),
-    (re.compile(r"(?:^|/)(?:hython|hbatch|pdg)\b", re.I), "Hython / PDG", "SIM/COOK"),
-    (re.compile(r"(?:^|/)karma\b", re.I), "Karma XPU", "RENDER"),
-    (re.compile(r"(?:^|/)husk\b", re.I), "Husk USD", "RENDER"),
-    (re.compile(r"(?:^|/)mantra\b", re.I), "Mantra", "RENDER"),
+    (re.compile(r"(?:^|[/\\])(?:nukestudio|nukex|nuke\d*\.?\d*)(?:\.exe)?(?:\b|$)", re.I), "Nuke", "COMP"),
+    (re.compile(r"(?:^|[/\\])houdinifx(?:\.exe)?\b", re.I), "Houdini FX", "SIM/COOK"),
+    (re.compile(r"(?:^|[/\\])hindie(?:\.exe)?\b", re.I), "Houdini Indie", "SIM/COOK"),
+    (re.compile(r"(?:^|[/\\])(?:houdinicore|houdini)(?:\.exe)?\b", re.I), "Houdini", "SIM/COOK"),
+    (re.compile(r"(?:^|[/\\])(?:hython|hbatch|pdg)(?:\.exe)?\b", re.I), "Hython / PDG", "SIM/COOK"),
+    (re.compile(r"(?:^|[/\\])karma(?:\.exe)?\b", re.I), "Karma XPU", "RENDER"),
+    (re.compile(r"(?:^|[/\\])husk(?:\.exe)?\b", re.I), "Husk USD", "RENDER"),
+    (re.compile(r"(?:^|[/\\])mantra(?:\.exe)?\b", re.I), "Mantra", "RENDER"),
     (re.compile(r"shadercompilewo", re.I), "Unreal Shaders", "SHADER"),
     (re.compile(r"unrealbuildtool|ubt\b|unreallightmass", re.I), "Unreal Build", "BUILD"),
     (re.compile(r"unrealeditor", re.I), "Unreal Editor", "DCC"),
-    (re.compile(r"(?:^|/)blender\b", re.I), "Blender", "3D"),
-    (re.compile(r"(?:^|/)(?:maya\.bin|mayabatch|maya)\b", re.I), "Maya", "3D"),
-    (re.compile(r"(?:^|/)kick\b.*(?:arnold|\.ass)", re.I), "Arnold", "RENDER"),
-    (re.compile(r"(?:^|/)resolve\b", re.I), "DaVinci Resolve", "COLOR"),
+    (re.compile(r"(?:^|[/\\])blender(?:\.exe)?\b", re.I), "Blender", "3D"),
+    (re.compile(r"(?:^|[/\\])(?:maya\.bin|mayabatch|maya)(?:\.exe)?\b", re.I), "Maya", "3D"),
+    (re.compile(r"(?:^|[/\\])kick(?:\.exe)?\b.*(?:arnold|\.ass)", re.I), "Arnold", "RENDER"),
+    (re.compile(r"(?:^|[/\\])resolve(?:\.exe)?\b", re.I), "DaVinci Resolve", "COLOR"),
     (re.compile(r"substance.*(?:painter|designer|sampler)", re.I), "Substance 3D", "TEX"),
-    (re.compile(r"(?:^|/)mari\b", re.I), "Mari", "TEX"),
-    (re.compile(r"(?:^|/)katana\b", re.I), "Katana", "LOOKDEV"),
-    (re.compile(r"(?:^|/)natron\b", re.I), "Natron", "COMP"),
-    (re.compile(r"(?:^|/)redshift", re.I), "Redshift", "RENDER"),
+    (re.compile(r"(?:^|[/\\])mari(?:\.exe)?\b", re.I), "Mari", "TEX"),
+    (re.compile(r"(?:^|[/\\])katana(?:\.exe)?\b", re.I), "Katana", "LOOKDEV"),
+    (re.compile(r"(?:^|[/\\])natron(?:\.exe)?\b", re.I), "Natron", "COMP"),
+    (re.compile(r"(?:^|[/\\])redshift", re.I), "Redshift", "RENDER"),
 ]
 
 
 def classify_dcc_app(comm: str, cmdline: str = "") -> tuple[str, str]:
     """Identify VFX/3D DCC app and pipeline role from process comm + cmdline."""
-    hay = f"{comm} {cmdline}".strip()
+    clean_comm = comm[:-4] if comm.lower().endswith(".exe") else comm
+    hay = f"{clean_comm} {cmdline}".strip()
     if not hay:
         return "", ""
     for rx, app_name, role in _DCC_RULES:
-        if rx.search(comm) or rx.search(hay):
+        if rx.search(clean_comm) or rx.search(hay):
             return app_name, role
     return "", ""
 
 
-_UNSAFE_RM_TARGETS = frozenset({"/", "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/opt", "/proc", "/root", "/run", "/sbin", "/sys", "/tmp", "/usr", "/var", "/var/tmp"})
+_UNSAFE_RM_TARGETS = frozenset({
+    "/", "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/opt", "/proc", "/root",
+    "/run", "/sbin", "/sys", "/tmp", "/usr", "/var", "/var/tmp",
+    "/applications", "/library", "/system", "/users",
+})
 
 
 def safe_rm_command(path: str | Path, contents_only: bool = True) -> str | None:
-    """Build a shell-quoted rm -rf cleanup command, refusing root/home/system directories."""
+    """Build a safe read-only cleanup command, refusing root/home/system directories on all OSes."""
     raw = os.path.expanduser(str(path)).strip()
     if not raw:
         return None
-    real = os.path.realpath(raw).rstrip("/") or "/"
-    home_real = os.path.realpath(str(Path.home())).rstrip("/")
-    if real in _UNSAFE_RM_TARGETS or real == home_real or len(Path(real).parts) < 3:
+    real = os.path.realpath(raw)
+    home_real = os.path.realpath(str(Path.home()))
+    if sys.platform == "win32":
+        norm = real.rstrip("\\/").lower()
+        home_norm = home_real.rstrip("\\/").lower()
+        win_sys = os.environ.get("SystemRoot", r"C:\Windows").rstrip("\\/").lower()
+        parts = Path(real).parts
+        if (
+            not norm
+            or len(parts) < 3
+            or norm == home_norm
+            or norm == win_sys
+            or norm.endswith(":\\users")
+            or norm.endswith(":\\program files")
+            or norm.endswith(":\\program files (x86)")
+        ):
+            return None
+        ps_escaped = real.replace("'", "''")
+        return (
+            f"Remove-Item -Recurse -Force '{ps_escaped}\\*'"
+            if contents_only
+            else f"Remove-Item -Recurse -Force '{ps_escaped}'"
+        )
+
+    real_posix = real.rstrip("/") or "/"
+    home_posix = home_real.rstrip("/")
+    if real_posix.lower() in _UNSAFE_RM_TARGETS or real_posix == home_posix or len(Path(real_posix).parts) < 3:
         return None
-    quoted = shlex.quote(real)
+    quoted = shlex.quote(real_posix)
     return f"rm -rf {quoted}/*" if contents_only else f"rm -rf {quoted}"
 
 
@@ -130,25 +160,56 @@ def discover_dcc_cache_paths() -> list[tuple[str, str, str, str]]:
         seen.add(real)
         out.append((app, label, real, cmd))
 
-    # 1) Nuke Disk Cache ($NUKE_DISK_CACHE, /var/tmp/nuke-u*, /tmp/nuke*)
     nuke_env = os.environ.get("NUKE_DISK_CACHE", "").strip()
     if nuke_env:
         add("NUKE", "Nuke Disk Cache", nuke_env, contents_only=True)
+    h_env = os.environ.get("HOUDINI_TEMP_DIR", "").strip()
+    if h_env:
+        add("HOUDINI", "Houdini Temp Cache", h_env, contents_only=True)
+
+    if sys.platform == "win32":
+        local_app = Path(os.environ.get("LOCALAPPDATA") or (home / "AppData" / "Local"))
+        temp_dir = Path(os.environ.get("TEMP") or (local_app / "Temp"))
+        for pat in (str(temp_dir / "nuke*"), str(home / ".nuke" / "TileCache")):
+            for hit in sorted(glob.glob(pat)):
+                if os.path.isdir(hit):
+                    add("NUKE", "Nuke Disk Cache", hit, contents_only=True)
+        for hit in sorted(glob.glob(str(temp_dir / "houdini_temp*"))):
+            if os.path.isdir(hit):
+                add("HOUDINI", "Houdini Temp Cache", hit, contents_only=True)
+        ddc_win = local_app / "UnrealEngine" / "Common" / "DerivedDataCache"
+        if ddc_win.is_dir():
+            add("UNREAL", "Unreal Engine DDC", ddc_win, contents_only=True)
+        for hit in sorted(glob.glob(str(temp_dir / "blender_*"))):
+            if os.path.isdir(hit):
+                add("BLENDER", "Blender Temp", hit, contents_only=False)
+        return out
+
+    if sys.platform == "darwin":
+        for pat in ("/var/tmp/nuke*", "/tmp/nuke*", str(home / ".nuke" / "TileCache")):
+            for hit in sorted(glob.glob(pat)):
+                if os.path.isdir(hit):
+                    add("NUKE", "Nuke Disk Cache", hit, contents_only=True)
+        for pat in ("/tmp/houdini_temp*", "/var/tmp/houdini_temp*"):
+            for hit in sorted(glob.glob(pat)):
+                if os.path.isdir(hit):
+                    add("HOUDINI", "Houdini Temp Cache", hit, contents_only=True)
+        ddc_mac = home / "Library" / "Caches" / "UnrealEngine" / "Common" / "DerivedDataCache"
+        if ddc_mac.is_dir():
+            add("UNREAL", "Unreal Engine DDC", ddc_mac, contents_only=True)
+        return out
+
+    # Linux paths (unchanged)
     for pat in ("/var/tmp/nuke-u*", "/var/tmp/nuke*", "/tmp/nuke-u*", str(home / ".nuke" / "TileCache")):
         for hit in sorted(glob.glob(pat)):
             if os.path.isdir(hit):
                 add("NUKE", "Nuke Disk Cache", hit, contents_only=True)
 
-    # 2) Houdini Temp / Sim Cache ($HOUDINI_TEMP_DIR, /tmp/houdini_temp*)
-    h_env = os.environ.get("HOUDINI_TEMP_DIR", "").strip()
-    if h_env:
-        add("HOUDINI", "Houdini Temp Cache", h_env, contents_only=True)
     for pat in ("/tmp/houdini_temp*", "/var/tmp/houdini_temp*"):
         for hit in sorted(glob.glob(pat)):
             if os.path.isdir(hit):
                 add("HOUDINI", "Houdini Temp Cache", hit, contents_only=True)
 
-    # 3) Unreal Engine DerivedDataCache (DDC)
     for ddc in (
         home / ".cache" / "UnrealEngine" / "Common" / "DerivedDataCache",
         home / ".config" / "Epic" / "UnrealEngine" / "Common" / "DerivedDataCache",
@@ -156,7 +217,6 @@ def discover_dcc_cache_paths() -> list[tuple[str, str, str, str]]:
         if ddc.is_dir():
             add("UNREAL", "Unreal Engine DDC", ddc, contents_only=True)
 
-    # 4) Blender temp / autosave scratch
     for hit in sorted(glob.glob("/tmp/blender_*")):
         if os.path.isdir(hit):
             add("BLENDER", "Blender Temp", hit, contents_only=False)

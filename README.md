@@ -2,7 +2,7 @@
 
 # RIGBAY
 
-**Conky-light, auto-generated multi-design Linux workstation HUD**  
+**Conky-light, auto-generated multi-design workstation HUD (Linux · Windows · macOS)**  
 *For multi-GPU local LLMs, VFX/3D DCC pipelines, high-core CPUs, gaming, and desktop ricing.*
 
 [![CI](https://github.com/sudo-alex/rigbay/actions/workflows/ci.yml/badge.svg)](https://github.com/sudo-alex/rigbay/actions/workflows/ci.yml)
@@ -34,38 +34,37 @@ Most Linux system monitors are either terminal TUIs (`btop`, `nvtop`), heavy Ele
 - **htop Per-Core Bars & 256-Core Heatmap (`HTOP | HEAT | EQ`)**: Single-read `/proc/stat` `USR / SYS / IOWait` per-core stacked bars (1/2/4/8 columns) + ultra-dense 2D `HEAT` tile grid with CCD/NUMA group spacing and hover inspection (`C095 94% (U78 S12 W4)`).
 - **Slim 42px Edge Dock Bar (`B`) & Composite Profiles**: Collapse the full HUD into a sleek horizontal top/bottom ticker bar with clickable telemetry pills, or switch Design + Palette + View + Opacity + Mode in one click.
 - **Collapsible Modules & Custom Views (`1–5`)**: Click any section header to collapse/expand, save your own layouts, inspect disk hotspots & read-only `RECLAIM` space cleanup commands (old Ubuntu/Debian kernels, APT/Pip/UV caches, DCC caches), and browse installed packages (`APT`, `Snap`, `Flatpak`, `RPM`, `Pacman`, `pip`, `Cargo`, `npm`).
-- **Native Wayland + X11 Transparency & Custom Backdrops**: Three clean modes — **Off (`100%` Solid)**, **Glass** (32-bit ARGB per-pixel translucency), and **Window** (whole-window fade) — with a **Smart Transparency Advisor** marking the best mode for your live session, plus optional **Terminator-style custom background images** (`--bg-image`) with soft readability blur, darkness scrim, and subtle built-in architectural textures (`--bg-preset`).
+- **Cross-Platform (Linux Primary · Windows Tier-1 · macOS Tier-2)**:
+  - **Linux**: Zero-subprocess `/proc`, `/sys/class/hwmon`, `amdgpu` sysfs, `libnvidia-ml.so.1`, Wayland & X11 transparency, APT/Snap/Flatpak/RPM/Pacman.
+  - **Windows**: Full NVIDIA telemetry via `nvml.dll` (zero admin/dependencies), AMD/Intel registry fallback, optional **LibreHardwareMonitor** (`127.0.0.1:8085`) auto-detection for CPU/motherboard/NVMe temps & fans, Windows 11 DWM Acrylic blur, click-through Ghost Mode, Start Menu & Startup integration, plus portable `rigbay.exe` `.zip` releases.
+  - **macOS**: Zero-sudo Apple Silicon / Metal GPU telemetry (`IOAccelerator`), native Quartz ARGB glass, Homebrew & `/Applications` package inventory, and LaunchAgent autostart.
 
 ---
 
 ## Install
 
-### Option 1: PyPI via `pipx` or `uv` (Recommended — all Linux distros)
+### Option 1: PyPI via `pipx` or `uv` (Recommended — Linux, Windows, macOS)
 
 ```bash
-# Using pipx (recommended for Ubuntu 24.04 / 26.04 LTS, Debian, Fedora, Arch)
+# Using pipx or uv (all OSes)
 pipx install rigbay
+# or: uv tool install rigbay
 
-# Or using uv
-uv tool install rigbay
-
-# Launch Rigbay
+# Launch Rigbay (on Windows you can also run `rigbayw` for a windowless launch)
 rigbay
 
-# Optional: add application menu launcher, SVG icon, and login autostart
+# Optional: add OS app launcher / Start Menu shortcut and login autostart
 rigbay --install-desktop --autostart
 ```
 
-> **Tip (Reuse distro PyQt6 for a tiny ~150 KB install):**  
+> **Linux Tip (Reuse distro PyQt6 for a tiny ~150 KB install):**  
 > `sudo apt install python3-pyqt6 python3-psutil && pipx install --system-site-packages rigbay`
 
-### Option 2: Native `.deb` Package (Ubuntu 24.04 / 26.04 LTS, Kubuntu, Debian)
+### Option 2: Portable Windows `.zip` or Native Linux `.deb`
 
-Download `rigbay_<version>_all.deb` from [GitHub Releases](https://github.com/sudo-alex/rigbay/releases) and install with:
-
-```bash
-sudo apt install ./rigbay_*_all.deb
-```
+Download from [GitHub Releases](https://github.com/sudo-alex/rigbay/releases):
+- **Windows (zero Python required):** Download `rigbay-v<version>-windows-x64.zip`, extract, and run `rigbay.exe` *(optional: run `rigbay.exe --install-desktop --autostart` for Start Menu + login startup)*.
+- **Ubuntu 24.04 / 26.04 LTS, Kubuntu, Debian:** `sudo apt install ./rigbay_*_all.deb`
 
 ### Option 3: From Source
 

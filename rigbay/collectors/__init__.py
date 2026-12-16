@@ -9,7 +9,7 @@ from .dcc import (
     classify_dcc_app,
     discover_dcc_cache_paths,
 )
-from .gpu import GpuCollector, GpuMetrics, GpuProcess
+from .gpu import GpuCollector, GpuMetrics, GpuProcess, parse_macos_ioreg_gpu
 from .llm import LlmCollector, LlmMetrics, parse_prometheus_metrics, shorten_model_name
 from .network import (
     InterfaceMetrics,
@@ -40,6 +40,7 @@ from .system import (
     SystemSnapshot,
     TempReading,
     WorkloadBadge,
+    parse_librehardwaremonitor_json,
     parse_proc_stat_cores,
 )
 
@@ -81,6 +82,8 @@ __all__ = [
     "classify_dcc_app",
     "detect_old_kernels_from_dpkg_status",
     "discover_dcc_cache_paths",
+    "parse_librehardwaremonitor_json",
+    "parse_macos_ioreg_gpu",
     "parse_proc_net_dev",
     "parse_proc_net_tcp",
     "parse_proc_stat_cores",

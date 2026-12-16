@@ -1,3 +1,3 @@
-"""Rigbay — Conky-light, auto-generated multi-design Linux resource HUD."""
+"""Rigbay — Conky-light, auto-generated multi-design workstation HUD (Linux, Windows, macOS)."""
 
-__version__ = "0.10.0"
+__version__ = "0.11.0"

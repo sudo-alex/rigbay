@@ -47,6 +47,7 @@ from ..collectors import (
     SystemSnapshot,
     TopProcessEntry,
 )
+from ..platform_os import IS_WINDOWS, open_path, open_url
 from ..theme import DESIGNS, ThemePalette, UIDesignSpec, hex_rgba, load_color, pick_mono_font_family, thermal_color
 from .widgets import (
     HtopCoreMatrix,
@@ -197,15 +198,7 @@ class GpuModuleBody(QWidget):
 
     @staticmethod
     def _open_url(url: str) -> None:
-        from urllib.parse import urlparse
-
-        parsed = urlparse(url.strip())
-        if parsed.scheme not in ("http", "https") or not parsed.netloc:
-            return
-        try:
-            subprocess.Popen(["xdg-open", parsed.geturl()], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        except OSError:
-            pass
+        open_url(url.strip())
 
     @staticmethod
     def _copy_text(txt: str) -> None:
@@ -726,21 +719,35 @@ class BatteryModuleBody(QWidget):
     def update_battery(self, animate: bool = True) -> tuple[str, str | None]:
         pal = self._palette
         bats = sorted(glob.glob("/sys/class/power_supply/BAT*"))
-        if not bats:
-            return "NO BATTERY", None
-        bdir = Path(bats[0])
+        if bats:
+            bdir = Path(bats[0])
+            try:
+                cap = float((bdir / "capacity").read_text().strip())
+            except OSError:
+                cap = 0.0
+            try:
+                status = (bdir / "status").read_text().strip().upper()
+            except OSError:
+                status = "UNKNOWN"
+            col = pal.hot if cap <= 15 else (pal.warn if cap <= 30 else pal.ok)
+            self._bar.set_value(cap, color_start=pal.accent, color_end=col, animate=animate)
+            self._info.setText(f"{bdir.name} · {status} · {cap:.0f}%")
+            return f"{cap:.0f}% · {status}", (pal.hot if cap <= 15 else None)
+
         try:
-            cap = float((bdir / "capacity").read_text().strip())
-        except OSError:
-            cap = 0.0
-        try:
-            status = (bdir / "status").read_text().strip().upper()
-        except OSError:
-            status = "UNKNOWN"
-        col = pal.hot if cap <= 15 else (pal.warn if cap <= 30 else pal.ok)
-        self._bar.set_value(cap, color_start=pal.accent, color_end=col, animate=animate)
-        self._info.setText(f"{bdir.name} · {status} · {cap:.0f}%")
-        return f"{cap:.0f}% · {status}", (pal.hot if cap <= 15 else None)
+            import psutil
+
+            bat = psutil.sensors_battery()
+            if bat is not None:
+                cap = max(0.0, min(100.0, float(bat.percent)))
+                status = "CHARGING" if bat.power_plugged else "DISCHARGING"
+                col = pal.hot if cap <= 15 else (pal.warn if cap <= 30 else pal.ok)
+                self._bar.set_value(cap, color_start=pal.accent, color_end=col, animate=animate)
+                self._info.setText(f"BATTERY · {status} · {cap:.0f}%")
+                return f"{cap:.0f}% · {status}", (pal.hot if cap <= 15 else None)
+        except Exception:
+            pass
+        return "NO BATTERY", None
 
     def step_animation(self, dt: float, elapsed: float) -> bool:
         return self._bar.step_animation(dt, elapsed)
@@ -1233,8 +1240,13 @@ class _ProcRow(QFrame):
             except Exception:
                 pass
             try:
-                os.kill(entry.pid, signal.SIGTERM)
-            except OSError as exc:
+                if IS_WINDOWS:
+                    import psutil
+
+                    psutil.Process(entry.pid).terminate()
+                else:
+                    os.kill(entry.pid, signal.SIGTERM)
+            except Exception as exc:
                 QMessageBox.warning(self, "Terminate Failed", f"Could not signal PID {entry.pid}: {exc}")
 
 
@@ -1576,13 +1588,7 @@ class _UsageRow(QFrame):
 
     def _open_fm(self) -> None:
         target = self._entry.path if self._entry.is_dir else os.path.dirname(self._entry.path)
-        real = os.path.realpath(target)
-        if not os.path.exists(real):
-            return
-        try:
-            subprocess.Popen(["xdg-open", real], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        except OSError:
-            pass
+        open_path(target)
 
     def _copy_path(self) -> None:
         cb = QApplication.clipboard()
@@ -1626,8 +1632,9 @@ class DiskBreakdownModuleBody(QWidget):
         self._btn_home = QPushButton("~ HOME")
         self._btn_home.clicked.connect(lambda: self.explore_path(str(Path.home())))
 
-        self._btn_root = QPushButton("/ ROOT")
-        self._btn_root.clicked.connect(lambda: self.explore_path("/"))
+        root_dir = (os.environ.get("SystemDrive", "C:") + "\\") if IS_WINDOWS else "/"
+        self._btn_root = QPushButton("C:\\ ROOT" if IS_WINDOWS else "/ ROOT")
+        self._btn_root.clicked.connect(lambda: self.explore_path(root_dir))
 
         self._btn_up = QPushButton("↑ UP")
         self._btn_up.setVisible(False)
@@ -1702,12 +1709,14 @@ class DiskBreakdownModuleBody(QWidget):
         self._current_path = os.path.abspath(os.path.expanduser(path))
         self._btn_hot.setChecked(False)
         self._btn_reclaim.setChecked(False)
-        self._btn_up.setVisible(self._current_path != "/")
+        p = Path(self._current_path)
+        self._btn_up.setVisible(p.parent != p)
         self._path_lbl.setText(f"DIR // {self._current_path}")
         self._start("dir", self._current_path)
 
     def _go_up(self) -> None:
-        self.explore_path(os.path.dirname(self._current_path.rstrip("/")) or "/")
+        p = Path(self._current_path)
+        self.explore_path(str(p.parent))
 
     def rescan(self) -> None:
         if self._mode == "hotspots":
@@ -1908,6 +1917,10 @@ class PackagesModuleBody(QWidget):
         "flatpak": "Flatpak",
         "rpm": "RPM",
         "pacman": "Pacman",
+        "win": "Apps",
+        "scoop": "Scoop",
+        "brew": "Brew",
+        "app": "Apps",
         "pip": "Pip",
         "cargo": "Cargo",
     }

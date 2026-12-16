@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import sys
 import tempfile
 import threading
 import time
@@ -154,7 +155,13 @@ class TestCollectors(unittest.TestCase):
     def test_package_collector(self) -> None:
         inv = PackageCollector.collect_all()
         self.assertGreater(len(inv.entries), 0)
-        self.assertIn("apt-manual", inv.counts)
+        if sys.platform == "win32":
+            self.assertIn("win", inv.counts)
+            self.assertIn("pip", inv.counts)
+        elif sys.platform == "darwin":
+            self.assertIn("pip", inv.counts)
+        else:
+            self.assertIn("apt-manual", inv.counts)
 
     def test_llm_prometheus_parser_and_tok_s_delta(self) -> None:
         sample1 = """
@@ -594,11 +601,12 @@ class TestHeadlessModularUI(unittest.TestCase):
             cfg.save(clean_out)
             self.assertNotIn("_ephemeral", clean_out.read_text(encoding="utf-8"))
 
-        # install.sh --plan executes cleanly across distros
-        inst = Path(__file__).resolve().parent.parent / "install.sh"
-        proc = subprocess.run([str(inst), "--plan"], capture_output=True, text=True, timeout=10, check=False)
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("rigbay.svg", proc.stdout)
+        # install.sh --plan executes cleanly on Linux
+        if sys.platform.startswith("linux"):
+            inst = Path(__file__).resolve().parent.parent / "install.sh"
+            proc = subprocess.run([str(inst), "--plan"], capture_output=True, text=True, timeout=10, check=False)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("rigbay.svg", proc.stdout)
 
         # pipx/uv desktop integration helper installs & uninstalls cleanly
         from unittest.mock import patch
@@ -606,15 +614,29 @@ class TestHeadlessModularUI(unittest.TestCase):
 
         self.assertTrue(bundled_icon_path().exists())
         with tempfile.TemporaryDirectory() as td:
-            env = {"XDG_DATA_HOME": str(Path(td) / "share"), "XDG_CONFIG_HOME": str(Path(td) / "config")}
-            with patch.dict(os.environ, env, clear=False):
-                written = install_desktop_integration(autostart=True)
-                self.assertEqual(len(written), 3)
-                self.assertTrue((Path(td) / "share" / "applications" / "rigbay.desktop").exists())
-                self.assertTrue((Path(td) / "share" / "icons" / "hicolor" / "scalable" / "apps" / "rigbay.svg").exists())
-                self.assertTrue((Path(td) / "config" / "autostart" / "rigbay.desktop").exists())
-                removed = uninstall_desktop_integration()
-                self.assertEqual(len(removed), 3)
+            if sys.platform.startswith("linux"):
+                env = {"XDG_DATA_HOME": str(Path(td) / "share"), "XDG_CONFIG_HOME": str(Path(td) / "config")}
+                with patch.dict(os.environ, env, clear=False):
+                    written = install_desktop_integration(autostart=True)
+                    self.assertEqual(len(written), 3)
+                    self.assertTrue((Path(td) / "share" / "applications" / "rigbay.desktop").exists())
+                    self.assertTrue((Path(td) / "share" / "icons" / "hicolor" / "scalable" / "apps" / "rigbay.svg").exists())
+                    self.assertTrue((Path(td) / "config" / "autostart" / "rigbay.desktop").exists())
+                    removed = uninstall_desktop_integration()
+                    self.assertEqual(len(removed), 3)
+            elif sys.platform == "darwin":
+                with patch.object(Path, "home", return_value=Path(td)):
+                    written = install_desktop_integration(autostart=True)
+                    self.assertEqual(len(written), 1)
+                    self.assertTrue((Path(td) / "Library" / "LaunchAgents" / "com.rigbay.hud.plist").exists())
+                    removed = uninstall_desktop_integration()
+                    self.assertEqual(len(removed), 1)
+            elif sys.platform == "win32":
+                with patch.dict(os.environ, {"APPDATA": td}, clear=False):
+                    written = install_desktop_integration(autostart=False)
+                    self.assertGreaterEqual(len(written), 1)
+                    removed = uninstall_desktop_integration()
+                    self.assertGreaterEqual(len(removed), 1)
 
     def test_tray_cli_flags_tooltip_and_middle_click_dock(self) -> None:
         from PyQt6.QtWidgets import QApplication, QSystemTrayIcon
@@ -679,17 +701,21 @@ class TestHeadlessModularUI(unittest.TestCase):
         self.assertIsNone(safe_rm_command("/"))
         self.assertIsNone(safe_rm_command("/tmp"))
         self.assertIsNone(safe_rm_command(str(Path.home())))
-        qcmd = safe_rm_command("/tmp/My Nuke Cache/dir", contents_only=True)
-        self.assertIsNotNone(qcmd)
-        self.assertIn("'/tmp/My Nuke Cache/dir'/*", qcmd or "")
+        with tempfile.TemporaryDirectory() as td_rm:
+            spaced = Path(td_rm) / "My Nuke Cache" / "dir"
+            spaced.mkdir(parents=True, exist_ok=True)
+            qcmd = safe_rm_command(spaced, contents_only=True)
+            self.assertIsNotNone(qcmd)
+            self.assertIn("My Nuke Cache", qcmd or "")
 
-        # 3) Config 0600 permissions when llm_api_key is set + RIGBAY_LLM_API_KEY env fallback
+        # 3) Config 0600 permissions on POSIX when llm_api_key is set + RIGBAY_LLM_API_KEY env fallback
         with tempfile.TemporaryDirectory() as td:
             sec_path = Path(td) / "sec.json"
             c = RigbayConfig(llm_api_key="sk-test-secret", _ephemeral=True)
             c.save(sec_path)
-            mode = stat.S_IMODE(sec_path.stat().st_mode)
-            self.assertEqual(mode, 0o600)
+            if sys.platform != "win32":
+                mode = stat.S_IMODE(sec_path.stat().st_mode)
+                self.assertEqual(mode, 0o600)
 
             with patch.dict(os.environ, {"RIGBAY_LLM_API_KEY": "env-secret-123"}, clear=False):
                 lc = LlmCollector(api_key="", auto_start=False)
@@ -723,13 +749,19 @@ class TestHeadlessModularUI(unittest.TestCase):
                     _ = win.grab()
                 self.assertIsNotNone(win._shell_cache_pm)
 
-                # Smart Transparency Advisor detects X11 compositor OFF cleanly
-                win._x11_diag = X11DiagInfo(True, ":0", False, 0, 32, None, 0, "off")
-                win._cfg.opacity_mode = "glass"
-                rec, banner, tag = win._transparency_advice()
-                self.assertEqual(rec, "off")
-                self.assertIn("Compositor OFF", banner)
-                self.assertIn("NO COMPOSITOR", tag)
+                # Smart Transparency Advisor detects platform / X11 compositor state cleanly
+                if sys.platform.startswith("linux"):
+                    win._x11_diag = X11DiagInfo(True, ":0", False, 0, 32, None, 0, "off")
+                    win._cfg.opacity_mode = "glass"
+                    rec, banner, tag = win._transparency_advice()
+                    self.assertEqual(rec, "off")
+                    self.assertIn("Compositor OFF", banner)
+                    self.assertIn("NO COMPOSITOR", tag)
+                else:
+                    win._cfg.opacity_mode = "glass"
+                    rec, banner, tag = win._transparency_advice()
+                    self.assertEqual(rec, "glass")
+                    self.assertIn("Native Glass", banner)
 
                 # 0-GPU laptop fallback updates hero dial labels to RAM USED / RAM FREE
                 win._hero.update_summary(0.0, 0.0, 0.0, 0.0, 22.0, 48.0, animate=False, ram_used_gib=12.4, ram_tot_gib=32.0)
@@ -885,7 +917,12 @@ class TestHeadlessModularUI(unittest.TestCase):
             self.assertTrue(win._timer.isActive())
 
             # 2) Ghost Mode toggles cleanly, keeps timer running, preserves position & persistent QMenu!
-            with patch("rigbay.ui.main_window.is_wayland_platform", return_value=False):
+            with (
+                patch("rigbay.ui.main_window.IS_LINUX", True),
+                patch("rigbay.ui.main_window.IS_WINDOWS", False),
+                patch("rigbay.ui.main_window.IS_MACOS", False),
+                patch("rigbay.ui.main_window.is_wayland_platform", return_value=False),
+            ):
                 pos_before = QPoint(win.pos())
                 win.toggle_ghost_mode()
                 app.processEvents()
@@ -1008,12 +1045,13 @@ class TestHeadlessModularUI(unittest.TestCase):
             self.assertEqual(downgraded.design, "nerv")
             self.assertEqual(downgraded.auto_profile_game, "GAMING HUD")
 
-            # 6) Valid hex accent_override is preserved; non-secret save uses 0644, secret uses 0600
+            # 6) Valid hex accent_override is preserved; non-secret save uses 0644 on POSIX
             valid_p = root / "valid_accent.json"
             cfg_ok = RigbayConfig(accent_override="#00ffaa", llm_api_key="", _ephemeral=True)
             cfg_ok.save(valid_p)
             self.assertEqual(RigbayConfig.load(valid_p).accent_override, "#00ffaa")
-            self.assertEqual(stat.S_IMODE(valid_p.stat().st_mode), 0o644)
+            if sys.platform != "win32":
+                self.assertEqual(stat.S_IMODE(valid_p.stat().st_mode), 0o644)
 
     def test_v010_security_guards_ssrf_url_pid_reuse_desktop_ipv6(self) -> None:
         from unittest.mock import MagicMock, patch
@@ -1030,13 +1068,21 @@ class TestHeadlessModularUI(unittest.TestCase):
         self.assertEqual(lc._http_get("file:///etc/passwd"), (0, ""))
         self.assertEqual(lc._http_get("ftp://127.0.0.1/test"), (0, ""))
 
-        # 2) URL scheme guard: GpuModuleBody._open_url rejects non-http/https
-        with patch("rigbay.ui.modules.subprocess.Popen") as popen_mock:
-            GpuModuleBody._open_url("file:///etc/passwd")
-            GpuModuleBody._open_url("javascript:alert(1)")
-            popen_mock.assert_not_called()
-            GpuModuleBody._open_url("http://127.0.0.1:8080")
-            popen_mock.assert_called_once()
+        # 2) URL scheme guard: GpuModuleBody._open_url rejects non-http/https across all OSes
+        if sys.platform == "win32":
+            with patch("rigbay.platform_os.os.startfile", create=True) as start_mock:
+                GpuModuleBody._open_url("file:///etc/passwd")
+                GpuModuleBody._open_url("javascript:alert(1)")
+                start_mock.assert_not_called()
+                GpuModuleBody._open_url("http://127.0.0.1:8080")
+                start_mock.assert_called_once()
+        else:
+            with patch("rigbay.platform_os.subprocess.Popen") as popen_mock:
+                GpuModuleBody._open_url("file:///etc/passwd")
+                GpuModuleBody._open_url("javascript:alert(1)")
+                popen_mock.assert_not_called()
+                GpuModuleBody._open_url("http://127.0.0.1:8080")
+                popen_mock.assert_called_once()
 
         # 3) Kill guard: refuses PID <= 1, self PID, and PID-reuse process name mismatch
         _ = QApplication.instance() or QApplication([])
@@ -1061,6 +1107,7 @@ class TestHeadlessModularUI(unittest.TestCase):
             ):
                 row._confirm_kill(TopProcessEntry(99999, "Nuke15", "/opt/Nuke15/Nuke15", 10.0, 2.0, 0.0, "DCC"))
             kill_mock.assert_not_called()
+            fake_proc.terminate.assert_not_called()
             self.assertEqual(warn_mock.call_count, 3)
 
             # Matching prettified DCC name ("Houdini FX" with real binary "houdinifx") IS allowed!
@@ -1072,7 +1119,10 @@ class TestHeadlessModularUI(unittest.TestCase):
                 patch("psutil.Process", return_value=dcc_proc),
             ):
                 row._confirm_kill(TopProcessEntry(88888, "Houdini FX", "/opt/hfs20.5/bin/houdinifx", 50.0, 8.0, 0.0, "DCC"))
-            kill_mock.assert_called_once()
+            if sys.platform == "win32":
+                dcc_proc.terminate.assert_called_once()
+            else:
+                kill_mock.assert_called_once()
 
         # 4) Desktop Exec= quoting for paths with spaces
         self.assertEqual(_quote_desktop_arg("/usr/bin/rigbay"), "/usr/bin/rigbay")
@@ -1145,6 +1195,156 @@ class TestHeadlessModularUI(unittest.TestCase):
             win._handle_auto_profile("GAME")
             self.assertIsNone(win._auto_saved_baseline, "Missing profile must not save stale baseline")
             win._cfg.auto_profile = False
+        finally:
+            win.close()
+            app.processEvents()
+
+    def test_v011_cross_platform_windows_and_macos_support(self) -> None:
+        from unittest.mock import patch
+        from PyQt6.QtWidgets import QApplication
+        from rigbay.collectors import parse_librehardwaremonitor_json, parse_macos_ioreg_gpu
+        from rigbay.config import config_dir
+        from rigbay.platform_os import current_user_tag, open_url
+        from rigbay.ui.main_window import RigbayWindow
+
+        # 1) Platform helpers & OS-native config_dir() paths
+        self.assertTrue(len(current_user_tag()) > 0)
+        self.assertFalse(open_url("file:///etc/passwd"))
+        self.assertFalse(open_url("javascript:alert(1)"))
+
+        with patch.dict(os.environ, {"XDG_CONFIG_HOME": ""}, clear=False):
+            with patch("rigbay.config.sys.platform", "win32"), patch.dict(os.environ, {"APPDATA": "/fake/roaming"}, clear=False):
+                self.assertEqual(config_dir(), Path("/fake/roaming") / "rigbay")
+            with patch("rigbay.config.sys.platform", "darwin"):
+                self.assertEqual(config_dir(), Path.home() / "Library" / "Application Support" / "rigbay")
+            with patch("rigbay.config.sys.platform", "linux"):
+                self.assertEqual(config_dir(), Path.home() / ".config" / "rigbay")
+
+        # 2) Windows LibreHardwareMonitor JSON sensor parser (zero-admin optional thermal bridge)
+        lhm_payload = {
+            "Text": "Sensor",
+            "Children": [
+                {
+                    "Text": "WORKSTATION",
+                    "Children": [
+                        {
+                            "Text": "AMD Ryzen 9 9950X",
+                            "ImageURL": "images_icon/cpu.png",
+                            "Children": [
+                                {
+                                    "Text": "Temperatures",
+                                    "Children": [
+                                        {"Text": "Core (Tctl/Tdie)", "Value": "64.5 °C", "Children": []},
+                                    ],
+                                }
+                            ],
+                        },
+                        {
+                            "Text": "ASUS ROG X870E",
+                            "ImageURL": "images_icon/mainboard.png",
+                            "Children": [
+                                {
+                                    "Text": "Temperatures",
+                                    "Children": [{"Text": "Motherboard", "Value": "41.0 °C", "Children": []}],
+                                },
+                                {
+                                    "Text": "Fans",
+                                    "Children": [{"Text": "Chassis Fan #1", "Value": "1250 RPM", "Children": []}],
+                                },
+                            ],
+                        },
+                        {
+                            "Text": "Samsung 990 PRO 2TB",
+                            "ImageURL": "images_icon/hdd.png",
+                            "Children": [
+                                {
+                                    "Text": "Temperatures",
+                                    "Children": [{"Text": "Temperature", "Value": "48.0 °C", "Children": []}],
+                                }
+                            ],
+                        },
+                        {
+                            "Text": "NVIDIA GeForce RTX 4090",
+                            "ImageURL": "images_icon/nvidia.png",
+                            "Children": [
+                                {
+                                    "Text": "Temperatures",
+                                    "Children": [{"Text": "GPU Core", "Value": "55.0 °C", "Children": []}],
+                                }
+                            ],
+                        },
+                    ],
+                }
+            ],
+        }
+        temps, fans, nvme = parse_librehardwaremonitor_json(lhm_payload)
+        self.assertTrue(any(t.category == "cpu" and abs(t.temp_c - 64.5) < 0.1 for t in temps))
+        self.assertTrue(any(t.category == "board" and abs(t.temp_c - 41.0) < 0.1 for t in temps))
+        self.assertFalse(any(t.category == "gpu" for t in temps), "GPU temps come from NVML")
+        self.assertEqual(len(fans), 1)
+        self.assertEqual(fans[0].rpm, 1250)
+        self.assertEqual(len(nvme), 1)
+
+        # 3) macOS Apple Silicon IOAccelerator parser (zero-sudo Metal GPU telemetry)
+        mac_ioreg = (
+            "+-o AGXAcceleratorG15C  <class AGXAcceleratorG15C, id 0x100000412>\n"
+            '  "model" = "Apple M3 Max"\n'
+            '  "PerformanceStatistics" = {"Device Utilization %"=37,"In use system memory"=8589934592,"Alloc system memory"=34359738368}\n'
+        )
+        mac_gpus = parse_macos_ioreg_gpu(mac_ioreg)
+        self.assertEqual(len(mac_gpus), 1)
+        self.assertEqual(mac_gpus[0].name, "Apple M3 Max")
+        self.assertAlmostEqual(mac_gpus[0].util_gpu_pct, 37.0, places=1)
+        self.assertAlmostEqual(mac_gpus[0].vram_used_mib, 8192.0, places=1)
+        self.assertAlmostEqual(mac_gpus[0].vram_total_mib, 32768.0, places=1)
+
+        # 4) Windows .exe DCC process classification
+        self.assertEqual(
+            classify_dcc_app("HoudiniFX.exe", r"C:\Program Files\Side Effects Software\Houdini 20.5\bin\houdinifx.exe"),
+            ("Houdini FX", "SIM/COOK"),
+        )
+        self.assertEqual(
+            classify_dcc_app("Nuke15.1.exe", r"C:\Program Files\Nuke15.1v3\Nuke15.1.exe --nukex"),
+            ("Nuke", "COMP"),
+        )
+        self.assertEqual(classify_dcc_app("UnrealEditor.exe", r"C:\UE_5.4\Engine\Binaries\Win64\UnrealEditor.exe"), ("Unreal Editor", "DCC"))
+        self.assertEqual(classify_dcc_app("Resolve.exe", r"C:\Program Files\Blackmagic Design\DaVinci Resolve\Resolve.exe"), ("DaVinci Resolve", "COLOR"))
+
+        # 5) Windows DWM & macOS Quartz UI transparency advisor and menu items
+        app = QApplication.instance() or QApplication([])
+        cfg = RigbayConfig(show_tray=False, kwin_blur=False, boot_animation=False, opacity=0.75, opacity_mode="glass", _ephemeral=True)
+        win = RigbayWindow(cfg)
+        try:
+            with (
+                patch("rigbay.ui.main_window.IS_LINUX", False),
+                patch("rigbay.ui.main_window.IS_WINDOWS", True),
+                patch("rigbay.ui.main_window.IS_MACOS", False),
+            ):
+                rec, banner, tag = win._transparency_advice()
+                self.assertEqual(rec, "glass")
+                self.assertIn("Windows DWM", banner)
+                self.assertEqual(tag, " · DWM")
+                menu_w = win._build_context_menu(include_show_hide=False)
+                t_sub = next(a.menu() for a in menu_w.actions() if a.menu() and "Transparency" in a.text())
+                t_labels = [a.text() for a in t_sub.actions()]
+                self.assertTrue(any("Windows 11 DWM Acrylic Blur" in lbl for lbl in t_labels))
+                self.assertFalse(any("KWin" in lbl for lbl in t_labels))
+                menu_w.deleteLater()
+
+            with (
+                patch("rigbay.ui.main_window.IS_LINUX", False),
+                patch("rigbay.ui.main_window.IS_WINDOWS", False),
+                patch("rigbay.ui.main_window.IS_MACOS", True),
+            ):
+                rec, banner, tag = win._transparency_advice()
+                self.assertEqual(rec, "glass")
+                self.assertIn("macOS Quartz", banner)
+                self.assertEqual(tag, " · QUARTZ")
+                menu_m = win._build_context_menu(include_show_hide=False)
+                t_sub = next(a.menu() for a in menu_m.actions() if a.menu() and "Transparency" in a.text())
+                t_labels = [a.text() for a in t_sub.actions()]
+                self.assertFalse(any("KWin" in lbl or "Windows 11" in lbl for lbl in t_labels))
+                menu_m.deleteLater()
         finally:
             win.close()
             app.processEvents()

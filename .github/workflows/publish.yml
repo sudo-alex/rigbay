@@ -57,8 +57,46 @@ jobs:
           name: deb-dist
           path: deb-dist/*.deb
 
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Rigbay and PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e . pyinstaller
+
+      - name: Verify test suite on Windows
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          python -m unittest discover -s tests -v
+          rigbay-verify --offline --out "$env:TEMP\rigbay-verify-offline"
+
+      - name: Build portable Windows x64 zip
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          pyinstaller --noconfirm --clean --onedir --windowed --name rigbay --hidden-import PyQt6.QtNetwork --add-data "rigbay\assets;rigbay\assets" scripts\pyinstaller_entry.py
+          $p = Start-Process -FilePath ".\dist\rigbay\rigbay.exe" -ArgumentList "--snapshot", "$env:TEMP\win-release-smoke.png", "--no-tray", "--no-boot" -Wait -PassThru
+          if ($p.ExitCode -ne 0 -or -not (Test-Path "$env:TEMP\win-release-smoke.png")) { throw "Portable Windows snapshot failed (exit=$($p.ExitCode))" }
+          $ver = python -c "import rigbay; print(rigbay.__version__)"
+          New-Item -ItemType Directory -Force -Path win-dist | Out-Null
+          Compress-Archive -Path "dist\rigbay" -DestinationPath "win-dist\rigbay-v$ver-windows-x64.zip" -Force
+
+      - name: Upload Windows portable artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: win-dist
+          path: win-dist/*.zip
+
   publish-pypi:
-    needs: build
+    needs: [build, build-windows]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     environment:
@@ -78,7 +116,7 @@ jobs:
           packages-dir: dist/
 
   github-release:
-    needs: build
+    needs: [build, build-windows]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     permissions:
@@ -94,11 +132,17 @@ jobs:
           name: deb-dist
           path: deb-dist/
 
-      - name: Create GitHub Release with .deb and wheel assets
+      - uses: actions/download-artifact@v4
+        with:
+          name: win-dist
+          path: win-dist/
+
+      - name: Create GitHub Release with Linux .deb, Windows portable zip, and wheel assets
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
           files: |
             deb-dist/*.deb
+            win-dist/*.zip
             dist/*.whl
             dist/*.tar.gz
