@@ -1,0 +1,76 @@
+[build-system]
+requires = ["setuptools>=77.0.3"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rigbay"
+dynamic = ["version"]
+description = "Conky-light, auto-generated multi-design Linux desktop HUD for GPUs, local LLMs, VFX/3D DCCs, and htop per-core telemetry."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [
+    { name = "Alexander Chavez" },
+]
+requires-python = ">=3.10"
+dependencies = [
+    "PyQt6>=6.4.0",
+    "psutil>=5.9.0",
+]
+keywords = [
+    "linux",
+    "hud",
+    "conky",
+    "system-monitor",
+    "telemetry",
+    "gpu",
+    "nvidia",
+    "amd",
+    "llm",
+    "vllm",
+    "llama-cpp",
+    "vfx",
+    "dcc",
+    "houdini",
+    "nuke",
+    "kde",
+    "wayland",
+    "pyqt6",
+    "unixporn",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: X11 Applications :: Qt",
+    "Intended Audience :: Developers",
+    "Intended Audience :: End Users/Desktop",
+    "Intended Audience :: System Administrators",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Desktop Environment :: K Desktop Environment (KDE)",
+    "Topic :: System :: Hardware",
+    "Topic :: System :: Monitoring",
+]
+
+[project.urls]
+Homepage = "https://github.com/sudo-alex/rigbay"
+Repository = "https://github.com/sudo-alex/rigbay"
+Issues = "https://github.com/sudo-alex/rigbay/issues"
+Changelog = "https://github.com/sudo-alex/rigbay/blob/main/CHANGELOG.md"
+
+[project.scripts]
+rigbay = "rigbay.__main__:main"
+rigbay-verify = "rigbay.tools.verify:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "rigbay.__version__" }
+
+[tool.setuptools.packages.find]
+include = ["rigbay*"]
+
+[tool.setuptools.package-data]
+rigbay = ["assets/*.svg"]

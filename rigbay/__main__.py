@@ -1,0 +1,167 @@
+"""CLI entrypoint for Rigbay."""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+import signal
+import sys
+
+from . import __version__
+from .config import RigbayConfig
+from .desktop import bundled_icon_path, install_desktop_integration, uninstall_desktop_integration
+from .theme import DESIGN_ORDER, PALETTE_ORDER, THEME_ALIASES
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    valid_palettes = ["auto"] + list(PALETTE_ORDER) + list(THEME_ALIASES.keys())
+    p = argparse.ArgumentParser(
+        prog="rigbay",
+        description="Conky-light, auto-generated multi-design Linux resource HUD.",
+    )
+    p.add_argument("--version", action="version", version=f"rigbay {__version__}")
+    p.add_argument("--profile", help="Apply a composite profile (e.g. 'LLM OPS', 'GAMING HUD', 'NERV TACTICAL', 'MINIMAL BAR')")
+    p.add_argument("--design", choices=DESIGN_ORDER, help="UI Design architecture (8 styles: romulus, fallout, nerv, lcars, braun, dotmatrix, eink, cyberdeck)")
+    p.add_argument("--palette", "--theme", dest="palette", choices=valid_palettes, help="Color palette override")
+    p.add_argument("--accent", help="Override primary accent hex color (e.g. '#52ffa8')")
+    p.add_argument("--view", help="Start with a named view preset (ALL, LLM, DCC, GAME, MINI, AUDIT, or custom)")
+    p.add_argument("--bar", action="store_true", help="Launch directly in slim 42px horizontal Edge Dock Bar mode")
+    p.add_argument("--cpu-view", choices=["htop", "heat", "eq"], help="CPU per-core view mode (htop, heat, eq)")
+    p.add_argument("--peaks", action="store_true", help="Show the Session Benchmark Peak-Hold strip on launch")
+    p.add_argument("--dock-edge", choices=["top", "bottom"], help="Edge Dock Bar snap edge (top or bottom)")
+    p.add_argument("--mode", choices=["top", "float", "desktop"], help="Window position mode")
+    p.add_argument("--opacity", type=float, help="Transparency level (0.25..1.0)")
+    p.add_argument(
+        "--opacity-mode",
+        choices=["auto", "both", "glass", "window", "pseudo"],
+        help="Transparency engine (default: auto)",
+    )
+    p.add_argument("--llm-endpoint", help="Explicit local LLM metrics base URL (e.g. http://127.0.0.1:8001)")
+    p.add_argument("--refresh-ms", type=int, help="Telemetry polling interval in milliseconds")
+    p.add_argument("--no-animations", action="store_true", help="Disable 30 FPS smooth animations")
+    p.add_argument("--no-boot", action="store_true", help="Disable CRT power-on boot sequence")
+    p.add_argument("--no-scanlines", action="store_true", help="Disable CRT micro-scanlines")
+    p.add_argument("--no-tray", action="store_true", help="Disable system tray icon")
+    p.add_argument("--no-blur", action="store_true", help="Disable KWin X11 blur-behind")
+    p.add_argument("--snapshot", metavar="PNG_PATH", help="Render a headless PNG snapshot and exit")
+    p.add_argument("--install-desktop", action="store_true", help="Install user .desktop app launcher & SVG icon (for pip/pipx/uv installs)")
+    p.add_argument("--autostart", action="store_true", help="With --install-desktop, also enable login autostart")
+    p.add_argument("--uninstall-desktop", action="store_true", help="Remove user .desktop launcher, icon, and autostart entry")
+    return p.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    if args.uninstall_desktop:
+        removed = uninstall_desktop_integration()
+        if removed:
+            for p in removed:
+                print(f"Removed {p}")
+        else:
+            print("No user desktop entries found for Rigbay.")
+        return 0
+    if args.install_desktop:
+        written = install_desktop_integration(autostart=args.autostart)
+        for p in written:
+            print(f"Installed {p}")
+        return 0
+
+    from PyQt6.QtGui import QIcon, QSurfaceFormat
+    from PyQt6.QtWidgets import QApplication
+    from .ui.main_window import RigbayWindow
+
+    cfg = RigbayConfig.load()
+
+    if args.design:
+        cfg.design = args.design
+    if args.palette:
+        cfg.palette = args.palette
+    if args.accent:
+        cfg.accent_override = args.accent
+    if args.mode:
+        cfg.window_mode = args.mode
+    if args.dock_edge:
+        cfg.dock_edge = args.dock_edge
+    if args.bar:
+        cfg.dock_mode = True
+    if args.cpu_view:
+        cfg.cpu_view = args.cpu_view
+    if args.peaks:
+        cfg.show_peaks = True
+    if args.opacity is not None:
+        cfg.opacity = args.opacity
+    if args.opacity_mode:
+        cfg.opacity_mode = args.opacity_mode
+    if args.llm_endpoint:
+        cfg.llm_endpoint = args.llm_endpoint
+    if args.refresh_ms is not None:
+        cfg.refresh_ms = args.refresh_ms
+    if args.no_animations:
+        cfg.animations = False
+    if args.no_boot:
+        cfg.boot_animation = False
+    if args.no_scanlines:
+        cfg.scanlines = False
+    if args.no_tray:
+        cfg.show_tray = False
+    if args.no_blur:
+        cfg.kwin_blur = False
+    if args.snapshot:
+        cfg.show_tray = False
+        cfg._ephemeral = True
+    cfg.clamp()
+
+    fmt = QSurfaceFormat.defaultFormat()
+    fmt.setAlphaBufferSize(8)
+    QSurfaceFormat.setDefaultFormat(fmt)
+
+    app = QApplication(sys.argv)
+    app.setStyle("Fusion")
+    app.setApplicationName("Rigbay")
+    app.setDesktopFileName("rigbay")
+    app.setQuitOnLastWindowClosed(not cfg.show_tray)
+
+    icon_candidates = [
+        bundled_icon_path(),
+        Path.home() / ".local" / "share" / "icons" / "hicolor" / "scalable" / "apps" / "rigbay.svg",
+    ]
+    app_icon = QIcon.fromTheme("rigbay")
+    for ic_path in icon_candidates:
+        if ic_path.exists():
+            app_icon = QIcon(str(ic_path))
+            break
+    if not app_icon.isNull():
+        app.setWindowIcon(app_icon)
+
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+
+    win = RigbayWindow(cfg)
+    if args.profile:
+        win.apply_profile(args.profile, animate=False)
+    if args.view:
+        win.apply_view(args.view.upper(), animate=False)
+
+    if args.snapshot:
+        for _ in range(8):
+            win.tick()
+            win.step_animations_once(0.05)
+            app.processEvents()
+        target_w = win.dock_bar if cfg.dock_mode else win
+        if cfg.dock_mode:
+            win.dock_bar.snap_to_edge()
+        target_w.show()
+        app.processEvents()
+        pm = target_w.grab()
+        pm.save(args.snapshot)
+        win.close()
+        return 0
+
+    if cfg.dock_mode:
+        win.set_dock_mode(True)
+    else:
+        win.show()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

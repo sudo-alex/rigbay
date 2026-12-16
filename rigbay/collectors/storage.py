@@ -1,0 +1,627 @@
+"""Disk IOPS/throughput, mounted volume telemetry, and async storage breakdown scanner."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import glob
+import os
+from pathlib import Path
+import re
+import threading
+import time
+
+import psutil
+
+
+WHOLE_DISK_RE = re.compile(r"^(nvme\d+n\d+|sd[a-z]+|vd[a-z]+|hd[a-z]+|xvd[a-z]+|mmcblk\d+)$")
+VIRTUAL_FS = {
+    "proc",
+    "sysfs",
+    "devtmpfs",
+    "devpts",
+    "tmpfs",
+    "cgroup",
+    "cgroup2",
+    "pstore",
+    "securityfs",
+    "debugfs",
+    "tracefs",
+    "configfs",
+    "fusectl",
+    "fuse.portal",
+    "fuse.gvfsd-fuse",
+    "autofs",
+    "mqueue",
+    "hugetlbfs",
+    "squashfs",
+    "overlay",
+    "efivarfs",
+    "bpf",
+    "rpc_pipefs",
+    "nsfs",
+    "binfmt_misc",
+    "ramfs",
+}
+
+
+@dataclass
+class DiskIoMetrics:
+    device: str            # e.g. "nvme1n1"
+    model: str             # e.g. "Samsung SSD 990 PRO 2TB"
+    size_gib: float
+    read_iops: float = 0.0
+    write_iops: float = 0.0
+    read_mb_s: float = 0.0
+    write_mb_s: float = 0.0
+    busy_pct: float = 0.0
+    temp_c: float | None = None
+
+    @property
+    def total_iops(self) -> float:
+        return self.read_iops + self.write_iops
+
+    @property
+    def total_mb_s(self) -> float:
+        return self.read_mb_s + self.write_mb_s
+
+
+@dataclass
+class MountMetrics:
+    mountpoint: str
+    device: str
+    fstype: str
+    total_gib: float
+    used_gib: float
+    free_gib: float
+    used_pct: float
+
+
+@dataclass
+class StorageSnapshot:
+    disks: list[DiskIoMetrics] = field(default_factory=list)
+    mounts: list[MountMetrics] = field(default_factory=list)
+    total_read_iops: float = 0.0
+    total_write_iops: float = 0.0
+    total_read_mb_s: float = 0.0
+    total_write_mb_s: float = 0.0
+
+
+@dataclass
+class DirEntryUsage:
+    name: str
+    path: str
+    size_bytes: int
+    is_dir: bool
+    category: str = ""  # Optional label for hotspot view (e.g. "LLM", "Games", "Home")
+
+
+@dataclass
+class ReclaimItem:
+    """Safe reclaimable disk space candidate with copy-to-clipboard cleanup command."""
+
+    label: str
+    category: str       # "KERNEL" | "APT" | "PYTHON" | "LOGS" | "CACHE"
+    size_bytes: int
+    detail: str
+    command: str
+
+
+_KERNEL_PKG_RE = re.compile(r"^linux-(?:image|modules|modules-extra|headers)-(\d+\.\d+\.\d+[^\s]*)$")
+
+
+def detect_old_kernels_from_dpkg_status(status_text: str, running_release: str) -> tuple[list[str], int]:
+    """
+    Parse /var/lib/dpkg/status for installed kernel packages older/different than running_release.
+    Returns (sorted_obsolete_versions, total_installed_bytes).
+    """
+    obsolete_versions: set[str] = set()
+    total_kb = 0
+    running = running_release.strip()
+
+    for block in status_text.split("\n\n"):
+        if not block.strip():
+            continue
+        pkg = ""
+        installed = False
+        size_kb = 0
+        for line in block.splitlines():
+            if line.startswith("Package:"):
+                pkg = line.split(":", 1)[1].strip()
+            elif line.startswith("Status:"):
+                st = line.split(":", 1)[1].strip()
+                installed = "install ok installed" in st
+            elif line.startswith("Installed-Size:"):
+                val = line.split(":", 1)[1].strip()
+                if val.isdigit():
+                    size_kb = int(val)
+        if not installed or not pkg:
+            continue
+        m = _KERNEL_PKG_RE.match(pkg)
+        if not m:
+            continue
+        ver = m.group(1)
+        # Skip unsigned/dbg suffix mismatches if they match the running kernel release
+        if running and (ver == running or running.startswith(ver) or ver.startswith(running)):
+            continue
+        obsolete_versions.add(ver)
+        total_kb += size_kb
+
+    return sorted(obsolete_versions), total_kb * 1024
+
+
+def _read_sys(path: str) -> str:
+    try:
+        return Path(path).read_text(encoding="utf-8", errors="ignore").strip()
+    except OSError:
+        return ""
+
+
+def _read_diskstats() -> dict[str, tuple[int, int, int, int, int]]:
+    """Return {dev: (reads_completed, sectors_read, writes_completed, sectors_written, io_ms)}."""
+    out: dict[str, tuple[int, int, int, int, int]] = {}
+    try:
+        raw = Path("/proc/diskstats").read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return out
+    for line in raw.splitlines():
+        parts = line.split()
+        if len(parts) < 14:
+            continue
+        dev = parts[2]
+        if not WHOLE_DISK_RE.match(dev):
+            continue
+        try:
+            reads = int(parts[3])
+            sec_r = int(parts[5])
+            writes = int(parts[7])
+            sec_w = int(parts[9])
+            io_ms = int(parts[12])
+            out[dev] = (reads, sec_r, writes, sec_w, io_ms)
+        except ValueError:
+            continue
+    return out
+
+
+class StorageCollector:
+    """Zero-subprocess live IOPS, throughput, and mounted filesystem collector."""
+
+    def __init__(self) -> None:
+        self._prev_stats: dict[str, tuple[int, int, int, int, int]] = {}
+        self._prev_ts: float = 0.0
+        self._disk_meta: dict[str, tuple[str, float]] = {}
+        self._last_mount_ts: float = 0.0
+        self._cached_mounts: list[MountMetrics] = []
+        self._discover_disk_meta()
+        # Baseline read so first UI tick has clean deltas
+        self._prev_stats = _read_diskstats()
+        self._prev_ts = time.monotonic()
+
+    def _discover_disk_meta(self) -> None:
+        self._disk_meta.clear()
+        sys_block = Path("/sys/block")
+        if not sys_block.exists():
+            return
+        for entry in sys_block.iterdir():
+            dev = entry.name
+            if not WHOLE_DISK_RE.match(dev):
+                continue
+            model = _read_sys(f"/sys/block/{dev}/device/model")
+            if not model:
+                model = dev
+            model = re.sub(r"\s+", " ", model).strip()
+            sectors_s = _read_sys(f"/sys/block/{dev}/size")
+            size_gib = (int(sectors_s) * 512.0 / (1024**3)) if sectors_s.isdigit() else 0.0
+            self._disk_meta[dev] = (model, size_gib)
+
+    def _sample_mounts(self) -> list[MountMetrics]:
+        now = time.monotonic()
+        if now - self._last_mount_ts < 4.0 and self._cached_mounts:
+            return self._cached_mounts
+        self._last_mount_ts = now
+
+        by_dev: dict[str, list[MountMetrics]] = {}
+        for part in psutil.disk_partitions(all=False):
+            if part.fstype.lower() in VIRTUAL_FS:
+                continue
+            if part.device.startswith("/dev/loop"):
+                continue
+            if part.mountpoint.startswith(("/snap/", "/boot/efi", "/etc/", "/usr/")) or part.mountpoint in ("/boot", "/etc"):
+                continue
+            try:
+                usage = psutil.disk_usage(part.mountpoint)
+            except OSError:
+                continue
+            if usage.total < 1024 * 1024 * 1024:  # skip tiny <1 GiB boot/EFI partitions
+                continue
+            m = MountMetrics(
+                mountpoint=part.mountpoint,
+                device=part.device,
+                fstype=part.fstype,
+                total_gib=usage.total / (1024**3),
+                used_gib=usage.used / (1024**3),
+                free_gib=usage.free / (1024**3),
+                used_pct=float(usage.percent),
+            )
+            by_dev.setdefault(part.device, []).append(m)
+
+        # Deduplicate bind-mounts on the same underlying block device (prefer shortest mountpoint)
+        mounts: list[MountMetrics] = []
+        for dev_mounts in by_dev.values():
+            dev_mounts.sort(key=lambda m: (len(m.mountpoint), m.mountpoint))
+            mounts.append(dev_mounts[0])
+
+        mounts.sort(key=lambda m: (0 if m.mountpoint == "/" else 1, -m.total_gib, m.mountpoint))
+        self._cached_mounts = mounts
+        return mounts
+
+    def sample(self, nvme_temps: dict[str, float] | None = None) -> StorageSnapshot:
+        now = time.monotonic()
+        dt = max(0.05, now - self._prev_ts)
+        cur = _read_diskstats()
+        nvme_temps = nvme_temps or {}
+
+        disks: list[DiskIoMetrics] = []
+        tot_r_iops = 0.0
+        tot_w_iops = 0.0
+        tot_r_mb = 0.0
+        tot_w_mb = 0.0
+
+        for dev in sorted(cur.keys()):
+            if dev not in self._disk_meta:
+                self._discover_disk_meta()
+            model, size_gib = self._disk_meta.get(dev, (dev, 0.0))
+            r, sr, w, sw, io_ms = cur[dev]
+            prev = self._prev_stats.get(dev)
+
+            r_iops = w_iops = r_mb = w_mb = busy = 0.0
+            if prev is not None and self._prev_ts > 0:
+                pr, psr, pw, psw, pio = prev
+                dr = max(0, r - pr)
+                dw = max(0, w - pw)
+                dsr = max(0, sr - psr)
+                dsw = max(0, sw - psw)
+                dio = max(0, io_ms - pio)
+
+                r_iops = dr / dt
+                w_iops = dw / dt
+                r_mb = (dsr * 512.0) / (1024.0 * 1024.0) / dt
+                w_mb = (dsw * 512.0) / (1024.0 * 1024.0) / dt
+                busy = min(100.0, (dio / (dt * 1000.0)) * 100.0)
+
+            # Match nvme0n1 -> nvme0 hwmon key
+            ctrl_key = re.sub(r"n\d+$", "", dev) if dev.startswith("nvme") else dev
+            temp_c = nvme_temps.get(ctrl_key)
+
+            disks.append(
+                DiskIoMetrics(
+                    device=dev,
+                    model=model,
+                    size_gib=size_gib,
+                    read_iops=r_iops,
+                    write_iops=w_iops,
+                    read_mb_s=r_mb,
+                    write_mb_s=w_mb,
+                    busy_pct=busy,
+                    temp_c=temp_c,
+                )
+            )
+            tot_r_iops += r_iops
+            tot_w_iops += w_iops
+            tot_r_mb += r_mb
+            tot_w_mb += w_mb
+
+        self._prev_stats = cur
+        self._prev_ts = now
+
+        return StorageSnapshot(
+            disks=disks,
+            mounts=self._sample_mounts(),
+            total_read_iops=tot_r_iops,
+            total_write_iops=tot_w_iops,
+            total_read_mb_s=tot_r_mb,
+            total_write_mb_s=tot_w_mb,
+        )
+
+
+SKIP_ROOT_DIRS = {"/proc", "/sys", "/dev", "/run", "/tmp"}
+
+
+def _dir_size_fast(
+    root_path: str,
+    cancel: threading.Event,
+    root_dev: int | None = None,
+    max_entries: int = 250_000,
+) -> int:
+    """Iterative same-filesystem directory size calculation with cancellation."""
+    total = 0
+    seen_inodes: set[tuple[int, int]] = set()
+    stack = [root_path]
+    visited = 0
+
+    while stack:
+        if cancel.is_set() or visited >= max_entries:
+            break
+        cur = stack.pop()
+        if cur in SKIP_ROOT_DIRS:
+            continue
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    visited += 1
+                    if visited & 2047 == 0 and cancel.is_set():
+                        return total
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if root_dev is not None and st.st_dev != root_dev:
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        stack.append(entry.path)
+                    else:
+                        if st.st_nlink > 1:
+                            key = (st.st_dev, st.st_ino)
+                            if key in seen_inodes:
+                                continue
+                            seen_inodes.add(key)
+                        total += st.st_blocks * 512 if st.st_blocks > 0 else st.st_size
+        except OSError:
+            continue
+    return total
+
+
+class DiskUsageScanner:
+    """Computes 'where all disk usage is': smart hotspots + interactive directory drill-down."""
+
+    @staticmethod
+    def scan_directory(
+        target: str,
+        cancel: threading.Event,
+        limit: int = 40,
+    ) -> list[DirEntryUsage]:
+        root = os.path.abspath(os.path.expanduser(target))
+        try:
+            root_st = os.stat(root)
+        except OSError:
+            return []
+        root_dev = root_st.st_dev
+
+        entries: list[DirEntryUsage] = []
+        try:
+            with os.scandir(root) as it:
+                children = list(it)
+        except OSError:
+            return []
+
+        for child in children:
+            if cancel.is_set():
+                break
+            if child.path in SKIP_ROOT_DIRS:
+                continue
+            try:
+                st = child.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if st.st_dev != root_dev:
+                continue
+            is_dir = child.is_dir(follow_symlinks=False)
+            if is_dir:
+                sz = _dir_size_fast(child.path, cancel, root_dev=root_dev)
+            else:
+                sz = st.st_blocks * 512 if st.st_blocks > 0 else st.st_size
+            if sz > 0:
+                entries.append(
+                    DirEntryUsage(
+                        name=child.name,
+                        path=child.path,
+                        size_bytes=sz,
+                        is_dir=is_dir,
+                    )
+                )
+
+        entries.sort(key=lambda e: e.size_bytes, reverse=True)
+        return entries[:limit]
+
+    @staticmethod
+    def scan_hotspots(cancel: threading.Event) -> list[DirEntryUsage]:
+        """Scan high-signal LLM, gaming, container, system, and home storage buckets."""
+        home = Path.home()
+        candidates: list[tuple[str, str, Path]] = [
+            ("LLM", "HuggingFace Cache", home / ".cache" / "huggingface"),
+            ("LLM", "Ollama Models", home / ".ollama"),
+            ("LLM", "Ollama (System)", Path("/usr/share/ollama")),
+            ("LLM", "LLM Stack Models", Path("/var/lib/llm-stack")),
+            ("LLM", "LM Studio Models", home / ".lmstudio"),
+            ("LLM", "vLLM Cache", home / ".cache" / "vllm"),
+            ("DCC", "Unreal Engine DDC", home / ".cache" / "UnrealEngine" / "Common" / "DerivedDataCache"),
+            ("DCC", "Houdini User Prefs", home / "houdini20.5"),
+            ("DCC", "Nuke User Dir", home / ".nuke"),
+            ("GAMES", "Steam Library", home / ".local" / "share" / "Steam"),
+            ("GAMES", "Steam (Legacy)", home / ".steam" / "steam"),
+            ("GAMES", "Games Folder", home / "Games"),
+            ("GAMES", "Heroic / Lutris", home / ".local" / "share" / "lutris"),
+            ("APPS", "Flatpak (User)", home / ".local" / "share" / "flatpak"),
+            ("APPS", "Flatpak (System)", Path("/var/lib/flatpak")),
+            ("DEV", "Repos", home / "repos"),
+            ("DEV", "Cargo / Rust", home / ".cargo"),
+            ("DEV", "Pip / UV Cache", home / ".cache" / "pip"),
+            ("DEV", "Docker Data", Path("/var/lib/docker")),
+            ("DEV", "Podman / Containers", home / ".local" / "share" / "containers"),
+            ("MEDIA", "Downloads", home / "Downloads"),
+            ("MEDIA", "Videos", home / "Videos"),
+            ("SYS", "/var/cache", Path("/var/cache")),
+            ("SYS", "/var/log", Path("/var/log")),
+            ("SYS", "/usr", Path("/usr")),
+            ("SYS", "/opt", Path("/opt")),
+        ]
+
+        results: list[DirEntryUsage] = []
+        seen_real: set[str] = set()
+        for cat, label, path in candidates:
+            if cancel.is_set():
+                break
+            if not path.exists():
+                continue
+            real = os.path.realpath(path)
+            if real in seen_real:
+                continue
+            seen_real.add(real)
+            try:
+                st = os.stat(real)
+            except OSError:
+                continue
+            sz = _dir_size_fast(real, cancel, root_dev=st.st_dev, max_entries=160_000)
+            if sz >= 1024 * 1024:  # >= 1 MiB
+                results.append(
+                    DirEntryUsage(
+                        name=label,
+                        path=real,
+                        size_bytes=sz,
+                        is_dir=True,
+                        category=cat,
+                    )
+                )
+
+        results.sort(key=lambda e: e.size_bytes, reverse=True)
+        return results
+
+    @staticmethod
+    def scan_reclaimable(cancel: threading.Event) -> list[ReclaimItem]:
+        """
+        Scan safe reclaimable space buckets (old Linux kernels, APT cache, pip/uv cache,
+        systemd journal logs, thumbnails/trash, npm/go build caches). Read-only; never deletes.
+        """
+        items: list[ReclaimItem] = []
+        home = Path.home()
+
+        # 1) Obsolete installed Linux kernel packages (pure /var/lib/dpkg/status parse)
+        dpkg_status = Path("/var/lib/dpkg/status")
+        if dpkg_status.exists() and not cancel.is_set():
+            try:
+                raw = dpkg_status.read_text(encoding="utf-8", errors="ignore")
+                running_rel = os.uname().release
+                old_vers, kbytes = detect_old_kernels_from_dpkg_status(raw, running_rel)
+                if old_vers:
+                    ver_preview = ", ".join(old_vers[:3]) + ("…" if len(old_vers) > 3 else "")
+                    items.append(
+                        ReclaimItem(
+                            label=f"Old Kernels ({len(old_vers)})",
+                            category="KERNEL",
+                            size_bytes=kbytes,
+                            detail=f"{ver_preview} · keeping {running_rel}",
+                            command="sudo apt autoremove --purge",
+                        )
+                    )
+            except OSError:
+                pass
+
+        # 2) Directory-backed safe cache buckets
+        buckets: list[tuple[str, str, list[Path], str, str]] = [
+            (
+                "APT Package Cache",
+                "APT",
+                [Path("/var/cache/apt/archives")],
+                "/var/cache/apt/archives",
+                "sudo apt clean",
+            ),
+            (
+                "Python Pip / UV Cache",
+                "PYTHON",
+                [home / ".cache" / "pip", home / ".cache" / "uv"],
+                "~/.cache/pip + ~/.cache/uv",
+                "rm -rf ~/.cache/pip ~/.cache/uv",
+            ),
+            (
+                "Systemd Journal Logs",
+                "LOGS",
+                [Path("/var/log/journal")],
+                "/var/log/journal",
+                "sudo journalctl --vacuum-time=7d",
+            ),
+            (
+                "Trash & Thumbnails",
+                "CACHE",
+                [home / ".local" / "share" / "Trash", home / ".cache" / "thumbnails"],
+                "~/.local/share/Trash + ~/.cache/thumbnails",
+                "rm -rf ~/.cache/thumbnails/* ~/.local/share/Trash/files/*",
+            ),
+            (
+                "Node / Go Build Caches",
+                "CACHE",
+                [home / ".npm" / "_cacache", home / ".cache" / "go-build"],
+                "~/.npm/_cacache + ~/.cache/go-build",
+                "rm -rf ~/.npm/_cacache ~/.cache/go-build",
+            ),
+            (
+                "Shader / Mesa / NV Cache",
+                "CACHE",
+                [home / ".cache" / "nvidia", home / ".cache" / "mesa_shader_cache"],
+                "~/.cache/nvidia + mesa_shader_cache",
+                "rm -rf ~/.cache/nvidia ~/.cache/mesa_shader_cache",
+            ),
+            (
+                "Unreal Engine DDC",
+                "DCC",
+                [
+                    home / ".cache" / "UnrealEngine" / "Common" / "DerivedDataCache",
+                    home / ".config" / "Epic" / "UnrealEngine" / "Common" / "DerivedDataCache",
+                ],
+                "Unreal DerivedDataCache",
+                "rm -rf ~/.cache/UnrealEngine/Common/DerivedDataCache/*",
+            ),
+        ]
+
+        # Dynamically include active Nuke Disk Cache & Houdini Temp / Sim Cache dirs if present
+        nuke_paths = [Path(p) for p in glob.glob("/var/tmp/nuke*") + glob.glob("/tmp/nuke*") if os.path.isdir(p)]
+        if os.environ.get("NUKE_DISK_CACHE") and os.path.isdir(os.environ["NUKE_DISK_CACHE"]):
+            nuke_paths.insert(0, Path(os.environ["NUKE_DISK_CACHE"]))
+        if nuke_paths:
+            buckets.append(
+                (
+                    "Nuke Disk Cache",
+                    "DCC",
+                    nuke_paths,
+                    str(nuke_paths[0]),
+                    f"rm -rf {nuke_paths[0]}/*",
+                )
+            )
+
+        houdini_paths = [Path(p) for p in glob.glob("/tmp/houdini_temp*") + glob.glob("/var/tmp/houdini_temp*") if os.path.isdir(p)]
+        if os.environ.get("HOUDINI_TEMP_DIR") and os.path.isdir(os.environ["HOUDINI_TEMP_DIR"]):
+            houdini_paths.insert(0, Path(os.environ["HOUDINI_TEMP_DIR"]))
+        if houdini_paths:
+            buckets.append(
+                (
+                    "Houdini Temp / Sim Cache",
+                    "DCC",
+                    houdini_paths,
+                    str(houdini_paths[0]),
+                    f"rm -rf {houdini_paths[0]}/*",
+                )
+            )
+
+        for label, cat, paths, detail, cmd in buckets:
+            if cancel.is_set():
+                break
+            total = 0
+            for p in paths:
+                if not p.exists():
+                    continue
+                try:
+                    st = os.stat(p)
+                except OSError:
+                    continue
+                total += _dir_size_fast(str(p), cancel, root_dev=st.st_dev, max_entries=120_000)
+            if total >= 1024 * 1024:  # >= 1 MiB
+                items.append(
+                    ReclaimItem(
+                        label=label,
+                        category=cat,
+                        size_bytes=total,
+                        detail=detail,
+                        command=cmd,
+                    )
+                )
+
+        items.sort(key=lambda x: x.size_bytes, reverse=True)
+        return items

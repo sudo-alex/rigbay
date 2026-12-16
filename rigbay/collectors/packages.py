@@ -1,0 +1,399 @@
+"""Async installed-package inventory across APT/dpkg, Snap, Flatpak, RPM, Pacman, Pip, and Cargo."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import importlib.metadata as importlib_metadata
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+
+
+@dataclass
+class PackageEntry:
+    name: str
+    version: str
+    source: str           # "apt-manual" | "apt" | "flatpak" | "pip" | "cargo"
+    size_kb: int = 0
+    section: str = ""
+    summary: str = ""
+
+
+@dataclass
+class PackageInventory:
+    entries: list[PackageEntry] = field(default_factory=list)
+    counts: dict[str, int] = field(default_factory=dict)
+    total_size_kb: dict[str, int] = field(default_factory=dict)
+
+
+_SIZE_RE = re.compile(r"([\d.,]+)\s*([KMGT]?i?B)", re.IGNORECASE)
+
+
+def _parse_human_size_kb(raw: str) -> int:
+    """Convert Flatpak size strings like '412.5 MB' or '1.2 GB' into KiB."""
+    m = _SIZE_RE.search(raw.replace("\xa0", " "))
+    if not m:
+        return 0
+    val = float(m.group(1).replace(",", "."))
+    unit = m.group(2).upper()
+    if unit.startswith("T"):
+        return int(val * 1024 * 1024 * 1024)
+    if unit.startswith("G"):
+        return int(val * 1024 * 1024)
+    if unit.startswith("M"):
+        return int(val * 1024)
+    if unit.startswith("K"):
+        return int(val)
+    return max(1, int(val / 1024))
+
+
+class PackageCollector:
+    """Gathers installed packages from APT, Flatpak, Python, and Cargo."""
+
+    @staticmethod
+    def _collect_apt() -> tuple[list[PackageEntry], set[str]]:
+        manual: set[str] = set()
+        try:
+            proc_m = subprocess.run(
+                ["apt-mark", "showmanual"],
+                capture_output=True,
+                text=True,
+                timeout=8,
+                check=False,
+            )
+            if proc_m.returncode == 0:
+                manual = {ln.strip() for ln in proc_m.stdout.splitlines() if ln.strip()}
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+        entries: list[PackageEntry] = []
+        try:
+            proc = subprocess.run(
+                [
+                    "dpkg-query",
+                    "-W",
+                    "-f=${db:Status-Abbrev}\t${Package}\t${Architecture}\t${Version}\t${Installed-Size}\t${Section}\t${binary:Summary}\n",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=12,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return entries, manual
+
+        if proc.returncode != 0:
+            return entries, manual
+
+        for line in proc.stdout.splitlines():
+            parts = line.split("\t")
+            if len(parts) < 7:
+                continue
+            status, name, arch, version, size_s, section, summary = parts[:7]
+            if not status.startswith("ii"):
+                continue
+            try:
+                size_kb = int(size_s) if size_s.strip().isdigit() else 0
+            except ValueError:
+                size_kb = 0
+            src = "apt-manual" if (name in manual or f"{name}:{arch}" in manual) else "apt"
+            display_name = name if arch in ("amd64", "all", "") else f"{name}:{arch}"
+            entries.append(
+                PackageEntry(
+                    name=display_name,
+                    version=version,
+                    source=src,
+                    size_kb=size_kb,
+                    section=section,
+                    summary=summary,
+                )
+            )
+        return entries, manual
+
+    @staticmethod
+    def _collect_flatpak() -> list[PackageEntry]:
+        entries: list[PackageEntry] = []
+        try:
+            proc = subprocess.run(
+                ["flatpak", "list", "--app", "--columns=name,application,version,size,origin"],
+                capture_output=True,
+                text=True,
+                timeout=8,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return entries
+        if proc.returncode != 0:
+            return entries
+
+        for line in proc.stdout.splitlines():
+            parts = line.split("\t")
+            if len(parts) < 2:
+                continue
+            name = parts[0].strip()
+            app_id = parts[1].strip()
+            ver = parts[2].strip() if len(parts) > 2 else ""
+            sz_s = parts[3].strip() if len(parts) > 3 else ""
+            origin = parts[4].strip() if len(parts) > 4 else ""
+            entries.append(
+                PackageEntry(
+                    name=name or app_id,
+                    version=ver or "latest",
+                    source="flatpak",
+                    size_kb=_parse_human_size_kb(sz_s),
+                    section=origin,
+                    summary=app_id,
+                )
+            )
+        return entries
+
+    @staticmethod
+    def _collect_pip() -> list[PackageEntry]:
+        entries: list[PackageEntry] = []
+        seen: set[str] = set()
+        try:
+            dists = list(importlib_metadata.distributions())
+        except Exception:
+            return entries
+
+        for dist in dists:
+            meta = dist.metadata
+            name = (meta.get("Name") or "").strip()
+            if not name:
+                continue
+            key = name.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            version = (dist.version or "").strip()
+            summary = (meta.get("Summary") or "").strip()
+            entries.append(
+                PackageEntry(
+                    name=name,
+                    version=version,
+                    source="pip",
+                    size_kb=0,
+                    section="python",
+                    summary=summary[:120],
+                )
+            )
+        return entries
+
+    @staticmethod
+    def _collect_cargo() -> list[PackageEntry]:
+        entries: list[PackageEntry] = []
+        crates_json = Path.home() / ".cargo" / ".crates2.json"
+        if crates_json.exists():
+            try:
+                data = json.loads(crates_json.read_text(encoding="utf-8"))
+                installs = data.get("installs") or {}
+                cargo_bin = Path.home() / ".cargo" / "bin"
+                for spec, info in installs.items():
+                    parts = spec.split()
+                    name = parts[0]
+                    ver = parts[1] if len(parts) > 1 else ""
+                    bins = info.get("bins") or []
+                    size_b = 0
+                    for b in bins:
+                        bp = cargo_bin / b
+                        try:
+                            size_b += bp.stat().st_size
+                        except OSError:
+                            pass
+                    entries.append(
+                        PackageEntry(
+                            name=name,
+                            version=ver,
+                            source="cargo",
+                            size_kb=size_b // 1024,
+                            section="rust",
+                            summary=", ".join(bins),
+                        )
+                    )
+                return entries
+            except Exception:
+                pass
+
+        # Fallback: inspect ~/.cargo/bin executables directly
+        cargo_bin = Path.home() / ".cargo" / "bin"
+        if cargo_bin.exists():
+            try:
+                for p in sorted(cargo_bin.iterdir()):
+                    if p.is_file() and os.access(p, os.X_OK):
+                        entries.append(
+                            PackageEntry(
+                                name=p.name,
+                                version="",
+                                source="cargo",
+                                size_kb=p.stat().st_size // 1024,
+                                section="rust",
+                                summary="~/.cargo/bin",
+                            )
+                        )
+            except OSError:
+                pass
+        return entries
+
+    @staticmethod
+    def _collect_snap() -> list[PackageEntry]:
+        """Collect installed Snap packages (Ubuntu 24.04 / 26.04 LTS)."""
+        entries: list[PackageEntry] = []
+        if not shutil.which("snap"):
+            return entries
+        try:
+            proc = subprocess.run(
+                ["snap", "list"],
+                capture_output=True,
+                text=True,
+                timeout=6,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return entries
+        if proc.returncode != 0:
+            return entries
+        for line in proc.stdout.splitlines()[1:]:
+            cols = line.split()
+            if len(cols) < 4:
+                continue
+            name, ver, _rev, tracking = cols[0], cols[1], cols[2], cols[3]
+            pub = cols[4] if len(cols) > 4 else ""
+            entries.append(
+                PackageEntry(
+                    name=name,
+                    version=ver,
+                    source="snap",
+                    size_kb=0,
+                    section=tracking,
+                    summary=f"snap · {pub}".strip(" ·"),
+                )
+            )
+        return entries
+
+    @staticmethod
+    def _collect_rpm() -> list[PackageEntry]:
+        """Collect installed RPM packages (Fedora KDE / openSUSE)."""
+        entries: list[PackageEntry] = []
+        if not shutil.which("rpm"):
+            return entries
+        try:
+            proc = subprocess.run(
+                ["rpm", "-qa", "--qf", "%{NAME}\t%{VERSION}-%{RELEASE}\t%{SIZE}\t%{GROUP}\t%{SUMMARY}\n"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return entries
+        if proc.returncode != 0:
+            return entries
+        for line in proc.stdout.splitlines():
+            parts = line.split("\t")
+            if len(parts) < 5:
+                continue
+            name, ver, sz_s, grp, summary = parts[:5]
+            size_kb = (int(sz_s) // 1024) if sz_s.isdigit() else 0
+            entries.append(
+                PackageEntry(
+                    name=name,
+                    version=ver,
+                    source="rpm",
+                    size_kb=size_kb,
+                    section=grp,
+                    summary=summary[:120],
+                )
+            )
+        return entries
+
+    @staticmethod
+    def _collect_pacman() -> list[PackageEntry]:
+        """Collect explicitly installed Pacman packages (Arch / CachyOS / SteamOS)."""
+        entries: list[PackageEntry] = []
+        if not shutil.which("pacman"):
+            return entries
+        try:
+            proc = subprocess.run(
+                ["pacman", "-Qe"],
+                capture_output=True,
+                text=True,
+                timeout=8,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return entries
+        if proc.returncode != 0:
+            return entries
+        for line in proc.stdout.splitlines():
+            cols = line.split()
+            if len(cols) >= 2:
+                entries.append(
+                    PackageEntry(
+                        name=cols[0],
+                        version=cols[1],
+                        source="pacman",
+                        size_kb=0,
+                        section="pacman",
+                        summary="Explicitly installed",
+                    )
+                )
+        return entries
+
+    @classmethod
+    def collect_all(cls) -> PackageInventory:
+        apt_entries, _ = cls._collect_apt()
+        snap_entries = cls._collect_snap()
+        flatpak_entries = cls._collect_flatpak()
+        rpm_entries = cls._collect_rpm() if not apt_entries else []
+        pacman_entries = cls._collect_pacman() if not apt_entries else []
+        pip_entries = cls._collect_pip()
+        cargo_entries = cls._collect_cargo()
+
+        all_entries = (
+            apt_entries
+            + snap_entries
+            + flatpak_entries
+            + rpm_entries
+            + pacman_entries
+            + pip_entries
+            + cargo_entries
+        )
+        all_entries.sort(key=lambda e: (-e.size_kb, e.name.lower()))
+
+        counts: dict[str, int] = {
+            "apt-manual": 0,
+            "apt-all": 0,
+            "snap": len(snap_entries),
+            "flatpak": len(flatpak_entries),
+            "rpm": len(rpm_entries),
+            "pacman": len(pacman_entries),
+            "pip": len(pip_entries),
+            "cargo": len(cargo_entries),
+        }
+        sizes: dict[str, int] = {
+            "apt-manual": 0,
+            "apt-all": 0,
+            "snap": 0,
+            "flatpak": 0,
+            "rpm": 0,
+            "pacman": 0,
+            "pip": 0,
+            "cargo": 0,
+        }
+        for e in apt_entries:
+            counts["apt-all"] += 1
+            sizes["apt-all"] += e.size_kb
+            if e.source == "apt-manual":
+                counts["apt-manual"] += 1
+                sizes["apt-manual"] += e.size_kb
+        for e in flatpak_entries:
+            sizes["flatpak"] += e.size_kb
+        for e in rpm_entries:
+            sizes["rpm"] += e.size_kb
+        for e in cargo_entries:
+            sizes["cargo"] += e.size_kb
+
+        return PackageInventory(entries=all_entries, counts=counts, total_size_kb=sizes)
