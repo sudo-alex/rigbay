@@ -1565,7 +1565,8 @@ class RigbayWindow(QWidget):
     ) -> str:
         parts: list[str] = []
         for g in gpus[:2]:
-            parts.append(f"G{g.index} {g.temp_c:.0f}°C {g.util_gpu_pct:.0f}%")
+            g_t = f"{g.temp_c:.0f}°C " if g.temp_c is not None else ""
+            parts.append(f"G{g.index} {g_t}{g.util_gpu_pct:.0f}%")
         cpu = sys_snap.cpu
         cpu_t = f"{cpu.temp_c:.0f}°C " if cpu.temp_c is not None else ""
         parts.append(f"CPU {cpu_t}{cpu.util_total_pct:.0f}%")

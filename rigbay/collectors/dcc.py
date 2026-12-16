@@ -101,6 +101,7 @@ _UNSAFE_RM_TARGETS = frozenset({
     "/", "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/opt", "/proc", "/root",
     "/run", "/sbin", "/sys", "/tmp", "/usr", "/var", "/var/tmp",
     "/applications", "/library", "/system", "/users",
+    "/private", "/private/etc", "/private/tmp", "/private/var", "/private/var/tmp",
 })
 
 

@@ -387,7 +387,7 @@ def _dir_size_fast(
                         st = entry.stat(follow_symlinks=False)
                     except OSError:
                         continue
-                    if root_dev is not None and st.st_dev != root_dev:
+                    if root_dev and st.st_dev and st.st_dev != root_dev:
                         continue
                     if entry.is_dir(follow_symlinks=False):
                         stack.append(entry.path)
@@ -436,7 +436,7 @@ class DiskUsageScanner:
                 st = child.stat(follow_symlinks=False)
             except OSError:
                 continue
-            if st.st_dev != root_dev:
+            if root_dev and st.st_dev and st.st_dev != root_dev:
                 continue
             is_dir = child.is_dir(follow_symlinks=False)
             if is_dir:

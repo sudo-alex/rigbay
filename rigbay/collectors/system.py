@@ -487,9 +487,13 @@ def _read_cpu_freq_ghz() -> tuple[float, float]:
             cur_vals.append(int(raw) / 1_000_000.0)
     if cur_vals:
         return (sum(cur_vals) / len(cur_vals), _CPUFREQ_MAX_GHZ or max(cur_vals))
-    freq = psutil.cpu_freq()
-    if freq:
-        return (freq.current / 1000.0, (freq.max or freq.current) / 1000.0)
+    if hasattr(psutil, "cpu_freq"):
+        try:
+            freq = psutil.cpu_freq()
+            if freq:
+                return (freq.current / 1000.0, (freq.max or freq.current) / 1000.0)
+        except Exception:
+            pass
     return (0.0, 0.0)
 
 
