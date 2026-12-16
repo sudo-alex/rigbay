@@ -168,94 +168,146 @@ def _read_meminfo() -> MemoryMetrics:
     )
 
 
-def _read_hwmon() -> tuple[list[TempReading], list[FanReading], dict[str, float]]:
-    """Direct sysfs /sys/class/hwmon reader — zero subprocesses, filters junk sensors."""
-    temps: list[TempReading] = []
-    fans: list[FanReading] = []
-    nvme_temps: dict[str, float] = {}
+class _HwmonCache:
+    """Caches static /sys/class/hwmon discovery & labels to keep 1s polling Conky-light."""
 
-    fan_idx = 1
-    for hdir in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
-        name = _read_text(f"{hdir}/name")
-        if not name:
-            continue
-        dev_path = os.path.realpath(f"{hdir}/device") if os.path.exists(f"{hdir}/device") else ""
-        dev_base = os.path.basename(dev_path)
+    def __init__(self) -> None:
+        self._last_discover_ts: float = 0.0
+        self._last_slow_ts: float = 0.0
+        # (input_path, source, label, category, device_key, is_nvme_composite)
+        self._fast_temps: list[tuple[str, str, str, str, str, bool]] = []
+        self._slow_temps: list[tuple[str, str, str, str, str, bool]] = []
+        # (input_path, source, label)
+        self._fans: list[tuple[str, str, str]] = []
+        self._cached_slow_temps: list[TempReading] = []
+        self._cached_fans: list[FanReading] = []
 
-        # Read valid temperatures
-        for tf in sorted(glob.glob(f"{hdir}/temp*_input")):
-            num = os.path.basename(tf).replace("temp", "").replace("_input", "")
-            raw_val = _read_text(tf)
-            if not raw_val:
-                continue
-            try:
-                val_c = int(raw_val) / 1000.0
-            except ValueError:
-                continue
-            # Filter disconnected thermistors (e.g. -55C, 0C, >=120C)
-            if val_c <= 1.0 or val_c >= 120.0:
-                continue
+    def _discover(self) -> None:
+        fast_t: list[tuple[str, str, str, str, str, bool]] = []
+        slow_t: list[tuple[str, str, str, str, str, bool]] = []
+        fans_m: list[tuple[str, str, str]] = []
+        fan_idx = 1
 
-            lbl = _read_text(f"{hdir}/temp{num}_label") or f"temp{num}"
+        for hdir in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
+            name = _read_text(f"{hdir}/name")
+            if not name:
+                continue
+            dev_path = os.path.realpath(f"{hdir}/device") if os.path.exists(f"{hdir}/device") else ""
+            dev_base = os.path.basename(dev_path)
             low_name = name.lower()
 
-            if low_name in ("k10temp", "coretemp", "zenpower", "cpu_thermal"):
-                temps.append(TempReading(source=name, label=lbl, temp_c=val_c, category="cpu"))
-            elif low_name == "nvme":
-                if lbl.lower() == "composite" or dev_base not in nvme_temps:
-                    if lbl.lower() == "composite":
-                        nvme_temps[dev_base] = val_c
-                        temps.append(
-                            TempReading(
-                                source=dev_base or name,
-                                label=f"{dev_base.upper() if dev_base else 'NVMe'}",
-                                temp_c=val_c,
-                                category="nvme",
-                                device_key=dev_base,
-                            )
-                        )
-            elif low_name.startswith(("r8169", "iwlwifi", "ath", "igc", "e1000")):
-                temps.append(TempReading(source=name, label="NIC", temp_c=val_c, category="nic"))
-            else:
-                # Board / SuperIO sensors (it8696, it87952, nct6775, etc.)
-                temps.append(
-                    TempReading(
-                        source=name.split("_")[0],
-                        label=f"{name.split('_')[0]} {lbl}",
-                        temp_c=val_c,
-                        category="board",
-                    )
-                )
+            for tf in sorted(glob.glob(f"{hdir}/temp*_input")):
+                num = os.path.basename(tf).replace("temp", "").replace("_input", "")
+                lbl = _read_text(f"{hdir}/temp{num}_label") or f"temp{num}"
+                if low_name in ("k10temp", "coretemp", "zenpower", "cpu_thermal"):
+                    fast_t.append((tf, name, lbl, "cpu", "", False))
+                elif low_name == "nvme":
+                    is_comp = lbl.lower() == "composite"
+                    if is_comp or num == "1":
+                        fast_t.append((tf, dev_base or name, dev_base.upper() if dev_base else "NVMe", "nvme", dev_base, is_comp))
+                elif low_name.startswith(("r8169", "iwlwifi", "ath", "igc", "e1000")):
+                    slow_t.append((tf, name, "NIC", "nic", "", False))
+                else:
+                    src = name.split("_")[0]
+                    slow_t.append((tf, src, f"{src} {lbl}", "board", "", False))
 
-        # Read active fans (skip 0 RPM unpopulated headers)
-        for ff in sorted(glob.glob(f"{hdir}/fan*_input")):
-            num = os.path.basename(ff).replace("fan", "").replace("_input", "")
-            raw_rpm = _read_text(ff)
-            try:
-                rpm = int(raw_rpm)
-            except ValueError:
-                continue
-            if 100 <= rpm <= 15000:
+            for ff in sorted(glob.glob(f"{hdir}/fan*_input")):
+                num = os.path.basename(ff).replace("fan", "").replace("_input", "")
                 lbl = _read_text(f"{hdir}/fan{num}_label") or f"Fan {fan_idx}"
-                fans.append(FanReading(source=name.split("_")[0], label=lbl, rpm=rpm))
+                fans_m.append((ff, name.split("_")[0], lbl))
                 fan_idx += 1
 
-    return temps, fans, nvme_temps
+        self._fast_temps = fast_t
+        self._slow_temps = slow_t
+        self._fans = fans_m
+        self._last_discover_ts = time.monotonic()
+
+    @staticmethod
+    def _read_temp_val(path: str) -> float | None:
+        raw_val = _read_text(path)
+        if not raw_val:
+            return None
+        try:
+            val_c = int(raw_val) / 1000.0
+        except ValueError:
+            return None
+        if val_c <= 1.0 or val_c >= 120.0:
+            return None
+        return val_c
+
+    def sample(self) -> tuple[list[TempReading], list[FanReading], dict[str, float]]:
+        now = time.monotonic()
+        if not self._last_discover_ts or (now - self._last_discover_ts) >= 60.0:
+            self._discover()
+
+        temps: list[TempReading] = []
+        nvme_temps: dict[str, float] = {}
+
+        # Fast sensors (CPU + NVMe) every tick
+        for path, src, lbl, cat, dev_key, is_comp in self._fast_temps:
+            val_c = self._read_temp_val(path)
+            if val_c is None:
+                continue
+            if cat == "nvme":
+                if is_comp or dev_key not in nvme_temps:
+                    nvme_temps[dev_key] = val_c
+                    if is_comp:
+                        temps.append(TempReading(source=src, label=lbl, temp_c=val_c, category="nvme", device_key=dev_key))
+            else:
+                temps.append(TempReading(source=src, label=lbl, temp_c=val_c, category=cat, device_key=dev_key))
+
+        # Slow SMBus/board/NIC temps + fans every 2.5s to stay Conky-light
+        if not self._last_slow_ts or (now - self._last_slow_ts) >= 2.5:
+            slow_res: list[TempReading] = []
+            for path, src, lbl, cat, dev_key, _ in self._slow_temps:
+                val_c = self._read_temp_val(path)
+                if val_c is not None:
+                    slow_res.append(TempReading(source=src, label=lbl, temp_c=val_c, category=cat, device_key=dev_key))
+            fan_res: list[FanReading] = []
+            for path, src, lbl in self._fans:
+                raw_rpm = _read_text(path)
+                try:
+                    rpm = int(raw_rpm)
+                except ValueError:
+                    continue
+                if 100 <= rpm <= 15000:
+                    fan_res.append(FanReading(source=src, label=lbl, rpm=rpm))
+            self._cached_slow_temps = slow_res
+            self._cached_fans = fan_res
+            self._last_slow_ts = now
+
+        temps.extend(self._cached_slow_temps)
+        return temps, list(self._cached_fans), nvme_temps
+
+
+_HWMON_CACHE = _HwmonCache()
+_CPUFREQ_CUR_PATHS: list[str] | None = None
+_CPUFREQ_MAX_GHZ: float | None = None
+
+
+def _read_hwmon() -> tuple[list[TempReading], list[FanReading], dict[str, float]]:
+    """Direct cached sysfs /sys/class/hwmon reader — zero subprocesses, filters junk sensors."""
+    return _HWMON_CACHE.sample()
 
 
 def _read_cpu_freq_ghz() -> tuple[float, float]:
+    global _CPUFREQ_CUR_PATHS, _CPUFREQ_MAX_GHZ
+    if _CPUFREQ_CUR_PATHS is None:
+        _CPUFREQ_CUR_PATHS = sorted(glob.glob("/sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_cur_freq"))
+        max_vals: list[float] = []
+        for path in glob.glob("/sys/devices/system/cpu/cpu[0-9]*/cpufreq/cpuinfo_max_freq"):
+            raw = _read_text(path)
+            if raw.isdigit():
+                max_vals.append(int(raw) / 1_000_000.0)
+        _CPUFREQ_MAX_GHZ = max(max_vals) if max_vals else 0.0
+
     cur_vals: list[float] = []
-    max_vals: list[float] = []
-    for path in glob.glob("/sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_cur_freq"):
+    for path in _CPUFREQ_CUR_PATHS:
         raw = _read_text(path)
         if raw.isdigit():
             cur_vals.append(int(raw) / 1_000_000.0)
-    for path in glob.glob("/sys/devices/system/cpu/cpu[0-9]*/cpufreq/cpuinfo_max_freq"):
-        raw = _read_text(path)
-        if raw.isdigit():
-            max_vals.append(int(raw) / 1_000_000.0)
     if cur_vals:
-        return (sum(cur_vals) / len(cur_vals), max(max_vals) if max_vals else max(cur_vals))
+        return (sum(cur_vals) / len(cur_vals), _CPUFREQ_MAX_GHZ or max(cur_vals))
     freq = psutil.cpu_freq()
     if freq:
         return (freq.current / 1000.0, (freq.max or freq.current) / 1000.0)

@@ -34,7 +34,7 @@ Most Linux system monitors are either terminal TUIs (`btop`, `nvtop`), heavy Ele
 - **htop Per-Core Bars & 256-Core Heatmap (`HTOP | HEAT | EQ`)**: Single-read `/proc/stat` `USR / SYS / IOWait` per-core stacked bars (1/2/4/8 columns) + ultra-dense 2D `HEAT` tile grid with CCD/NUMA group spacing and hover inspection (`C095 94% (U78 S12 W4)`).
 - **Slim 42px Edge Dock Bar (`B`) & Composite Profiles**: Collapse the full HUD into a sleek horizontal top/bottom ticker bar with clickable telemetry pills, or switch Design + Palette + View + Opacity + Mode in one click.
 - **Collapsible Modules & Custom Views (`1–5`)**: Click any section header to collapse/expand, save your own layouts, inspect disk hotspots & read-only `RECLAIM` space cleanup commands (old Ubuntu/Debian kernels, APT/Pip/UV caches, DCC caches), and browse installed packages (`APT`, `Snap`, `Flatpak`, `RPM`, `Pacman`, `pip`, `Cargo`, `npm`).
-- **Native Wayland + X11 Transparency**: True 32-bit ARGB translucent glass and compositor-managed dragging (`startSystemMove`) on KDE Plasma Wayland / GNOME Wayland — plus automatic pixel-accurate **Pseudo-Glass** fallback on X11 when fullscreen games or Unreal Editor suspend KWin compositing.
+- **Native Wayland + X11 Transparency & Custom Backdrops**: True 32-bit ARGB translucent glass and compositor drag (`startSystemMove`) on Wayland, automatic real-pixel **Pseudo-Glass** fallback when X11 compositing is disabled, a **Smart Transparency Advisor** marking the best mode for your live session, plus optional **Terminator-style custom background images** (`--bg-image`) with soft readability blur, darkness scrim, and subtle built-in architectural textures (`--bg-preset`).
 
 ---
 
@@ -114,6 +114,8 @@ rigbay --profile "LLM OPS"               # Romulus CRT · Multi-GPU VRAM + Live 
 rigbay --bar                             # Slim 42px Edge Dock Bar
 rigbay --cpu-view heat                   # High-core 2D CPU heatmap (scales to 256+ threads)
 rigbay --peaks                           # Show Session Benchmark Peak-Hold strip
+rigbay --bg-image ~/Pictures/art.png     # Custom backdrop with soft readability blur & tint
+rigbay --bg-preset hexmesh               # Subtle low-noise procedural backdrop texture
 rigbay --llm-endpoint http://127.0.0.1:8000
 
 # Built-in pixel-truth transparency & click-collapse verification tool:

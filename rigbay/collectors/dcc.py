@@ -7,6 +7,7 @@ import glob
 import os
 from pathlib import Path
 import re
+import shlex
 import threading
 import time
 
@@ -94,18 +95,37 @@ def classify_dcc_app(comm: str, cmdline: str = "") -> tuple[str, str]:
     return "", ""
 
 
+_UNSAFE_RM_TARGETS = frozenset({"/", "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/opt", "/proc", "/root", "/run", "/sbin", "/sys", "/tmp", "/usr", "/var", "/var/tmp"})
+
+
+def safe_rm_command(path: str | Path, contents_only: bool = True) -> str | None:
+    """Build a shell-quoted rm -rf cleanup command, refusing root/home/system directories."""
+    raw = os.path.expanduser(str(path)).strip()
+    if not raw:
+        return None
+    real = os.path.realpath(raw).rstrip("/") or "/"
+    home_real = os.path.realpath(str(Path.home())).rstrip("/")
+    if real in _UNSAFE_RM_TARGETS or real == home_real or len(Path(real).parts) < 3:
+        return None
+    quoted = shlex.quote(real)
+    return f"rm -rf {quoted}/*" if contents_only else f"rm -rf {quoted}"
+
+
 def discover_dcc_cache_paths() -> list[tuple[str, str, str, str]]:
     """Return existing (app, label, path, safe_cleanup_cmd) tuples for Nuke, Houdini, Unreal DDC, Blender."""
     out: list[tuple[str, str, str, str]] = []
     seen: set[str] = set()
     home = Path.home()
 
-    def add(app: str, label: str, p: str | Path, cmd: str) -> None:
+    def add(app: str, label: str, p: str | Path, contents_only: bool = True) -> None:
         ps = os.path.expanduser(str(p))
         if not ps or not os.path.exists(ps):
             return
         real = os.path.realpath(ps)
         if real in seen:
+            return
+        cmd = safe_rm_command(real, contents_only=contents_only)
+        if not cmd:
             return
         seen.add(real)
         out.append((app, label, real, cmd))
@@ -113,20 +133,20 @@ def discover_dcc_cache_paths() -> list[tuple[str, str, str, str]]:
     # 1) Nuke Disk Cache ($NUKE_DISK_CACHE, /var/tmp/nuke-u*, /tmp/nuke*)
     nuke_env = os.environ.get("NUKE_DISK_CACHE", "").strip()
     if nuke_env:
-        add("NUKE", "Nuke Disk Cache", nuke_env, f"rm -rf {nuke_env}/*")
+        add("NUKE", "Nuke Disk Cache", nuke_env, contents_only=True)
     for pat in ("/var/tmp/nuke-u*", "/var/tmp/nuke*", "/tmp/nuke-u*", str(home / ".nuke" / "TileCache")):
         for hit in sorted(glob.glob(pat)):
             if os.path.isdir(hit):
-                add("NUKE", "Nuke Disk Cache", hit, f"rm -rf {hit}/*")
+                add("NUKE", "Nuke Disk Cache", hit, contents_only=True)
 
     # 2) Houdini Temp / Sim Cache ($HOUDINI_TEMP_DIR, /tmp/houdini_temp*)
     h_env = os.environ.get("HOUDINI_TEMP_DIR", "").strip()
     if h_env:
-        add("HOUDINI", "Houdini Temp Cache", h_env, f"rm -rf {h_env}/*")
+        add("HOUDINI", "Houdini Temp Cache", h_env, contents_only=True)
     for pat in ("/tmp/houdini_temp*", "/var/tmp/houdini_temp*"):
         for hit in sorted(glob.glob(pat)):
             if os.path.isdir(hit):
-                add("HOUDINI", "Houdini Temp Cache", hit, f"rm -rf {hit}/*")
+                add("HOUDINI", "Houdini Temp Cache", hit, contents_only=True)
 
     # 3) Unreal Engine DerivedDataCache (DDC)
     for ddc in (
@@ -134,12 +154,12 @@ def discover_dcc_cache_paths() -> list[tuple[str, str, str, str]]:
         home / ".config" / "Epic" / "UnrealEngine" / "Common" / "DerivedDataCache",
     ):
         if ddc.is_dir():
-            add("UNREAL", "Unreal Engine DDC", ddc, f"rm -rf {ddc}/*")
+            add("UNREAL", "Unreal Engine DDC", ddc, contents_only=True)
 
     # 4) Blender temp / autosave scratch
     for hit in sorted(glob.glob("/tmp/blender_*")):
         if os.path.isdir(hit):
-            add("BLENDER", "Blender Temp", hit, f"rm -rf {hit}")
+            add("BLENDER", "Blender Temp", hit, contents_only=False)
 
     return out
 

@@ -5,9 +5,10 @@ from __future__ import annotations
 import os
 import time
 
-from PyQt6.QtCore import QPoint, QPointF, QRectF, Qt, QTimer
+from PyQt6.QtCore import QPoint, QPointF, QRect, QRectF, Qt, QTimer
 from PyQt6.QtGui import (
     QAction,
+    QBrush,
     QColor,
     QIcon,
     QImage,
@@ -23,6 +24,7 @@ from PyQt6.QtGui import (
 )
 from PyQt6.QtWidgets import (
     QApplication,
+    QFileDialog,
     QFrame,
     QHBoxLayout,
     QInputDialog,
@@ -230,6 +232,12 @@ class RigbayWindow(QWidget):
         self._last_sample: tuple | None = None
         self._x11_diag: X11DiagInfo | None = None
         self._pseudo_bg: QImage | None = None
+        self._pseudo_bg_rev = 0
+        self._bg_img_path_loaded = ""
+        self._bg_img_mtime = 0.0
+        self._bg_img_raw: QImage | None = None
+        self._shell_cache_key: tuple | None = None
+        self._shell_cache_pm: QPixmap | None = None
         self._capturing_backdrop = False
 
         # Centralized 30 FPS animation clock & reactive telemetry aura
@@ -629,6 +637,7 @@ class RigbayWindow(QWidget):
         menu.setStyleSheet(build_stylesheet(self._palette, self._design))
         menu.addAction(f"Delete Custom View '{name}'", lambda: self.delete_custom_view(name))
         menu.exec(global_pos)
+        menu.deleteLater()
 
     def apply_view(self, name: str, animate: bool | None = None) -> None:
         views = self._all_views()
@@ -741,6 +750,7 @@ class RigbayWindow(QWidget):
         menu.addAction("Collapse All (Mini)", lambda: self.set_all_expanded(False))
         menu.addAction("Save Current Layout…", self.save_custom_view_prompt)
         menu.exec(global_pt.toPoint())
+        menu.deleteLater()
 
     def _jump_to_mount(self, mountpoint: str) -> None:
         sec = self._sections.get("diskmap")
@@ -925,6 +935,14 @@ class RigbayWindow(QWidget):
                 ("act:auto_profile", "Toggle Workload Auto-Profile Switching", "auto profile game dcc llm"),
                 ("act:aura", "Toggle Reactive Telemetry Aura", "aura glow beam thermal"),
                 ("act:tray", "Toggle System Tray Icon", "tray icon systray minimize"),
+                ("act:bg_choose", "Background Image → Choose Image File…", "background wallpaper image terminator backdrop"),
+                ("act:bg_clear", "Background Image → Clear Custom Image", "background clear remove image"),
+                ("act:bg_blur", "Background Image → Toggle Soft Readability Blur", "background blur readability noise"),
+                ("bg_preset:none", "Backdrop Texture → None (Clean Glass)", "background texture none clean"),
+                ("bg_preset:blueprint", "Backdrop Texture → Subtle Blueprint Grid", "background texture blueprint grid"),
+                ("bg_preset:hexmesh", "Backdrop Texture → Subtle NERV Hex Mesh", "background texture hex mesh"),
+                ("bg_preset:starfield", "Backdrop Texture → Subtle Starfield Dust", "background texture starfield space"),
+                ("bg_preset:topo", "Backdrop Texture → Subtle Topo Contours", "background texture topo contours"),
                 ("act:llm_key", "Set Local LLM API Key…", "llm api key llama-swap vllm"),
                 ("act:help", "Show Keybindings & DCC/LLM Help (?)", "help shortcuts keys"),
             ]
@@ -984,6 +1002,14 @@ class RigbayWindow(QWidget):
             self.toggle_reactive_aura()
         elif cid == "act:tray":
             self.toggle_tray()
+        elif cid == "act:bg_choose":
+            self.choose_background_image()
+        elif cid == "act:bg_clear":
+            self.set_background_image("")
+        elif cid == "act:bg_blur":
+            self.toggle_background_blur()
+        elif cid.startswith("bg_preset:"):
+            self.set_background_preset(cid.split(":", 1)[1])
         elif cid == "act:llm_key":
             self.set_llm_api_key_prompt()
         elif cid == "act:help":
@@ -1211,6 +1237,7 @@ class RigbayWindow(QWidget):
         """
         if not self._effective_pseudo_mode():
             self._pseudo_bg = None
+            self._pseudo_bg_rev += 1
             return
         if self._capturing_backdrop or not self.isVisible() or self.width() <= 0 or self.height() <= 0:
             return
@@ -1228,6 +1255,7 @@ class RigbayWindow(QWidget):
             pmap_img = grab_root_wallpaper_patch(px, py, pw, ph)
             if pmap_img is not None and not pmap_img.isNull():
                 self._pseudo_bg = pmap_img
+                self._pseudo_bg_rev += 1
                 self.update()
                 return
 
@@ -1243,6 +1271,7 @@ class RigbayWindow(QWidget):
                 img = grab_x11_root_region(px, py, pw, ph)
                 if img is not None and not img.isNull():
                     self._pseudo_bg = img.convertToFormat(QImage.Format.Format_ARGB32)
+                    self._pseudo_bg_rev += 1
             finally:
                 self.move(saved_pos)
                 self.show()
@@ -1264,6 +1293,7 @@ class RigbayWindow(QWidget):
             pm = scr.grabWindow(0, fg.x(), fg.y(), fg.width(), fg.height())
             if not pm.isNull():
                 self._pseudo_bg = pm.toImage().convertToFormat(QImage.Format.Format_ARGB32)
+                self._pseudo_bg_rev += 1
         finally:
             self.show()
             self._capturing_backdrop = False
@@ -1293,6 +1323,7 @@ class RigbayWindow(QWidget):
         self._probe_x11_state()
         if ok:
             self._pseudo_bg = None
+            self._pseudo_bg_rev += 1
             self.update()
         QMessageBox.information(self, "KWin Compositor", msg)
 
@@ -1769,17 +1800,186 @@ class RigbayWindow(QWidget):
         self._btn_lock.setText("LCK" if self._cfg.locked else "MOV")
         self._foot_right.setText("LOCKED · RMB" if self._cfg.locked else "drag · RMB menu")
 
-    def _update_footer(self) -> None:
-        cm_tag = ""
+    def _transparency_advice(self) -> tuple[str, str, str]:
+        """Return (recommended_mode, human_status_banner, compact_footer_tag)."""
         if is_wayland_platform():
-            cm_tag = " · WAYLAND"
-        elif self._x11_diag is not None and self._x11_diag.is_x11:
+            return "auto", "Status: Wayland Native Glass Active (Optimal)", " · WAYLAND"
+        if self._x11_diag is not None and self._x11_diag.is_x11:
             if not self._x11_diag.compositor_active:
-                cm_tag = " · PSEUDO-GLASS" if self._pseudo_bg is not None else " · NO-CM"
-            elif self._x11_diag.window_depth == 32:
-                cm_tag = " · ARGB32"
+                if self._effective_pseudo_mode():
+                    tag = " · PSEUDO-GLASS" if self._pseudo_bg is not None else " · PSEUDO"
+                    return (
+                        "auto",
+                        "⚠ X11 Compositor OFF — Auto using Pseudo-Glass (enable KDE Compositor or Wayland for live glass)",
+                        tag,
+                    )
+                return (
+                    "auto",
+                    "⚠ X11 Compositor OFF — mode needs compositor (switch to Auto, enable KDE Compositor, or use Wayland)",
+                    " · NO COMPOSITOR",
+                )
+            if self._x11_diag.window_depth == 32:
+                return "auto", "Status: X11 32-bit Compositor Active (Optimal)", " · ARGB32"
+        return "auto", "Status: Auto Transparency Engine", ""
+
+    # ---------------- Terminator-style Custom Background Image & Subtle Backdrops ----------------
+
+    def _invalidate_shell_cache(self) -> None:
+        self._shell_cache_key = None
+        self._shell_cache_pm = None
+
+    def set_background_image(self, path: str) -> None:
+        self._cfg.background_image = path.strip()
+        self._bg_img_path_loaded = ""
+        self._bg_img_raw = None
+        self._invalidate_shell_cache()
+        self._cfg.save()
+        self._update_footer()
+        self._rebuild_tray_menu()
+        self.update()
+
+    def choose_background_image(self) -> None:
+        start_dir = os.path.dirname(self._cfg.background_image) if self._cfg.background_image else os.path.expanduser("~")
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Choose Rigbay Background Image",
+            start_dir,
+            "Images (*.png *.jpg *.jpeg *.webp *.bmp);;All Files (*)",
+        )
+        if path:
+            self.set_background_image(path)
+
+    def set_background_preset(self, preset: str) -> None:
+        if preset not in ("none", "blueprint", "hexmesh", "starfield", "topo"):
+            return
+        self._cfg.background_preset = preset
+        self._invalidate_shell_cache()
+        self._cfg.save()
+        self._update_footer()
+        self._rebuild_tray_menu()
+        self.update()
+
+    def set_background_mode(self, mode: str) -> None:
+        if mode not in ("fill", "fit", "stretch", "tile"):
+            return
+        self._cfg.background_mode = mode
+        self._invalidate_shell_cache()
+        self._cfg.save()
+        self._rebuild_tray_menu()
+        self.update()
+
+    def set_background_darkness(self, darkness: float) -> None:
+        self._cfg.background_darkness = max(0.35, min(0.95, float(darkness)))
+        self._invalidate_shell_cache()
+        self._cfg.save()
+        self._rebuild_tray_menu()
+        self.update()
+
+    def toggle_background_blur(self) -> None:
+        self._cfg.background_blur = not self._cfg.background_blur
+        self._invalidate_shell_cache()
+        self._cfg.save()
+        self._rebuild_tray_menu()
+        self.update()
+
+    def _get_loaded_bg_image(self) -> QImage | None:
+        path = self._cfg.background_image.strip()
+        if not path:
+            return None
+        try:
+            st = os.stat(path)
+            mtime = st.st_mtime
+        except OSError:
+            return None
+        if self._bg_img_raw is not None and self._bg_img_path_loaded == path and self._bg_img_mtime == mtime:
+            return self._bg_img_raw
+        img = QImage(path)
+        if img.isNull():
+            return None
+        self._bg_img_raw = img.convertToFormat(QImage.Format.Format_ARGB32)
+        self._bg_img_path_loaded = path
+        self._bg_img_mtime = mtime
+        return self._bg_img_raw
+
+    @staticmethod
+    def _paint_procedural_backdrop(p: QPainter, r: QRectF, preset: str, pal: ThemePalette) -> None:
+        if preset == "none":
+            return
+        light = is_light_palette(pal)
+        c1 = QColor(pal.accent)
+        c2 = QColor(pal.accent2)
+
+        if preset == "blueprint":
+            minor = QColor(c1)
+            minor.setAlpha(14 if not light else 22)
+            major = QColor(c1)
+            major.setAlpha(28 if not light else 38)
+            tile = QPixmap(64, 64)
+            tile.fill(Qt.GlobalColor.transparent)
+            tp = QPainter(tile)
+            tp.setPen(QPen(minor, 0.7))
+            for k in (16, 32, 48):
+                tp.drawLine(k, 0, k, 64)
+                tp.drawLine(0, k, 64, k)
+            tp.setPen(QPen(major, 1.0))
+            tp.drawLine(0, 0, 64, 0)
+            tp.drawLine(0, 0, 0, 64)
+            tp.end()
+            p.fillRect(r, QBrush(tile))
+        elif preset == "hexmesh":
+            line = QColor(c1)
+            line.setAlpha(20 if not light else 28)
+            tile = QPixmap(36, 32)
+            tile.fill(Qt.GlobalColor.transparent)
+            tp = QPainter(tile)
+            tp.setRenderHint(QPainter.RenderHint.Antialiasing)
+            tp.setPen(QPen(line, 0.85))
+            pts = [QPointF(9, 0), QPointF(27, 0), QPointF(36, 16), QPointF(27, 32), QPointF(9, 32), QPointF(0, 16)]
+            tp.drawPolygon(QPolygonF(pts))
+            tp.end()
+            p.fillRect(r, QBrush(tile))
+        elif preset == "starfield":
+            # Soft ambient dual-corner nebula glow + deterministic pinpoint stars (ultra low contrast)
+            g1 = QRadialGradient(QPointF(r.left() + r.width() * 0.22, r.top() + r.height() * 0.2), max(r.width(), r.height()) * 0.55)
+            nc1 = QColor(c1)
+            nc1.setAlpha(20 if not light else 14)
+            g1.setColorAt(0.0, nc1)
+            g1.setColorAt(1.0, QColor(0, 0, 0, 0))
+            p.fillRect(r, g1)
+            g2 = QRadialGradient(QPointF(r.right() - r.width() * 0.18, r.bottom() - r.height() * 0.25), max(r.width(), r.height()) * 0.5)
+            nc2 = QColor(c2)
+            nc2.setAlpha(18 if not light else 12)
+            g2.setColorAt(0.0, nc2)
+            g2.setColorAt(1.0, QColor(0, 0, 0, 0))
+            p.fillRect(r, g2)
+            p.setPen(Qt.PenStyle.NoPen)
+            star = QColor(pal.text_primary)
+            w_i = max(1, int(r.width()))
+            h_i = max(1, int(r.height()))
+            for i in range(64):
+                sx = r.left() + ((i * 197 + 43) % w_i)
+                sy = r.top() + ((i * 313 + 71) % h_i)
+                star.setAlpha(28 + (i % 4) * 14)
+                p.setBrush(star)
+                rad_s = 0.7 if (i % 5) else 1.15
+                p.drawEllipse(QPointF(sx, sy), rad_s, rad_s)
+        elif preset == "topo":
+            ring = QColor(c1)
+            ring.setAlpha(18 if not light else 26)
+            p.setPen(QPen(ring, 0.9))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            cx1, cy1 = r.left() + r.width() * 0.18, r.top() + r.height() * 0.28
+            cx2, cy2 = r.right() - r.width() * 0.14, r.bottom() - r.height() * 0.22
+            for k in range(1, 9):
+                rad_k = k * 34.0
+                p.drawEllipse(QPointF(cx1, cy1), rad_k * 1.15, rad_k * 0.78)
+                p.drawEllipse(QPointF(cx2, cy2), rad_k * 0.95, rad_k * 1.12)
+
+    def _update_footer(self) -> None:
+        _, _, cm_tag = self._transparency_advice()
+        bg_tag = " · IMG" if self._cfg.background_image else (f" · {self._cfg.background_preset.upper()}" if self._cfg.background_preset != "none" else "")
         self._foot_left.setText(
-            f"{self._design.name.upper()} · {int(round(self._cfg.opacity * 100))}%{cm_tag}"
+            f"{self._design.name.upper()} · {int(round(self._cfg.opacity * 100))}%{cm_tag}{bg_tag}"
         )
 
     # ---------------- Telemetry Tick ----------------
@@ -1925,6 +2125,8 @@ class RigbayWindow(QWidget):
         self._hero.update_summary(
             tot_pwr, tot_lim, tot_vram_u, tot_vram_t,
             sys_snap.cpu.util_total_pct, sys_snap.cpu.temp_c, animate=animate,
+            ram_used_gib=sys_snap.memory.used_app_gib,
+            ram_tot_gib=sys_snap.memory.total_gib,
         )
 
         llm_gpu_idx = self._pick_llm_gpu_index(gpus, llm_snap)
@@ -1979,16 +2181,17 @@ class RigbayWindow(QWidget):
         if self._tray is not None:
             self._tray.setToolTip(self._format_tray_tooltip(gpus, sys_snap, llm_snap, caution_alerts))
 
-    # ---------------- 6 Distinct Architectural Chassis Painters ----------------
+    # ---------------- Cached Static Shell Chassis + 30 FPS Living Beam Painter ----------------
 
-    def paintEvent(self, event) -> None:  # noqa: N802
-        p = QPainter(self)
+    def _build_static_shell_pixmap(self) -> QPixmap:
+        w, h = max(2, self.width()), max(2, self.height())
+        pm = QPixmap(w, h)
+        pm.fill(Qt.GlobalColor.transparent)
+        p = QPainter(pm)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Clear)
-        p.fillRect(self.rect(), Qt.GlobalColor.transparent)
-        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
 
-        r = QRectF(self.rect()).adjusted(1.0, 1.0, -1.0, -1.0)
+        r = QRectF(0.0, 0.0, float(w), float(h)).adjusted(1.0, 1.0, -1.0, -1.0)
         pal = self._palette
         des = self._design
         rad = float(des.window_radius)
@@ -2016,30 +2219,83 @@ class RigbayWindow(QWidget):
             clip.addRect(r)
         p.setClipPath(clip)
 
-        # Optional real desktop snapshot backdrop (when KWin compositor is OFF or Pseudo-Glass chosen)
-        if self._pseudo_bg is not None and not self._pseudo_bg.isNull():
+        # 1) Optional custom background image (Terminator-style) or Pseudo-Glass desktop snapshot
+        bg_img = self._get_loaded_bg_image()
+        if bg_img is not None:
+            iw, ih = max(1, int(r.width())), max(1, int(r.height()))
+            mode = self._cfg.background_mode
+            if mode == "tile":
+                tile_pm = QPixmap.fromImage(bg_img)
+                p.fillRect(r, QBrush(tile_pm))
+            else:
+                if mode == "fit":
+                    scaled = bg_img.scaled(iw, ih, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+                elif mode == "stretch":
+                    scaled = bg_img.scaled(iw, ih, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
+                else:  # fill (scale & crop)
+                    scaled = bg_img.scaled(iw, ih, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation)
+                    ox = max(0, (scaled.width() - iw) // 2)
+                    oy = max(0, (scaled.height() - ih) // 2)
+                    scaled = scaled.copy(ox, oy, iw, ih)
+                # Subtle soft blur keeps detailed photos/renders calm so dense telemetry stays crisp!
+                if self._cfg.background_blur and scaled.width() > 36 and scaled.height() > 36:
+                    small = scaled.scaled(
+                        max(16, scaled.width() // 6),
+                        max(16, scaled.height() // 6),
+                        Qt.AspectRatioMode.IgnoreAspectRatio,
+                        Qt.TransformationMode.SmoothTransformation,
+                    )
+                    scaled = small.scaled(
+                        scaled.width(),
+                        scaled.height(),
+                        Qt.AspectRatioMode.IgnoreAspectRatio,
+                        Qt.TransformationMode.SmoothTransformation,
+                    )
+                if mode == "fit":
+                    p.fillRect(r, QColor(pal.bg_shell))
+                    dx = r.left() + (r.width() - scaled.width()) * 0.5
+                    dy = r.top() + (r.height() - scaled.height()) * 0.5
+                    p.drawImage(QPointF(dx, dy), scaled)
+                else:
+                    p.drawImage(r, scaled)
+        elif self._pseudo_bg is not None and not self._pseudo_bg.isNull():
             p.drawImage(r, self._pseudo_bg)
 
-        # Sheer translucent shell fill (slightly denser for daylight Swiss E-Ink paper readability)
+        # 2) Translucent shell tint (when custom image is set, use background_darkness readability scrim)
         bg = QColor(pal.bg_shell)
-        shell_a = min(0.95, self._shell_alpha() + 0.18) if is_light_palette(pal) else self._shell_alpha()
-        bg.setAlphaF(shell_a)
+        if bg_img is not None:
+            scrim_a = self._cfg.background_darkness
+            if is_light_palette(pal):
+                scrim_a = max(0.76, scrim_a)
+            bg.setAlphaF(scrim_a)
+        else:
+            shell_a = min(0.95, self._shell_alpha() + 0.18) if is_light_palette(pal) else self._shell_alpha()
+            bg.setAlphaF(shell_a)
         p.fillRect(r, bg)
 
-        # Design-specific surface texture
+        # 3) Optional subtle built-in procedural backdrop (zero visual noise, cached once!)
+        if self._cfg.background_preset != "none":
+            self._paint_procedural_backdrop(p, r, self._cfg.background_preset, pal)
+
+        # 4) Design-specific micro-dot surface texture via 1-call tiled QBrush (replaces 2,500-call loop!)
         if des.use_dot_grid:
             dot = QColor(pal.text_muted)
             dot.setAlpha(48 if des.frame_style == "eink_sheet" else (34 if des.frame_style == "dot_glass" else 26))
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(dot)
             step = 11 if des.frame_style == "dot_glass" else 12
-            for y in range(14, int(r.height()) - 10, step):
-                for x in range(14, int(r.width()) - 10, step):
-                    if des.frame_style == "dot_glass":
-                        p.drawEllipse(QPointF(x, y), 0.9, 0.9)
-                    else:
-                        p.drawRect(x, y, 1, 1)
+            dtile = QPixmap(step, step)
+            dtile.fill(Qt.GlobalColor.transparent)
+            dp = QPainter(dtile)
+            dp.setRenderHint(QPainter.RenderHint.Antialiasing)
+            dp.setPen(Qt.PenStyle.NoPen)
+            dp.setBrush(dot)
+            if des.frame_style == "dot_glass":
+                dp.drawEllipse(QPointF(step * 0.5, step * 0.5), 0.9, 0.9)
+            else:
+                dp.drawRect(step // 2, step // 2, 1, 1)
+            dp.end()
+            p.fillRect(r.adjusted(6.0, 6.0, -6.0, -6.0), QBrush(dtile))
 
+        # 5) Atmospheric glass sheen
         if des.frame_style == "neon_glass":
             atmos = QLinearGradient(r.left(), r.top(), r.right(), r.bottom())
             c_a, c_b = QColor(pal.accent), QColor(pal.accent2)
@@ -2070,15 +2326,7 @@ class RigbayWindow(QWidget):
             sheen.setColorAt(1.0, QColor(0, 0, 0, 22))
             p.fillRect(r, sheen)
 
-        if self._cfg.reactive_aura and self._thermal_aura > 0.05:
-            aura_c = QColor(pal.hot if self._thermal_aura > 0.55 else pal.warn)
-            aura_c.setAlpha(int(36 * self._thermal_aura))
-            ag = QLinearGradient(r.left(), r.top(), r.left(), r.top() + 56.0)
-            ag.setColorAt(0.0, aura_c)
-            ag.setColorAt(1.0, QColor(0, 0, 0, 0))
-            p.fillRect(QRectF(r.left(), r.top(), r.width(), 56.0), ag)
-
-        # Subtle radial CRT tube corner vignette (100% transparent center, soft darkened outer tube corners!)
+        # 6) Subtle radial CRT corner vignette
         if des.frame_style in ("bulkhead", "pipboy_crt", "nerv_chamfer"):
             vig_r = max(r.width(), r.height()) * 0.68
             vig = QRadialGradient(r.center(), vig_r)
@@ -2087,28 +2335,18 @@ class RigbayWindow(QWidget):
             vig.setColorAt(1.0, QColor(0, 0, 0, 56))
             p.fillRect(r, vig)
 
+        # 7) CRT micro-scanlines via 1-call tiled 1x3 QBrush (replaces 300-line Python loop!)
         if self._scanlines_enabled():
-            p.setPen(QPen(QColor(0, 0, 0, 24), 1.0))
-            for y in range(4, int(r.height()), 3):
-                p.drawLine(int(r.left()), y, int(r.right()), y)
-
-        # Top living scan beam (Romulus, NERV & Cyberdeck)
-        if des.frame_style in ("bulkhead", "neon_glass", "nerv_chamfer"):
-            top_grad = QLinearGradient(r.left(), r.top(), r.right(), r.top())
-            top_grad.setColorAt(0.0, QColor(pal.glow_left))
-            top_grad.setColorAt(1.0, QColor(pal.glow_right))
-            p.fillRect(QRectF(r.left(), r.top(), r.width(), 2.2), top_grad)
-            cx = r.left() + (self._beam_pos - 0.2) * r.width()
-            cw = r.width() * 0.24
-            comet = QLinearGradient(cx - cw * 0.5, r.top(), cx + cw * 0.5, r.top())
-            comet.setColorAt(0.0, QColor(255, 255, 255, 0))
-            comet.setColorAt(0.5, QColor(255, 255, 255, 210))
-            comet.setColorAt(1.0, QColor(255, 255, 255, 0))
-            p.fillRect(QRectF(r.left(), r.top(), r.width(), 2.4), comet)
+            stile = QPixmap(1, 3)
+            stile.fill(Qt.GlobalColor.transparent)
+            sp = QPainter(stile)
+            sp.fillRect(0, 1, 1, 1, QColor(0, 0, 0, 24))
+            sp.end()
+            p.fillRect(r, QBrush(stile))
 
         p.setClipping(False)
 
-        # Design-specific outer bezel & corner hardware
+        # 8) Design-specific outer bezel & corner hardware
         if des.frame_style == "bulkhead":
             p.setPen(QPen(QColor(pal.border_outer), 1.0))
             p.setBrush(Qt.BrushStyle.NoBrush)
@@ -2127,9 +2365,7 @@ class RigbayWindow(QWidget):
             ):
                 p.drawLine(a, b)
                 p.drawLine(a, c)
-
         elif des.frame_style == "nerv_chamfer" and chamfer_poly is not None:
-            # Evangelion NERV 45° chamfered tactical octagon bezel + crimson corner bevel slashes
             p.setPen(QPen(QColor(pal.border_outer), 1.4))
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawPolygon(chamfer_poly)
@@ -2152,14 +2388,12 @@ class RigbayWindow(QWidget):
                     ]
                 )
             )
-            # Bold crimson bevel edge highlights on the 4 chamfered corners
             p.setPen(QPen(QColor(pal.hot), 2.4))
             ch = 14.0
             p.drawLine(QPointF(r.left(), r.top() + ch), QPointF(r.left() + ch, r.top()))
             p.drawLine(QPointF(r.right() - ch, r.top()), QPointF(r.right(), r.top() + ch))
             p.drawLine(QPointF(r.left(), r.bottom() - ch), QPointF(r.left() + ch, r.bottom()))
             p.drawLine(QPointF(r.right() - ch, r.bottom()), QPointF(r.right(), r.bottom() - ch))
-
         elif des.frame_style == "pipboy_crt":
             p.setPen(QPen(QColor(pal.border_outer), 2.2))
             p.setBrush(Qt.BrushStyle.NoBrush)
@@ -2173,7 +2407,6 @@ class RigbayWindow(QWidget):
             p.setPen(QPen(bolt, 1.0))
             for bx, by in ((r.left() + 9, r.top() + 9), (r.right() - 9, r.top() + 9), (r.left() + 9, r.bottom() - 9), (r.right() - 9, r.bottom() - 9)):
                 p.drawEllipse(QPointF(bx, by), 2.5, 2.5)
-
         elif des.frame_style == "braun_slab":
             p.setPen(QPen(QColor(pal.border_outer), 1.2))
             p.setBrush(Qt.BrushStyle.NoBrush)
@@ -2181,7 +2414,6 @@ class RigbayWindow(QWidget):
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QColor(pal.accent))
             p.drawRoundedRect(QRectF(r.left() + 14.0, r.top() + 1.0, 38.0, 2.5), 1.2, 1.2)
-
         elif des.frame_style == "lcars_frame":
             p.setPen(Qt.PenStyle.NoPen)
             seg_cols = (pal.accent, pal.accent2, pal.ok, pal.warn)
@@ -2197,12 +2429,11 @@ class RigbayWindow(QWidget):
             p.drawRoundedRect(QRectF(r.left() + 2.0, r.bottom() - 5.0, r.width() * 0.42, 4.0), 2.0, 2.0)
             p.setBrush(QColor(pal.accent2))
             p.drawRoundedRect(QRectF(r.left() + r.width() * 0.44, r.bottom() - 5.0, r.width() * 0.24, 4.0), 2.0, 2.0)
-            rim_c = QColor(pal.hot if (self._cfg.reactive_aura and self._thermal_aura > 0.55) else pal.border_outer)
+            rim_c = QColor(pal.border_outer)
             rim_c.setAlpha(190)
             p.setPen(QPen(rim_c, 1.4))
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawRoundedRect(r, rad, rad)
-
         elif des.frame_style == "eink_sheet":
             p.setPen(QPen(QColor(pal.border_outer), 1.5))
             p.setBrush(Qt.BrushStyle.NoBrush)
@@ -2214,9 +2445,7 @@ class RigbayWindow(QWidget):
             for cx, cy in ((r.left() + 6, r.top() + 6), (r.right() - 6, r.top() + 6), (r.left() + 6, r.bottom() - 6), (r.right() - 6, r.bottom() - 6)):
                 p.drawLine(QPointF(cx - 2.5, cy), QPointF(cx + 2.5, cy))
                 p.drawLine(QPointF(cx, cy - 2.5), QPointF(cx, cy + 2.5))
-
         elif des.frame_style == "dot_glass":
-            # Nothing OS clean obsidian 16px glass rim + signature minimalist crimson micro-dot
             rim = QColor(pal.border_outer)
             rim.setAlpha(175)
             p.setPen(QPen(rim, 1.1))
@@ -2225,8 +2454,7 @@ class RigbayWindow(QWidget):
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QColor(pal.accent2))
             p.drawEllipse(QPointF(r.left() + 16.0, r.top() + 1.2), 2.0, 2.0)
-
-        else:  # neon_glass
+        else:
             rim = QColor(pal.border_outer)
             rim.setAlpha(195)
             p.setPen(QPen(rim, 1.2))
@@ -2239,6 +2467,65 @@ class RigbayWindow(QWidget):
         p.setPen(QPen(acc, 1.3))
         p.drawLine(QPointF(r.right() - 10, r.bottom() - 3), QPointF(r.right() - 3, r.bottom() - 10))
         p.drawLine(QPointF(r.right() - 6, r.bottom() - 3), QPointF(r.right() - 3, r.bottom() - 6))
+        p.end()
+        return pm
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Clear)
+        p.fillRect(event.rect(), Qt.GlobalColor.transparent)
+        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+
+        pal = self._palette
+        des = self._design
+        key = (
+            self.width(),
+            self.height(),
+            des.id,
+            pal.id,
+            self._cfg.accent_override,
+            round(self._shell_alpha(), 3),
+            self._scanlines_enabled(),
+            self._pseudo_bg_rev,
+            self._cfg.background_image,
+            self._cfg.background_preset,
+            self._cfg.background_mode,
+            round(self._cfg.background_darkness, 2),
+            self._cfg.background_blur,
+        )
+        if self._shell_cache_pm is None or self._shell_cache_key != key:
+            self._shell_cache_pm = self._build_static_shell_pixmap()
+            self._shell_cache_key = key
+
+        # Single blit of cached static shell (zero scanline/dot-grid loops at 30 FPS!)
+        er = event.rect()
+        p.drawPixmap(er, self._shell_cache_pm, er)
+
+        r = QRectF(self.rect()).adjusted(1.0, 1.0, -1.0, -1.0)
+        # Dynamic reactive thermal aura (only when hot)
+        if self._cfg.reactive_aura and self._thermal_aura > 0.05 and er.top() <= 58:
+            aura_c = QColor(pal.hot if self._thermal_aura > 0.55 else pal.warn)
+            aura_c.setAlpha(int(36 * self._thermal_aura))
+            ag = QLinearGradient(r.left(), r.top(), r.left(), r.top() + 56.0)
+            ag.setColorAt(0.0, aura_c)
+            ag.setColorAt(1.0, QColor(0, 0, 0, 0))
+            p.fillRect(QRectF(r.left() + 2.0, r.top() + 2.0, r.width() - 4.0, 54.0), ag)
+
+        # Dynamic top living scan beam comet (only repaints top 5px strip!)
+        if des.frame_style in ("bulkhead", "neon_glass", "nerv_chamfer") and er.top() <= 6:
+            pad_x = 14.0 if des.frame_style == "nerv_chamfer" else (float(des.window_radius) * 0.5)
+            bx, bw = r.left() + pad_x, max(4.0, r.width() - pad_x * 2.0)
+            top_grad = QLinearGradient(bx, r.top(), bx + bw, r.top())
+            top_grad.setColorAt(0.0, QColor(pal.glow_left))
+            top_grad.setColorAt(1.0, QColor(pal.glow_right))
+            p.fillRect(QRectF(bx, r.top(), bw, 2.2), top_grad)
+            cx = bx + (self._beam_pos - 0.2) * bw
+            cw = bw * 0.24
+            comet = QLinearGradient(cx - cw * 0.5, r.top(), cx + cw * 0.5, r.top())
+            comet.setColorAt(0.0, QColor(255, 255, 255, 0))
+            comet.setColorAt(0.5, QColor(255, 255, 255, 210))
+            comet.setColorAt(1.0, QColor(255, 255, 255, 0))
+            p.fillRect(QRectF(bx, r.top(), bw, 2.4), comet)
 
     # ---------------- Dragging & Resizing ----------------
 
@@ -2254,6 +2541,7 @@ class RigbayWindow(QWidget):
         elif event.button() == Qt.MouseButton.RightButton:
             menu = self._build_context_menu(include_show_hide=False)
             menu.exec(event.globalPosition().toPoint())
+            menu.deleteLater()
             event.accept()
         else:
             super().mousePressEvent(event)
@@ -2440,8 +2728,14 @@ class RigbayWindow(QWidget):
             act_ghost.triggered.connect(self.toggle_ghost_mode)
             wmenu.addAction(act_ghost)
 
-        # 6) Transparency
-        tmenu = menu.addMenu("Transparency")
+        # 6) Transparency & Background (Smart Advisor + Terminator-style Background Image!)
+        tmenu = menu.addMenu("Transparency & Background")
+        rec_mode, status_banner, _ = self._transparency_advice()
+        act_status = QAction(status_banner, tmenu)
+        act_status.setEnabled(False)
+        tmenu.addAction(act_status)
+        tmenu.addSeparator()
+
         for pct in (35, 50, 65, 72, 85, 100):
             act = QAction(f"{pct}% Opacity", tmenu)
             act.setCheckable(True)
@@ -2449,18 +2743,77 @@ class RigbayWindow(QWidget):
             act.triggered.connect(lambda _c, v=pct / 100.0: self.set_opacity(v))
             tmenu.addAction(act)
         tmenu.addSeparator()
-        for mkey, mlbl in (
-            ("auto", "Mode: Auto (Live Compositor / Pseudo-Glass)"),
+
+        mode_specs = [
+            ("auto", "Mode: Auto (Best for Current Session)"),
             ("both", "Mode: Glass + Compositor"),
             ("glass", "Mode: Per-Pixel Glass Only"),
             ("window", "Mode: Full Window Opacity"),
-            ("pseudo", "Mode: Snapshot Pseudo-Glass (No Compositor)"),
-        ):
-            act = QAction(mlbl, tmenu)
+        ]
+        if not is_wayland_platform():
+            mode_specs.append(("pseudo", "Mode: Snapshot Pseudo-Glass (No Compositor)"))
+        for mkey, mlbl in mode_specs:
+            lbl = f"{mlbl}  ★ Recommended" if mkey == rec_mode else mlbl
+            act = QAction(lbl, tmenu)
             act.setCheckable(True)
             act.setChecked(self._cfg.opacity_mode == mkey)
             act.triggered.connect(lambda _c, mk=mkey: self.set_opacity_mode(mk))
             tmenu.addAction(act)
+
+        tmenu.addSeparator()
+        bgmenu = tmenu.addMenu("Background Image & Texture")
+        bgmenu.addAction("Choose Custom Image (PNG/JPG/WebP)…", self.choose_background_image)
+        if self._cfg.background_image:
+            bname = os.path.basename(self._cfg.background_image)[:28]
+            bgmenu.addAction(f"Clear Image ({bname})", lambda: self.set_background_image(""))
+        bgmenu.addSeparator()
+        pmenu_bg = bgmenu.addMenu("Built-in Subtle Texture (Low-Noise)")
+        for pkey, plbl in (
+            ("none", "None (Clean Glass)"),
+            ("blueprint", "Blueprint Architectural Grid"),
+            ("hexmesh", "NERV Tactical Hex Mesh"),
+            ("starfield", "Starfield & Subtle Nebula"),
+            ("topo", "Topographic Contours"),
+        ):
+            act = QAction(plbl, pmenu_bg)
+            act.setCheckable(True)
+            act.setChecked(self._cfg.background_preset == pkey)
+            act.triggered.connect(lambda _c, k=pkey: self.set_background_preset(k))
+            pmenu_bg.addAction(act)
+
+        fmenu_bg = bgmenu.addMenu("Image Fit Mode")
+        for fkey, flbl in (
+            ("fill", "Scale & Crop (Fill)"),
+            ("fit", "Scale & Fit"),
+            ("stretch", "Stretch"),
+            ("tile", "Tile"),
+        ):
+            act = QAction(flbl, fmenu_bg)
+            act.setCheckable(True)
+            act.setChecked(self._cfg.background_mode == fkey)
+            act.triggered.connect(lambda _c, k=fkey: self.set_background_mode(k))
+            fmenu_bg.addAction(act)
+
+        dmenu_bg = bgmenu.addMenu("Image Darkness / Readability Tint")
+        for dpct, dlbl in (
+            (55, "55% Tint (Vivid Artwork)"),
+            (68, "68% Tint (Balanced)"),
+            (78, "78% Tint (Clean Readability · Default)"),
+            (86, "86% Tint (Subtle Mood)"),
+            (92, "92% Tint (Ultra-Subtle)"),
+        ):
+            act = QAction(dlbl, dmenu_bg)
+            act.setCheckable(True)
+            act.setChecked(abs(self._cfg.background_darkness - dpct / 100.0) < 0.04)
+            act.triggered.connect(lambda _c, v=dpct / 100.0: self.set_background_darkness(v))
+            dmenu_bg.addAction(act)
+
+        act_bblur = QAction("Soft Readability Blur on Custom Images", bgmenu)
+        act_bblur.setCheckable(True)
+        act_bblur.setChecked(self._cfg.background_blur)
+        act_bblur.triggered.connect(self.toggle_background_blur)
+        bgmenu.addAction(act_bblur)
+
         tmenu.addSeparator()
         if not is_wayland_platform():
             tmenu.addAction("Refresh Desktop Backdrop (Pseudo-Glass)", self._capture_desktop_backdrop)

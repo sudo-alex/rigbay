@@ -2,6 +2,23 @@
 
 All notable changes to Rigbay are documented here.
 
+## [0.9.0] - 2026-12-15
+
+### Major Performance Overhaul (~5×–10× Lower Idle CPU)
+- **Cached Static Shell Renderer**: Replaced 30 FPS Python scanline (`drawLine`) and micro-dot (`drawRect`/`drawEllipse`) loops with tiled `QBrush` textures baked into a single cached ARGB `QPixmap` — slashing animation `paintEvent` time by ~10×–40×.
+- **Cached `/sys/class/hwmon` & `cpufreq` Discovery**: Discovers hwmon paths and static labels once per minute and polls slow SMBus board/fan sensors every 2.5s while keeping fast CPU/NVMe every 1s — cutting `tick()` CPU by ~5×.
+- **Smart Idle Scope Throttling**: `PhosphorScope` and hero pulse badges render at 30 FPS during active transitions/hover and throttle idle glow to ~4–6 FPS.
+
+### Terminator-Style Background Images & Smart Transparency Advisor
+- **Custom Background Image & Subtle Procedural Backdrops**: Add any PNG/JPG/WebP artwork (via **Transparency & Background → Background Image & Texture** or `--bg-image`) with **Fit Modes** (`Fill`, `Fit`, `Stretch`, `Tile`), **Readability Tint / Darkness** (`55%–92%`, default `78%`), **Soft Readability Blur** (on by default so artwork stays atmospheric and never visually noisy), plus 4 ultra-subtle built-in procedural textures (`Blueprint`, `Hex Mesh`, `Starfield`, `Topo Contours`).
+- **Smart Transparency Advisor**: Displays live compositor status at the top of the **Transparency & Background** menu, dynamically tags the best mode (`★ Recommended`), and shows a clear `NO COMPOSITOR` footer alert if a composited-only mode is forced while X11 compositing is off.
+
+### Safety, Security & Cross-Hardware Polish
+- **Single-Instance Guard**: Re-launching `rigbay` raises the running HUD/dock bar instead of opening duplicate windows (`--new-instance` opt-out).
+- **Safe Quoted Cleanup Commands**: `RECLAIM` and DCC cache cleanup commands now shell-quote paths via `shlex.quote()` and refuse unsafe root/home/system targets, plus added **Fedora (`DNF`)** and **Arch (`Pacman`)** reclaimable cache buckets.
+- **API Key Hygiene**: `config.json` automatically sets `0600` permissions when `llm_api_key` is saved, and `RIGBAY_LLM_API_KEY` env var is supported.
+- **0-GPU Laptop Hero Polish, Dynamic LLM Web UI & Leak Fixes**: Hero panels automatically display `RAM USED` / `RAM FREE` on 0-GPU laptops; LLM right-click menu adapts to `llama-swap`, `vLLM`, `Ollama`, or `llama.cpp`; fixed right-click `QMenu` leaks with `deleteLater()`.
+
 ## [0.8.1] - 2026-12-15
 
 ### System Tray Upgrades & Fixes

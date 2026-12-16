@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 import signal
 import sys
@@ -44,6 +45,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--tray", action="store_true", help="Enable system tray icon")
     p.add_argument("--no-tray", action="store_true", help="Disable system tray icon")
     p.add_argument("--no-blur", action="store_true", help="Disable KWin X11 blur-behind")
+    p.add_argument("--bg-image", metavar="IMG_PATH", help="Set custom background image (PNG/JPG/WebP) with readability tint")
+    p.add_argument(
+        "--bg-preset",
+        choices=["none", "blueprint", "hexmesh", "starfield", "topo"],
+        help="Built-in low-noise procedural backdrop texture",
+    )
+    p.add_argument("--new-instance", action="store_true", help="Launch a new instance instead of raising an existing Rigbay window")
     p.add_argument("--snapshot", metavar="PNG_PATH", help="Render a headless PNG snapshot and exit")
     p.add_argument("--install-desktop", action="store_true", help="Install user .desktop app launcher & SVG icon (for pip/pipx/uv installs)")
     p.add_argument("--autostart", action="store_true", help="With --install-desktop, also enable login autostart")
@@ -109,6 +117,10 @@ def main(argv: list[str] | None = None) -> int:
         cfg.show_tray = False
     if args.no_blur:
         cfg.kwin_blur = False
+    if args.bg_image is not None:
+        cfg.background_image = args.bg_image
+    if args.bg_preset:
+        cfg.background_preset = args.bg_preset
     if args.snapshot:
         cfg.show_tray = False
         cfg._ephemeral = True
@@ -123,6 +135,29 @@ def main(argv: list[str] | None = None) -> int:
     app.setApplicationName("Rigbay")
     app.setDesktopFileName("rigbay")
     app.setQuitOnLastWindowClosed(not cfg.show_tray)
+
+    # Single-instance guard: re-launching Rigbay raises the running instance instead of duplicating
+    ipc_server = None
+    is_offscreen = os.environ.get("QT_QPA_PLATFORM", "").lower() in ("offscreen", "minimal")
+    if not args.snapshot and not args.new_instance and not is_offscreen:
+        try:
+            from PyQt6.QtNetwork import QLocalServer, QLocalSocket
+
+            sock_name = f"rigbay-ipc-{os.getuid()}"
+            probe = QLocalSocket()
+            probe.connectToServer(sock_name)
+            if probe.waitForConnected(150):
+                probe.write(b"SHOW\n")
+                probe.flush()
+                probe.waitForBytesWritten(150)
+                probe.disconnectFromServer()
+                return 0
+            QLocalServer.removeServer(sock_name)
+            ipc_server = QLocalServer(app)
+            if not ipc_server.listen(sock_name):
+                ipc_server = None
+        except Exception:
+            ipc_server = None
 
     icon_candidates = [
         bundled_icon_path(),
@@ -139,6 +174,18 @@ def main(argv: list[str] | None = None) -> int:
     signal.signal(signal.SIGINT, signal.SIG_DFL)
 
     win = RigbayWindow(cfg)
+    if ipc_server is not None:
+        def _on_ipc_conn() -> None:
+            conn = ipc_server.nextPendingConnection()
+            if conn is not None:
+                conn.close()
+                conn.deleteLater()
+            active_w = win.dock_bar if cfg.dock_mode else win
+            active_w.show()
+            active_w.raise_()
+            active_w.activateWindow()
+
+        ipc_server.newConnection.connect(_on_ipc_conn)
     if args.profile:
         win.apply_profile(args.profile, animate=False)
     if args.view:

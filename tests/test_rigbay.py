@@ -657,6 +657,88 @@ class TestHeadlessModularUI(unittest.TestCase):
             win.close()
             app.processEvents()
 
+    def test_v090_backgrounds_advisor_security_and_0gpu_hero(self) -> None:
+        import stat
+        import tempfile
+        from unittest.mock import patch
+        from PyQt6.QtGui import QColor, QImage
+        from PyQt6.QtWidgets import QApplication
+        from rigbay.__main__ import parse_args
+        from rigbay.collectors.dcc import safe_rm_command
+        from rigbay.collectors.llm import LlmCollector
+        from rigbay.ui.main_window import RigbayWindow
+        from rigbay.x11_effects import X11DiagInfo
+
+        # 1) CLI flags
+        ns = parse_args(["--bg-image", "/tmp/demo.png", "--bg-preset", "blueprint", "--new-instance"])
+        self.assertEqual(ns.bg_image, "/tmp/demo.png")
+        self.assertEqual(ns.bg_preset, "blueprint")
+        self.assertTrue(ns.new_instance)
+
+        # 2) Safe shell-quoted cleanup command blocks dangerous paths & quotes spaces
+        self.assertIsNone(safe_rm_command("/"))
+        self.assertIsNone(safe_rm_command("/tmp"))
+        self.assertIsNone(safe_rm_command(str(Path.home())))
+        qcmd = safe_rm_command("/tmp/My Nuke Cache/dir", contents_only=True)
+        self.assertIsNotNone(qcmd)
+        self.assertIn("'/tmp/My Nuke Cache/dir'/*", qcmd or "")
+
+        # 3) Config 0600 permissions when llm_api_key is set + RIGBAY_LLM_API_KEY env fallback
+        with tempfile.TemporaryDirectory() as td:
+            sec_path = Path(td) / "sec.json"
+            c = RigbayConfig(llm_api_key="sk-test-secret", _ephemeral=True)
+            c.save(sec_path)
+            mode = stat.S_IMODE(sec_path.stat().st_mode)
+            self.assertEqual(mode, 0o600)
+
+            with patch.dict(os.environ, {"RIGBAY_LLM_API_KEY": "env-secret-123"}, clear=False):
+                lc = LlmCollector(api_key="", auto_start=False)
+                self.assertEqual(lc._api_key, "env-secret-123")
+
+            # 4) Custom background image + blur + procedural presets + cached shell QPixmap + 0-GPU hero
+            img_path = Path(td) / "backdrop.png"
+            demo_img = QImage(160, 120, QImage.Format.Format_ARGB32)
+            demo_img.fill(QColor(24, 90, 140))
+            demo_img.save(str(img_path))
+
+            app = QApplication.instance() or QApplication([])
+            cfg = RigbayConfig(
+                show_tray=False, kwin_blur=False, boot_animation=False,
+                opacity=0.72, opacity_mode="auto", _ephemeral=True,
+            )
+            win = RigbayWindow(cfg)
+            try:
+                win.show()
+                win.set_background_image(str(img_path))
+                for mode_bg in ("fill", "fit", "stretch", "tile"):
+                    win.set_background_mode(mode_bg)
+                    app.processEvents()
+                    _ = win.grab()
+                win.toggle_background_blur()
+                win.set_background_darkness(0.82)
+                win.set_background_image("")
+                for preset in ("blueprint", "hexmesh", "starfield", "topo", "none"):
+                    win.set_background_preset(preset)
+                    app.processEvents()
+                    _ = win.grab()
+                self.assertIsNotNone(win._shell_cache_pm)
+
+                # Smart Transparency Advisor detects X11 compositor OFF cleanly
+                win._x11_diag = X11DiagInfo(True, ":0", False, 0, 32, None, 0, "off")
+                win._cfg.opacity_mode = "both"
+                rec, banner, tag = win._transparency_advice()
+                self.assertEqual(rec, "auto")
+                self.assertIn("Compositor OFF", banner)
+                self.assertIn("NO COMPOSITOR", tag)
+
+                # 0-GPU laptop fallback updates hero dial labels to RAM USED / RAM FREE
+                win._hero.update_summary(0.0, 0.0, 0.0, 0.0, 22.0, 48.0, animate=False, ram_used_gib=12.4, ram_tot_gib=32.0)
+                self.assertEqual(win._hero._d_pwr._label, "RAM USED")
+                self.assertEqual(win._hero._d_vram._label, "RAM FREE")
+            finally:
+                win.close()
+                app.processEvents()
+
     def test_verify_bleed_detector_distinguishes_opaque_vs_transparent(self) -> None:
         from PyQt6.QtGui import QColor, QImage, QPainter
         from rigbay.tools.verify import _measure_checkerboard_bleed, _paint_checkerboard

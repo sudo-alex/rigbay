@@ -525,6 +525,20 @@ class DiskUsageScanner:
                 "sudo apt clean",
             ),
             (
+                "DNF Package Cache",
+                "RPM",
+                [Path("/var/cache/dnf"), Path("/var/cache/libdnf5")],
+                "/var/cache/dnf",
+                "sudo dnf clean all",
+            ),
+            (
+                "Pacman Package Cache",
+                "PACMAN",
+                [Path("/var/cache/pacman/pkg")],
+                "/var/cache/pacman/pkg",
+                "sudo paccache -rk2",
+            ),
+            (
                 "Python Pip / UV Cache",
                 "PYTHON",
                 [home / ".cache" / "pip", home / ".cache" / "uv"],
@@ -572,33 +586,23 @@ class DiskUsageScanner:
         ]
 
         # Dynamically include active Nuke Disk Cache & Houdini Temp / Sim Cache dirs if present
+        from .dcc import safe_rm_command
+
         nuke_paths = [Path(p) for p in glob.glob("/var/tmp/nuke*") + glob.glob("/tmp/nuke*") if os.path.isdir(p)]
         if os.environ.get("NUKE_DISK_CACHE") and os.path.isdir(os.environ["NUKE_DISK_CACHE"]):
             nuke_paths.insert(0, Path(os.environ["NUKE_DISK_CACHE"]))
         if nuke_paths:
-            buckets.append(
-                (
-                    "Nuke Disk Cache",
-                    "DCC",
-                    nuke_paths,
-                    str(nuke_paths[0]),
-                    f"rm -rf {nuke_paths[0]}/*",
-                )
-            )
+            ncmd = safe_rm_command(nuke_paths[0], contents_only=True)
+            if ncmd:
+                buckets.append(("Nuke Disk Cache", "DCC", nuke_paths, str(nuke_paths[0]), ncmd))
 
         houdini_paths = [Path(p) for p in glob.glob("/tmp/houdini_temp*") + glob.glob("/var/tmp/houdini_temp*") if os.path.isdir(p)]
         if os.environ.get("HOUDINI_TEMP_DIR") and os.path.isdir(os.environ["HOUDINI_TEMP_DIR"]):
             houdini_paths.insert(0, Path(os.environ["HOUDINI_TEMP_DIR"]))
         if houdini_paths:
-            buckets.append(
-                (
-                    "Houdini Temp / Sim Cache",
-                    "DCC",
-                    houdini_paths,
-                    str(houdini_paths[0]),
-                    f"rm -rf {houdini_paths[0]}/*",
-                )
-            )
+            hcmd = safe_rm_command(houdini_paths[0], contents_only=True)
+            if hcmd:
+                buckets.append(("Houdini Temp / Sim Cache", "DCC", houdini_paths, str(houdini_paths[0]), hcmd))
 
         for label, cat, paths, detail, cmd in buckets:
             if cancel.is_set():

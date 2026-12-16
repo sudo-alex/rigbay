@@ -785,8 +785,11 @@ class DesignHeroBanner(QWidget):
         self._pwr_lim = 0.0
         self._vram_used = 0.0
         self._vram_tot = 0.0
+        self._ram_used = 0.0
+        self._ram_tot = 0.0
         self._cpu_pct = 0.0
         self._cpu_temp: float | None = None
+        self._last_hero_pulse_ts = 0.0
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
 
         self._lay = QVBoxLayout(self)
@@ -837,33 +840,66 @@ class DesignHeroBanner(QWidget):
         cpu_pct: float,
         cpu_temp: float | None,
         animate: bool = True,
+        ram_used_gib: float = 0.0,
+        ram_tot_gib: float = 0.0,
     ) -> None:
         self._pwr_w = pwr_w
         self._pwr_lim = pwr_lim
         self._vram_used = vram_used
         self._vram_tot = vram_tot
+        self._ram_used = ram_used_gib
+        self._ram_tot = ram_tot_gib
         self._cpu_pct = cpu_pct
         self._cpu_temp = cpu_temp
 
         pal = self._palette
+        has_gpu = vram_tot > 0 or pwr_lim > 0
         pwr_pct = (pwr_w / pwr_lim * 100.0) if pwr_lim > 0 else 0.0
         vram_pct = (vram_used / vram_tot * 100.0) if vram_tot > 0 else 0.0
         vram_free = max(0.0, vram_tot - vram_used)
+        ram_pct = (ram_used_gib / ram_tot_gib * 100.0) if ram_tot_gib > 0 else 0.0
+        ram_free = max(0.0, ram_tot_gib - ram_used_gib)
 
-        self._d_pwr.set_reading(
-            pwr_pct,
-            f"{pwr_w:.0f}W" if pwr_lim > 0 else "—",
-            pal.hot if pwr_pct >= 88 else pal.accent,
-            sub_text=f"/{pwr_lim:.0f}W" if pwr_lim > 0 else "",
-            animate=animate,
-        )
-        self._d_vram.set_reading(
-            vram_pct,
-            f"{vram_used:.1f}G" if vram_tot > 0 else "—",
-            pal.hot if vram_pct >= 90 else pal.accent2,
-            sub_text=f"{vram_free:.0f}G FREE" if vram_tot > 0 else "",
-            animate=animate,
-        )
+        if has_gpu:
+            self._d_pwr._label = "RIG PWR"
+            self._d_vram._label = "VRAM POOL"
+            self._d_pwr.set_reading(
+                pwr_pct,
+                f"{pwr_w:.0f}W" if pwr_lim > 0 else "—",
+                pal.hot if pwr_pct >= 88 else pal.accent,
+                sub_text=f"/{pwr_lim:.0f}W" if pwr_lim > 0 else "",
+                animate=animate,
+            )
+            self._d_vram.set_reading(
+                vram_pct,
+                f"{vram_used:.1f}G" if vram_tot > 0 else "—",
+                pal.hot if vram_pct >= 90 else pal.accent2,
+                sub_text=f"{vram_free:.0f}G FREE" if vram_tot > 0 else "",
+                animate=animate,
+            )
+            self._cyber_pwr.setText(f"PWR {pwr_w:.0f}W" if pwr_lim > 0 else "PWR —")
+            self._cyber_vram.setText(f"VRAM {vram_used:.1f}/{vram_tot:.0f}G" if vram_tot > 0 else "VRAM —")
+        else:
+            # 0-GPU laptop/server fallback: show live RAM pressure & headroom instead of empty 0W/0G!
+            self._d_pwr._label = "RAM USED"
+            self._d_vram._label = "RAM FREE"
+            self._d_pwr.set_reading(
+                ram_pct,
+                f"{ram_used_gib:.1f}G" if ram_tot_gib > 0 else "—",
+                pal.hot if ram_pct >= 88 else pal.accent,
+                sub_text=f"/{ram_tot_gib:.0f}G" if ram_tot_gib > 0 else "",
+                animate=animate,
+            )
+            self._d_vram.set_reading(
+                max(0.0, 100.0 - ram_pct),
+                f"{ram_free:.1f}G" if ram_tot_gib > 0 else "—",
+                pal.warn if ram_free < 4.5 else pal.accent2,
+                sub_text="AVAIL",
+                animate=animate,
+            )
+            self._cyber_pwr.setText(f"RAM {ram_used_gib:.1f}/{ram_tot_gib:.0f}G" if ram_tot_gib > 0 else "RAM —")
+            self._cyber_vram.setText(f"FREE {ram_free:.1f}G" if ram_tot_gib > 0 else "FREE —")
+
         self._d_cpu.set_reading(
             cpu_pct,
             f"{cpu_pct:.0f}%",
@@ -872,9 +908,7 @@ class DesignHeroBanner(QWidget):
             animate=animate,
         )
 
-        self._heartbeat.set_activity(max(0.15, min(1.0, max(pwr_pct, cpu_pct) / 100.0)))
-        self._cyber_pwr.setText(f"PWR {pwr_w:.0f}W" if pwr_lim > 0 else "PWR —")
-        self._cyber_vram.setText(f"VRAM {vram_used:.1f}/{vram_tot:.0f}G" if vram_tot > 0 else "VRAM —")
+        self._heartbeat.set_activity(max(0.15, min(1.0, max(pwr_pct if has_gpu else ram_pct, cpu_pct) / 100.0)))
         self._cyber_cpu.setText(f"CPU {cpu_pct:.0f}% · {cpu_temp:.0f}°C" if cpu_temp else f"CPU {cpu_pct:.0f}%")
         if self._design.top_widget in ("magi_banner", "dot_hero", "lcars_elbow", "eink_masthead"):
             self.update()
@@ -889,8 +923,10 @@ class DesignHeroBanner(QWidget):
         if self._design.top_widget == "cyber_pulse":
             return self._heartbeat.step_animation(dt, elapsed)
         if self._design.top_widget in ("magi_banner", "dot_hero", "lcars_elbow"):
-            self.update()
-            return True
+            if (elapsed - self._last_hero_pulse_ts) >= 0.16:
+                self._last_hero_pulse_ts = elapsed
+                self.update()
+                return True
         return False
 
     def apply_design_and_theme(self, design: UIDesignSpec, palette: ThemePalette) -> None:
@@ -1061,15 +1097,23 @@ class DesignHeroBanner(QWidget):
             p.setBrush(red)
             p.drawEllipse(QPointF(r.right() - 10.0, r.top() + 9.0), 2.3, 2.3)
 
-            pwr_s = f"{self._pwr_w:.0f}W" if self._pwr_lim > 0 else "--"
-            vram_s = f"{self._vram_used:.0f}G" if self._vram_tot > 0 else "--"
+            has_gpu = self._vram_tot > 0 or self._pwr_lim > 0
             cpu_s = f"{self._cpu_pct:.0f}%"
-
-            cols = [
-                ("RIG PWR", pwr_s, f"/{self._pwr_lim:.0f}W" if self._pwr_lim > 0 else "IDLE", False),
-                ("VRAM POOL", vram_s, f"/{self._vram_tot:.0f}G" if self._vram_tot > 0 else "N/A", self._vram_tot > 0 and (self._vram_used / self._vram_tot) > 0.88),
-                ("CPU LOAD", cpu_s, f"{self._cpu_temp:.0f}°C" if self._cpu_temp is not None else "NOMINAL", self._cpu_pct > 85.0),
-            ]
+            if has_gpu:
+                pwr_s = f"{self._pwr_w:.0f}W" if self._pwr_lim > 0 else "--"
+                vram_s = f"{self._vram_used:.0f}G" if self._vram_tot > 0 else "--"
+                cols = [
+                    ("RIG PWR", pwr_s, f"/{self._pwr_lim:.0f}W" if self._pwr_lim > 0 else "IDLE", False),
+                    ("VRAM POOL", vram_s, f"/{self._vram_tot:.0f}G" if self._vram_tot > 0 else "N/A", self._vram_tot > 0 and (self._vram_used / self._vram_tot) > 0.88),
+                    ("CPU LOAD", cpu_s, f"{self._cpu_temp:.0f}°C" if self._cpu_temp is not None else "NOMINAL", self._cpu_pct > 85.0),
+                ]
+            else:
+                ram_free = max(0.0, self._ram_tot - self._ram_used)
+                cols = [
+                    ("RAM USED", f"{self._ram_used:.0f}G" if self._ram_tot > 0 else "--", f"/{self._ram_tot:.0f}G" if self._ram_tot > 0 else "N/A", self._ram_tot > 0 and (self._ram_used / self._ram_tot) > 0.88),
+                    ("RAM FREE", f"{ram_free:.0f}G" if self._ram_tot > 0 else "--", "AVAIL", self._ram_tot > 0 and ram_free < 4.5),
+                    ("CPU LOAD", cpu_s, f"{self._cpu_temp:.0f}°C" if self._cpu_temp is not None else "NOMINAL", self._cpu_pct > 85.0),
+                ]
             col_w = (r.width() - 16.0) / 3.0
             dim_dot = QColor(pal.border_subtle)
             dim_dot.setAlpha(68)
@@ -1139,8 +1183,14 @@ class DesignHeroBanner(QWidget):
             p.setPen(ink)
             p.drawText(QRectF(cap_x, r.top(), cap_w, 14.0), Qt.AlignmentFlag.AlignCenter, pal.unit_code[:9])
 
-            pwr_s = f"PWR {self._pwr_w:.0f}W" if self._pwr_lim > 0 else "PWR STBY"
-            vram_s = f"VRAM {self._vram_used:.0f}/{self._vram_tot:.0f}G" if self._vram_tot > 0 else "VRAM N/A"
+            has_gpu = self._vram_tot > 0 or self._pwr_lim > 0
+            if has_gpu:
+                pwr_s = f"PWR {self._pwr_w:.0f}W" if self._pwr_lim > 0 else "PWR STBY"
+                vram_s = f"VRAM {self._vram_used:.0f}/{self._vram_tot:.0f}G" if self._vram_tot > 0 else "VRAM N/A"
+            else:
+                ram_free = max(0.0, self._ram_tot - self._ram_used)
+                pwr_s = f"RAM {self._ram_used:.0f}/{self._ram_tot:.0f}G" if self._ram_tot > 0 else "RAM —"
+                vram_s = f"AVAIL {ram_free:.0f}G" if self._ram_tot > 0 else "SYS"
             cpu_s = f"CORE {self._cpu_pct:.0f}%"
             p.setPen(QColor(pal.accent))
             p.setFont(mono_font(8, bold=True))
@@ -1174,8 +1224,14 @@ class DesignHeroBanner(QWidget):
             sep = QColor(pal.border_subtle)
             p.setPen(QPen(sep, 0.8))
             p.drawLine(QPointF(r.left() + 6.0, r.top() + 21.0), QPointF(r.right() - 6.0, r.top() + 21.0))
-            pwr_s = f"PWR {self._pwr_w:.0f}/{self._pwr_lim:.0f}W" if self._pwr_lim > 0 else "PWR —"
-            vram_s = f"VRAM {self._vram_used:.1f}/{self._vram_tot:.0f}G" if self._vram_tot > 0 else "VRAM —"
+            has_gpu = self._vram_tot > 0 or self._pwr_lim > 0
+            if has_gpu:
+                pwr_s = f"PWR {self._pwr_w:.0f}/{self._pwr_lim:.0f}W" if self._pwr_lim > 0 else "PWR —"
+                vram_s = f"VRAM {self._vram_used:.1f}/{self._vram_tot:.0f}G" if self._vram_tot > 0 else "VRAM —"
+            else:
+                ram_free = max(0.0, self._ram_tot - self._ram_used)
+                pwr_s = f"RAM {self._ram_used:.1f}/{self._ram_tot:.0f}G" if self._ram_tot > 0 else "RAM —"
+                vram_s = f"AVAIL {ram_free:.1f}G" if self._ram_tot > 0 else "SYS"
             cpu_s = f"CPU {self._cpu_pct:.0f}% · {self._cpu_temp:.0f}°C" if self._cpu_temp else f"CPU {self._cpu_pct:.0f}%"
             p.setPen(QColor(pal.text_primary))
             p.setFont(mono_font(8, bold=True))
@@ -2631,12 +2687,28 @@ class PhosphorScope(QWidget):
 
     def step_animation(self, dt: float, elapsed: float) -> bool:
         self._pulse = 0.5 + 0.5 * math.sin(elapsed * 4.5)
+        moving = False
         if self._series1:
-            self._head1_disp = _damp(self._head1_disp, self._series1[-1], 9.0, dt)
+            t1 = self._series1[-1]
+            if abs(self._head1_disp - t1) > 0.12:
+                self._head1_disp = _damp(self._head1_disp, t1, 9.0, dt)
+                moving = True
+            else:
+                self._head1_disp = t1
         if self._series2:
-            self._head2_disp = _damp(self._head2_disp, self._series2[-1], 9.0, dt)
-        self.update()
-        return True
+            t2 = self._series2[-1]
+            if abs(self._head2_disp - t2) > 0.12:
+                self._head2_disp = _damp(self._head2_disp, t2, 9.0, dt)
+                moving = True
+            else:
+                self._head2_disp = t2
+        # Repaint at 30 FPS while trace head converges; throttle idle glow pulse to ~4 FPS (Conky-light)
+        last_p = getattr(self, "_last_pulse_ts", 0.0)
+        if moving or self._hover_idx is not None or (elapsed - last_p) >= 0.25:
+            self._last_pulse_ts = elapsed
+            self.update()
+            return True
+        return False
 
     def set_colors(self, color1: str | None = None, color2: str | None = None) -> None:
         if color1 is not None:

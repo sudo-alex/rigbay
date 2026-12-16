@@ -176,7 +176,7 @@ class LlmCollector:
         auto_start: bool = True,
     ) -> None:
         self._explicit_endpoint = endpoint.strip().rstrip("/")
-        self._api_key = (api_key or os.environ.get("LLM_API_KEY", "")).strip()
+        self._api_key = (api_key or os.environ.get("RIGBAY_LLM_API_KEY", "") or os.environ.get("LLM_API_KEY", "")).strip()
         self._poll_interval = max(0.5, float(poll_interval_s))
         self._lock = threading.Lock()
         self._latest = LlmMetrics()
@@ -217,7 +217,7 @@ class LlmCollector:
     def configure(self, endpoint: str = "", api_key: str = "") -> None:
         with self._lock:
             self._explicit_endpoint = endpoint.strip().rstrip("/")
-            self._api_key = (api_key or os.environ.get("LLM_API_KEY", "")).strip()
+            self._api_key = (api_key or os.environ.get("RIGBAY_LLM_API_KEY", "") or os.environ.get("LLM_API_KEY", "")).strip()
 
     def sample(self) -> LlmMetrics:
         with self._lock:

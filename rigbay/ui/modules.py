@@ -76,6 +76,7 @@ class GpuModuleBody(QWidget):
         super().__init__(parent)
         self._palette = palette
         self._last_llm_endpoint = ""
+        self._last_llm_engine = ""
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
 
         lay = QVBoxLayout(self)
@@ -177,12 +178,22 @@ class GpuModuleBody(QWidget):
     def _on_llm_context_menu(self, pos) -> None:
         menu = QMenu(self)
         ep = self._last_llm_endpoint or "127.0.0.1:8080"
-        url = f"http://{ep}" if not ep.startswith(("http://", "https://")) else ep
-        menu.addAction("Open llama-swap Web UI (:8080/ui)", lambda: self._open_url("http://127.0.0.1:8080/ui"))
+        eng = (self._last_llm_engine or "").lower()
+        url = (f"http://{ep}" if not ep.startswith(("http://", "https://")) else ep).rstrip("/")
+        if "llama-swap" in eng:
+            ui_label, ui_url = f"Open llama-swap Web UI ({ep}/ui)", f"{url}/ui"
+        elif "ollama" in eng:
+            ui_label, ui_url = f"Open Ollama API ({ep}/api/tags)", f"{url}/api/tags"
+        elif "vllm" in eng:
+            ui_label, ui_url = f"Open vLLM Models ({ep}/v1/models)", f"{url}/v1/models"
+        else:
+            ui_label, ui_url = f"Open LLM Web UI ({ep})", url
+        menu.addAction(ui_label, lambda u=ui_url: self._open_url(u))
         menu.addAction(f"Copy Endpoint ({ep})", lambda: self._copy_text(url))
         menu.addSeparator()
         menu.addAction("Set Local LLM API Key…", self.llm_api_key_requested.emit)
         menu.exec(self._llm_wrap.mapToGlobal(pos))
+        menu.deleteLater()
 
     @staticmethod
     def _open_url(url: str) -> None:
@@ -271,6 +282,7 @@ class GpuModuleBody(QWidget):
         # Live Local-LLM Telemetry Sub-Strip (decode + prefill tok/s, peak, tokens, KV cache)
         if llm is not None and llm.active:
             self._last_llm_endpoint = llm.endpoint
+            self._last_llm_engine = llm.engine
             self._llm_scope.push(llm.tok_per_s, llm.prompt_tok_per_s)
             if llm.status == "AUTH":
                 ltxt = f"⚡ {llm.engine} · RMB → SET API KEY FOR TOK/S"
@@ -294,7 +306,7 @@ class GpuModuleBody(QWidget):
                 f"Engine: {llm.engine} ({llm.endpoint})\n"
                 f"Decode: {llm.tok_per_s:.1f} tok/s · Prefill: {llm.prompt_tok_per_s:.1f} tok/s\n"
                 f"Session Peak: {llm.session_peak_tok_s:.1f} tok/s · Total: {llm.session_total_tokens:,} tok\n"
-                "Right-click for llama-swap Web UI, Copy Endpoint, or API Key"
+                "Right-click to open Web UI, copy endpoint, or set API key"
             )
             self._llm_wrap.setToolTip(tok_tip)
             self._llm_lbl.setText(ltxt)
@@ -1166,6 +1178,7 @@ class _ProcRow(QFrame):
             menu.addSeparator()
             menu.addAction(f"Terminate {e.name} (SIGTERM)…", lambda: self._confirm_kill(e))
             menu.exec(event.globalPosition().toPoint())
+            menu.deleteLater()
             event.accept()
         else:
             super().mouseReleaseEvent(event)
@@ -1522,6 +1535,7 @@ class _UsageRow(QFrame):
             menu.addAction("Open in File Manager", self._open_fm)
             menu.addAction("Copy Path", self._copy_path)
             menu.exec(event.globalPosition().toPoint())
+            menu.deleteLater()
             event.accept()
         else:
             super().mouseReleaseEvent(event)

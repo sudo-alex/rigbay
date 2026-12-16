@@ -122,10 +122,15 @@ class RigbayConfig:
     dock_mode: bool = False      # Slim 42px horizontal edge ticker bar
     dock_edge: str = "top"       # "top" | "bottom"
 
-    # Transparency
+    # Transparency & optional Terminator-style Background Image / Subtle Texture
     opacity: float = 0.72        # 0.25 .. 1.00
     opacity_mode: str = "auto"   # "auto" | "both" | "glass" | "window" | "pseudo"
     kwin_blur: bool = False
+    background_image: str = ""   # Optional path to custom PNG/JPG/WebP backdrop
+    background_preset: str = "none"  # "none" | "blueprint" | "hexmesh" | "starfield" | "topo"
+    background_mode: str = "fill"    # "fill" | "fit" | "stretch" | "tile"
+    background_darkness: float = 0.78  # 0.35 .. 0.95 (overlay tint keeping telemetry clean)
+    background_blur: bool = True       # Subtle blur on custom images to prevent visual noise
 
     # Architectural UI Design + Independent Color Palette
     design: str = "romulus"
@@ -227,6 +232,12 @@ class RigbayConfig:
             self.dock_edge = "top"
         if self.opacity_mode not in ("auto", "both", "glass", "window", "pseudo"):
             self.opacity_mode = "auto"
+        if self.background_preset not in ("none", "blueprint", "hexmesh", "starfield", "topo"):
+            self.background_preset = "none"
+        if self.background_mode not in ("fill", "fit", "stretch", "tile"):
+            self.background_mode = "fill"
+        self.background_darkness = max(0.35, min(0.95, float(self.background_darkness)))
+        self.background_blur = bool(self.background_blur)
         if self.design not in VALID_DESIGNS:
             self.design = "romulus"
         if self.cpu_view not in ("htop", "heat", "eq"):
@@ -247,6 +258,11 @@ class RigbayConfig:
             target.parent.mkdir(parents=True, exist_ok=True)
             tmp = target.with_suffix(".tmp")
             tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+            if self.llm_api_key:
+                try:
+                    os.chmod(tmp, 0o600)
+                except OSError:
+                    pass
             tmp.replace(target)
         except OSError:
             pass
