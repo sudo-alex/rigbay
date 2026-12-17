@@ -2974,6 +2974,8 @@ class RigbayWindow(QWidget):
         if self._packages_body is not None:
             self._packages_body.shutdown()
         self._gpu_col.close()
+        from ..collectors.system import stop_hwmon_readers
+        stop_hwmon_readers()
 
     def quit_app(self) -> None:
         if self._quitting:

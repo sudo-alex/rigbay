@@ -24,6 +24,7 @@ All notable changes to Rigbay are documented here.
 
 ### Performance
 - **Background Process Scanning & Lazy `cmdline` (`P1`)**: Moved `ProcessDccCollector` scanning onto a background sampler thread matching `LlmCollector` and deferred `proc.cmdline()` reads until after RAM/CPU/VRAM filtering so process enumeration never stalls the GUI thread.
+- **Non-Blocking Fallbacks (`P2`)**: Moved `nvidia-smi` fallback, macOS `ioreg`, and Windows LibreHardwareMonitor HTTP probes onto daemon background threads with exponential backoff (and disabled `nvidia-smi` fallback immediately when the binary is absent).
 
 ## [0.11.0] - 2026-12-16
 

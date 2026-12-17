@@ -12,6 +12,7 @@ import re
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 
@@ -425,29 +426,62 @@ class _LhmNoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 class _WinLhmReader:
-    """Zero-admin optional LibreHardwareMonitor web-server sensor reader with 30s backoff when absent."""
+    """Zero-admin optional LibreHardwareMonitor web-server sensor reader on a background thread (never blocks UI)."""
 
     def __init__(self, url: str = "http://127.0.0.1:8085/data.json") -> None:
         self._url = url
-        self._next_probe_ts: float = 0.0
+        self._lock = threading.Lock()
+        self._stop_ev = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._poll_interval: float = 2.0
         self._cached: tuple[list[TempReading], list[FanReading], dict[str, float]] = ([], [], {})
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _LhmNoRedirect())
 
+    def start(self) -> None:
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._stop_ev.clear()
+            self._thread = threading.Thread(target=self._loop, name="rigbay-lhm-probe", daemon=True)
+            self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_ev.set()
+        t = self._thread
+        if t is not None and t.is_alive():
+            t.join(timeout=0.4)
+
+    def set_poll_interval(self, interval_s: float) -> None:
+        self._poll_interval = max(2.0, float(interval_s))
+
+    def _loop(self) -> None:
+        while not self._stop_ev.is_set():
+            wait_s = 30.0
+            try:
+                req = urllib.request.Request(self._url, headers={"Accept": "application/json"})
+                with self._opener.open(req, timeout=0.25) as resp:
+                    raw = resp.read(512 * 1024).decode("utf-8", errors="replace")
+                data = json.loads(raw)
+                parsed = parse_librehardwaremonitor_json(data)
+                with self._lock:
+                    self._cached = parsed
+                wait_s = self._poll_interval
+            except Exception:
+                with self._lock:
+                    self._cached = ([], [], {})
+                wait_s = 30.0
+            self._stop_ev.wait(wait_s)
+
     def sample(self) -> tuple[list[TempReading], list[FanReading], dict[str, float]]:
-        now = time.monotonic()
-        if now < self._next_probe_ts:
+        if self._thread is None or not self._thread.is_alive():
+            self.start()
+        with self._lock:
             return self._cached
-        try:
-            req = urllib.request.Request(self._url, headers={"Accept": "application/json"})
-            with self._opener.open(req, timeout=0.25) as resp:
-                raw = resp.read(512 * 1024).decode("utf-8", errors="replace")
-            data = json.loads(raw)
-            self._cached = parse_librehardwaremonitor_json(data)
-            self._next_probe_ts = now + 2.0
-        except Exception:
-            self._cached = ([], [], {})
-            self._next_probe_ts = now + 30.0
-        return self._cached
+
+
+def stop_hwmon_readers() -> None:
+    """Stop optional background sensor readers cleanly on shutdown."""
+    _WIN_LHM_READER.stop()
 
 
 _HWMON_CACHE = _HwmonCache()

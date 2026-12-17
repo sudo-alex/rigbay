@@ -57,6 +57,58 @@ class TestPhase3Performance(unittest.TestCase):
             finally:
                 pc_bg.stop()
 
+    def test_p2_nonblocking_gpu_smi_and_win_lhm_readers(self) -> None:
+        """Neither nvidia-smi fallback nor Windows LHM HTTP reader blocks the GUI thread."""
+        from rigbay.collectors.gpu import GpuCollector
+        from rigbay.collectors.system import _WinLhmReader
+
+        # 1) When NVML is absent and nvidia-smi is slow (120ms), GpuCollector.sample() returns immediately
+        def _slow_smi(self_gc):
+            time.sleep(0.12)
+            return None
+
+        with (
+            patch("rigbay.collectors.gpu.ctypes.CDLL", side_effect=OSError("no nvml")),
+            patch("rigbay.collectors.gpu.shutil.which", return_value="/usr/bin/nvidia-smi"),
+            patch.object(GpuCollector, "_sample_nvidia_smi", _slow_smi),
+        ):
+            gc = GpuCollector()
+            try:
+                t0 = time.perf_counter()
+                _ = gc.sample()
+                dt_ms = (time.perf_counter() - t0) * 1000.0
+                self.assertLess(dt_ms, 20.0, f"GpuCollector.sample() blocked on nvidia-smi ({dt_ms:.1f}ms)")
+            finally:
+                gc.close()
+
+        # 2) When nvidia-smi binary is absent, fallback disables cleanly (no background thread spawned)
+        with (
+            patch("rigbay.collectors.gpu.ctypes.CDLL", side_effect=OSError("no nvml")),
+            patch("rigbay.collectors.gpu.shutil.which", return_value=None),
+        ):
+            gc_none = GpuCollector()
+            try:
+                self.assertFalse(gc_none._use_smi_fallback)
+                self.assertIsNone(gc_none._bg_thread)
+            finally:
+                gc_none.close()
+
+        # 3) _WinLhmReader runs HTTP probe off the GUI thread (returns immediately even on 120ms slow server)
+        reader = _WinLhmReader("http://127.0.0.1:1/data.json")
+        try:
+            def _slow_open(_req, timeout=0.25):
+                time.sleep(0.12)
+                raise OSError("timeout")
+
+            with patch.object(reader._opener, "open", side_effect=_slow_open):
+                t0 = time.perf_counter()
+                res = reader.sample()
+                dt_ms = (time.perf_counter() - t0) * 1000.0
+                self.assertEqual(res, ([], [], {}))
+                self.assertLess(dt_ms, 20.0, f"_WinLhmReader.sample() blocked GUI thread ({dt_ms:.1f}ms)")
+        finally:
+            reader.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

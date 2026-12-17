@@ -8,8 +8,10 @@ import glob
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
+import threading
 import time
 
 from ..platform_os import NO_WINDOW_FLAGS
@@ -316,8 +318,11 @@ class GpuCollector:
         self._handles: list[tuple[int, ctypes.c_void_p, str, str]] = []
         self._use_smi_fallback = False
         self._win_reg_cache: list[tuple[str, float]] | None = None
-        self._mac_cache_ts: float = 0.0
-        self._mac_cache: list[GpuMetrics] = []
+        self._bg_lock = threading.Lock()
+        self._bg_stop = threading.Event()
+        self._bg_thread: threading.Thread | None = None
+        self._bg_gpus: list[GpuMetrics] = []
+        self._bg_interval: float = 2.0
         # Cached NVML function pointers & slow-changing hardware values (fan 3s, power limit 10s)
         self._fn_pwr_lim = None
         self._fn_comp_procs: tuple | None = None
@@ -328,6 +333,39 @@ class GpuCollector:
         self._amd_cards_ts: float = 0.0
         self._amd_cards: list[str] = []
         self._init_nvml()
+        if sys.platform == "darwin":
+            self._start_bg_sampler("macos")
+        elif self._use_smi_fallback:
+            if shutil.which("nvidia-smi"):
+                self._start_bg_sampler("smi")
+            else:
+                self._use_smi_fallback = False
+
+    def _start_bg_sampler(self, mode: str) -> None:
+        if self._bg_thread is not None and self._bg_thread.is_alive():
+            return
+        self._bg_stop.clear()
+        self._bg_thread = threading.Thread(
+            target=self._bg_loop, args=(mode,), name=f"rigbay-gpu-{mode}", daemon=True
+        )
+        self._bg_thread.start()
+
+    def set_bg_interval(self, interval_s: float) -> None:
+        self._bg_interval = max(1.0, float(interval_s))
+
+    def _bg_loop(self, mode: str) -> None:
+        backoff = 5.0
+        while not self._bg_stop.is_set():
+            res = self._sample_macos_ioreg_once() if mode == "macos" else self._sample_nvidia_smi()
+            if res is not None:
+                with self._bg_lock:
+                    self._bg_gpus = res
+                backoff = 5.0
+                wait_s = self._bg_interval
+            else:
+                wait_s = min(60.0, backoff)
+                backoff = min(60.0, backoff * 2.0)
+            self._bg_stop.wait(wait_s)
 
     def _init_nvml(self) -> None:
         if sys.platform == "darwin":
@@ -400,6 +438,9 @@ class GpuCollector:
         self._use_smi_fallback = True
 
     def close(self) -> None:
+        self._bg_stop.set()
+        if self._bg_thread is not None and self._bg_thread.is_alive():
+            self._bg_thread.join(timeout=0.5)
         if self._nvml is not None:
             try:
                 self._nvml.nvmlShutdown()
@@ -446,13 +487,15 @@ class GpuCollector:
 
     def sample(self) -> list[GpuMetrics]:
         if sys.platform == "darwin":
-            return self._sample_macos_ioreg()
+            with self._bg_lock:
+                return list(self._bg_gpus)
 
         nv_gpus: list[GpuMetrics] = []
         if self._nvml is not None and self._handles:
             nv_gpus = self._sample_nvml()
         elif self._use_smi_fallback:
-            nv_gpus = self._sample_nvidia_smi()
+            with self._bg_lock:
+                nv_gpus = list(self._bg_gpus)
 
         if sys.platform.startswith("linux"):
             now = time.monotonic()
@@ -548,12 +591,8 @@ class GpuCollector:
             idx += 1
         return out
 
-    def _sample_macos_ioreg(self) -> list[GpuMetrics]:
-        """Zero-sudo macOS Apple Silicon / Metal GPU telemetry via IOAccelerator."""
-        now = time.monotonic()
-        if (now - self._mac_cache_ts) < 2.0 and self._mac_cache:
-            return self._mac_cache
-        self._mac_cache_ts = now
+    def _sample_macos_ioreg_once(self) -> list[GpuMetrics] | None:
+        """Zero-sudo macOS Apple Silicon / Metal GPU telemetry via IOAccelerator (runs in background thread)."""
         try:
             proc = subprocess.run(
                 ["ioreg", "-r", "-d", "1", "-w", "0", "-c", "IOAccelerator"],
@@ -564,11 +603,10 @@ class GpuCollector:
                 creationflags=NO_WINDOW_FLAGS,
             )
             if proc.returncode == 0 and proc.stdout:
-                self._mac_cache = parse_macos_ioreg_gpu(proc.stdout)
-                return self._mac_cache
+                return parse_macos_ioreg_gpu(proc.stdout)
         except (OSError, subprocess.TimeoutExpired):
             pass
-        return self._mac_cache
+        return None
 
     @staticmethod
     def _read_sys_str(path: Path) -> str:
@@ -738,7 +776,7 @@ class GpuCollector:
 
         return out
 
-    def _sample_nvidia_smi(self) -> list[GpuMetrics]:
+    def _sample_nvidia_smi(self) -> list[GpuMetrics] | None:
         try:
             proc = subprocess.run(
                 [
@@ -755,9 +793,9 @@ class GpuCollector:
                 creationflags=NO_WINDOW_FLAGS,
             )
         except (OSError, subprocess.TimeoutExpired):
-            return []
+            return None
         if proc.returncode != 0:
-            return []
+            return None
 
         def _f(tok: str) -> float | None:
             tok = tok.strip()
