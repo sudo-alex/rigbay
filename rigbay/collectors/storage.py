@@ -588,7 +588,7 @@ class DiskUsageScanner:
                 pass
 
         # 2) Directory-backed safe cache buckets
-        from .dcc import safe_rm_command
+        from .dcc import _is_link_or_reparse, _is_owned_by_current_user, safe_glob_dirs, safe_rm_command
 
         if sys.platform == "win32":
             local_app = Path(os.environ.get("LOCALAPPDATA") or (home / "AppData" / "Local"))
@@ -624,8 +624,8 @@ class DiskUsageScanner:
                 ),
             ]
             buckets = [b for b in buckets if b[4]]
-            nuke_paths = [Path(p) for p in glob.glob(str(temp_dir / "nuke*")) if os.path.isdir(p)]
-            houdini_paths = [Path(p) for p in glob.glob(str(temp_dir / "houdini_temp*")) if os.path.isdir(p)]
+            nuke_paths = [Path(p) for p in safe_glob_dirs(temp_dir, "nuke*")]
+            houdini_paths = [Path(p) for p in safe_glob_dirs(temp_dir, "houdini_temp*")]
         elif sys.platform == "darwin":
             caches = home / "Library" / "Caches"
             buckets = [
@@ -651,8 +651,8 @@ class DiskUsageScanner:
                     "rm -rf ~/Library/Caches/UnrealEngine/Common/DerivedDataCache/*",
                 ),
             ]
-            nuke_paths = [Path(p) for p in glob.glob("/var/tmp/nuke*") + glob.glob("/tmp/nuke*") if os.path.isdir(p)]
-            houdini_paths = [Path(p) for p in glob.glob("/tmp/houdini_temp*") + glob.glob("/var/tmp/houdini_temp*") if os.path.isdir(p)]
+            nuke_paths = [Path(p) for p in safe_glob_dirs("/var/tmp", "nuke*") + safe_glob_dirs("/tmp", "nuke*")]
+            houdini_paths = [Path(p) for p in safe_glob_dirs("/tmp", "houdini_temp*") + safe_glob_dirs("/var/tmp", "houdini_temp*")]
         else:
             buckets = [
                 (
@@ -722,19 +722,21 @@ class DiskUsageScanner:
                     "rm -rf ~/.cache/UnrealEngine/Common/DerivedDataCache/*",
                 ),
             ]
-            nuke_paths = [Path(p) for p in glob.glob("/var/tmp/nuke*") + glob.glob("/tmp/nuke*") if os.path.isdir(p)]
-            houdini_paths = [Path(p) for p in glob.glob("/tmp/houdini_temp*") + glob.glob("/var/tmp/houdini_temp*") if os.path.isdir(p)]
+            nuke_paths = [Path(p) for p in safe_glob_dirs("/var/tmp", "nuke*") + safe_glob_dirs("/tmp", "nuke*")]
+            houdini_paths = [Path(p) for p in safe_glob_dirs("/tmp", "houdini_temp*") + safe_glob_dirs("/var/tmp", "houdini_temp*")]
 
-        # Dynamically include active Nuke Disk Cache & Houdini Temp / Sim Cache dirs if present
-        if os.environ.get("NUKE_DISK_CACHE") and os.path.isdir(os.environ["NUKE_DISK_CACHE"]):
-            nuke_paths.insert(0, Path(os.environ["NUKE_DISK_CACHE"]))
+        # Dynamically include active Nuke Disk Cache & Houdini Temp / Sim Cache dirs if present & safe
+        nuke_env = os.environ.get("NUKE_DISK_CACHE", "").strip()
+        if nuke_env and os.path.isdir(nuke_env) and not _is_link_or_reparse(nuke_env) and _is_owned_by_current_user(nuke_env):
+            nuke_paths.insert(0, Path(nuke_env))
         if nuke_paths:
             ncmd = safe_rm_command(nuke_paths[0], contents_only=True)
             if ncmd:
                 buckets.append(("Nuke Disk Cache", "DCC", nuke_paths, str(nuke_paths[0]), ncmd))
 
-        if os.environ.get("HOUDINI_TEMP_DIR") and os.path.isdir(os.environ["HOUDINI_TEMP_DIR"]):
-            houdini_paths.insert(0, Path(os.environ["HOUDINI_TEMP_DIR"]))
+        h_env = os.environ.get("HOUDINI_TEMP_DIR", "").strip()
+        if h_env and os.path.isdir(h_env) and not _is_link_or_reparse(h_env) and _is_owned_by_current_user(h_env):
+            houdini_paths.insert(0, Path(h_env))
         if houdini_paths:
             hcmd = safe_rm_command(houdini_paths[0], contents_only=True)
             if hcmd:

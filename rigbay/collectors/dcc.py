@@ -8,7 +8,9 @@ import os
 from pathlib import Path
 import re
 import shlex
+import stat
 import sys
+import tempfile
 import threading
 import time
 
@@ -105,21 +107,129 @@ _UNSAFE_RM_TARGETS = frozenset({
 })
 
 
-def safe_rm_command(path: str | Path, contents_only: bool = True) -> str | None:
-    """Build a safe read-only cleanup command, refusing root/home/system directories on all OSes."""
+def _is_link_or_reparse(path: str | Path) -> bool:
+    """Return True if path is a symlink or Windows NTFS junction/reparse point."""
+    try:
+        lst = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(lst.st_mode):
+        return True
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+    return bool(getattr(lst, "st_file_attributes", 0) & reparse_flag)
+
+
+def _is_owned_by_current_user(path: str | Path) -> bool:
+    """On POSIX, verify path is owned by the current uid; always True on Windows."""
+    if not hasattr(os, "getuid"):
+        return True
+    try:
+        return os.lstat(path).st_uid == os.getuid()
+    except OSError:
+        return False
+
+
+def _allowed_cache_roots() -> list[Path]:
+    """Return resolved allow-listed parent directories for safe read-only cleanup commands."""
+    home = Path.home()
+    candidates: list[str | Path] = [tempfile.gettempdir()]
+    if sys.platform == "win32":
+        local_app = Path(os.environ.get("LOCALAPPDATA") or (home / "AppData" / "Local"))
+        temp_env = os.environ.get("TEMP") or os.environ.get("TMP") or str(local_app / "Temp")
+        candidates.extend([
+            temp_env,
+            local_app / "Temp",
+            local_app / "NVIDIA",
+            local_app / "UnrealEngine",
+            local_app / "pip",
+            local_app / "uv",
+            home / ".nuke",
+        ])
+    else:
+        candidates.extend([
+            "/tmp",
+            "/var/tmp",
+            home / ".cache",
+            home / ".nuke",
+            home / ".config" / "Epic",
+            home / ".local" / "share" / "Trash",
+            home / ".npm",
+        ])
+        if sys.platform == "darwin":
+            candidates.append(home / "Library" / "Caches")
+
+    roots: list[Path] = []
+    seen: set[str] = set()
+    for c in candidates:
+        try:
+            rp = Path(os.path.realpath(os.path.expanduser(str(c))))
+        except OSError:
+            continue
+        key = str(rp).lower() if sys.platform == "win32" else str(rp)
+        if key not in seen:
+            seen.add(key)
+            roots.append(rp)
+    return roots
+
+
+def safe_glob_dirs(root: str | Path, pattern: str) -> list[str]:
+    """Glob subdirectories directly under root, rejecting symlinks, foreign owners, and escapes."""
+    root_s = os.path.expanduser(str(root))
+    if not root_s or not os.path.isdir(root_s):
+        return []
+    try:
+        root_real = Path(os.path.realpath(root_s))
+    except OSError:
+        return []
+
+    hits: list[str] = []
+    for hit in sorted(glob.glob(os.path.join(root_s, pattern))):
+        if _is_link_or_reparse(hit):
+            continue
+        try:
+            lst = os.lstat(hit)
+        except OSError:
+            continue
+        if not stat.S_ISDIR(lst.st_mode):
+            continue
+        if hasattr(os, "getuid") and lst.st_uid != os.getuid():
+            continue
+        try:
+            hit_real = Path(os.path.realpath(hit))
+        except OSError:
+            continue
+        if hit_real == root_real or not hit_real.is_relative_to(root_real):
+            continue
+        hits.append(str(hit_real))
+    return hits
+
+
+def safe_rm_command(
+    path: str | Path,
+    contents_only: bool = True,
+    allowed_roots: list[Path] | None = None,
+) -> str | None:
+    """Build a safe read-only cleanup command allow-listed to known cache/temp roots."""
     raw_in = str(path)
     if any(ch in raw_in for ch in ("\x00", "\n", "\r")):
         return None
     raw = os.path.expanduser(raw_in).strip()
     if not raw:
         return None
+    if os.path.lexists(raw):
+        if _is_link_or_reparse(raw) or not _is_owned_by_current_user(raw):
+            return None
+
     real = os.path.realpath(raw)
+    real_p = Path(real)
     home_real = os.path.realpath(str(Path.home()))
+    roots = allowed_roots if allowed_roots is not None else _allowed_cache_roots()
+
     if sys.platform == "win32":
         norm = real.rstrip("\\/").lower()
         home_norm = home_real.rstrip("\\/").lower()
         win_sys = os.environ.get("SystemRoot", r"C:\Windows").rstrip("\\/").lower()
-        parts = Path(real).parts
+        parts = real_p.parts
         if (
             not norm
             or len(parts) < 3
@@ -129,6 +239,14 @@ def safe_rm_command(path: str | Path, contents_only: bool = True) -> str | None:
             or norm.endswith(":\\program files")
             or norm.endswith(":\\program files (x86)")
         ):
+            return None
+        win_temp_norm = os.path.realpath(os.environ.get("TEMP") or tempfile.gettempdir()).rstrip("\\/").lower()
+        in_allowed = any(
+            (real_p != r and real_p.is_relative_to(r))
+            or (contents_only and norm == win_temp_norm and real_p == r)
+            for r in roots
+        )
+        if not in_allowed:
             return None
         ps_escaped = real.replace("'", "''")
         return (
@@ -140,6 +258,9 @@ def safe_rm_command(path: str | Path, contents_only: bool = True) -> str | None:
     real_posix = real.rstrip("/") or "/"
     home_posix = home_real.rstrip("/")
     if real_posix.lower() in _UNSAFE_RM_TARGETS or real_posix == home_posix or len(Path(real_posix).parts) < 3:
+        return None
+    in_allowed = any(real_p != r and real_p.is_relative_to(r) for r in roots)
+    if not in_allowed:
         return None
     quoted = shlex.quote(real_posix)
     return f"rm -rf {quoted}/*" if contents_only else f"rm -rf {quoted}"
@@ -153,7 +274,9 @@ def discover_dcc_cache_paths() -> list[tuple[str, str, str, str]]:
 
     def add(app: str, label: str, p: str | Path, contents_only: bool = True) -> None:
         ps = os.path.expanduser(str(p))
-        if not ps or not os.path.exists(ps):
+        if not ps or not os.path.lexists(ps) or _is_link_or_reparse(ps) or not os.path.isdir(ps):
+            return
+        if not _is_owned_by_current_user(ps):
             return
         real = os.path.realpath(ps)
         if real in seen:
@@ -174,56 +297,45 @@ def discover_dcc_cache_paths() -> list[tuple[str, str, str, str]]:
     if sys.platform == "win32":
         local_app = Path(os.environ.get("LOCALAPPDATA") or (home / "AppData" / "Local"))
         temp_dir = Path(os.environ.get("TEMP") or (local_app / "Temp"))
-        for pat in (str(temp_dir / "nuke*"), str(home / ".nuke" / "TileCache")):
-            for hit in sorted(glob.glob(pat)):
-                if os.path.isdir(hit):
-                    add("NUKE", "Nuke Disk Cache", hit, contents_only=True)
-        for hit in sorted(glob.glob(str(temp_dir / "houdini_temp*"))):
-            if os.path.isdir(hit):
-                add("HOUDINI", "Houdini Temp Cache", hit, contents_only=True)
-        ddc_win = local_app / "UnrealEngine" / "Common" / "DerivedDataCache"
-        if ddc_win.is_dir():
-            add("UNREAL", "Unreal Engine DDC", ddc_win, contents_only=True)
-        for hit in sorted(glob.glob(str(temp_dir / "blender_*"))):
-            if os.path.isdir(hit):
-                add("BLENDER", "Blender Temp", hit, contents_only=False)
+        for hit in safe_glob_dirs(temp_dir, "nuke*"):
+            add("NUKE", "Nuke Disk Cache", hit, contents_only=True)
+        add("NUKE", "Nuke Disk Cache", home / ".nuke" / "TileCache", contents_only=True)
+        for hit in safe_glob_dirs(temp_dir, "houdini_temp*"):
+            add("HOUDINI", "Houdini Temp Cache", hit, contents_only=True)
+        add("UNREAL", "Unreal Engine DDC", local_app / "UnrealEngine" / "Common" / "DerivedDataCache", contents_only=True)
+        for hit in safe_glob_dirs(temp_dir, "blender_*"):
+            add("BLENDER", "Blender Temp", hit, contents_only=False)
         return out
 
     if sys.platform == "darwin":
-        for pat in ("/var/tmp/nuke*", "/tmp/nuke*", str(home / ".nuke" / "TileCache")):
-            for hit in sorted(glob.glob(pat)):
-                if os.path.isdir(hit):
-                    add("NUKE", "Nuke Disk Cache", hit, contents_only=True)
-        for pat in ("/tmp/houdini_temp*", "/var/tmp/houdini_temp*"):
-            for hit in sorted(glob.glob(pat)):
-                if os.path.isdir(hit):
-                    add("HOUDINI", "Houdini Temp Cache", hit, contents_only=True)
-        ddc_mac = home / "Library" / "Caches" / "UnrealEngine" / "Common" / "DerivedDataCache"
-        if ddc_mac.is_dir():
-            add("UNREAL", "Unreal Engine DDC", ddc_mac, contents_only=True)
+        for root_d in ("/var/tmp", "/tmp"):
+            for hit in safe_glob_dirs(root_d, "nuke*"):
+                add("NUKE", "Nuke Disk Cache", hit, contents_only=True)
+        add("NUKE", "Nuke Disk Cache", home / ".nuke" / "TileCache", contents_only=True)
+        for root_d in ("/tmp", "/var/tmp"):
+            for hit in safe_glob_dirs(root_d, "houdini_temp*"):
+                add("HOUDINI", "Houdini Temp Cache", hit, contents_only=True)
+        add("UNREAL", "Unreal Engine DDC", home / "Library" / "Caches" / "UnrealEngine" / "Common" / "DerivedDataCache", contents_only=True)
         return out
 
-    # Linux paths (unchanged)
-    for pat in ("/var/tmp/nuke-u*", "/var/tmp/nuke*", "/tmp/nuke-u*", str(home / ".nuke" / "TileCache")):
-        for hit in sorted(glob.glob(pat)):
-            if os.path.isdir(hit):
-                add("NUKE", "Nuke Disk Cache", hit, contents_only=True)
+    # Linux paths
+    for root_d, pat in (("/var/tmp", "nuke-u*"), ("/var/tmp", "nuke*"), ("/tmp", "nuke-u*"), ("/tmp", "nuke*")):
+        for hit in safe_glob_dirs(root_d, pat):
+            add("NUKE", "Nuke Disk Cache", hit, contents_only=True)
+    add("NUKE", "Nuke Disk Cache", home / ".nuke" / "TileCache", contents_only=True)
 
-    for pat in ("/tmp/houdini_temp*", "/var/tmp/houdini_temp*"):
-        for hit in sorted(glob.glob(pat)):
-            if os.path.isdir(hit):
-                add("HOUDINI", "Houdini Temp Cache", hit, contents_only=True)
+    for root_d in ("/tmp", "/var/tmp"):
+        for hit in safe_glob_dirs(root_d, "houdini_temp*"):
+            add("HOUDINI", "Houdini Temp Cache", hit, contents_only=True)
 
     for ddc in (
         home / ".cache" / "UnrealEngine" / "Common" / "DerivedDataCache",
         home / ".config" / "Epic" / "UnrealEngine" / "Common" / "DerivedDataCache",
     ):
-        if ddc.is_dir():
-            add("UNREAL", "Unreal Engine DDC", ddc, contents_only=True)
+        add("UNREAL", "Unreal Engine DDC", ddc, contents_only=True)
 
-    for hit in sorted(glob.glob("/tmp/blender_*")):
-        if os.path.isdir(hit):
-            add("BLENDER", "Blender Temp", hit, contents_only=False)
+    for hit in safe_glob_dirs("/tmp", "blender_*"):
+        add("BLENDER", "Blender Temp", hit, contents_only=False)
 
     return out
 

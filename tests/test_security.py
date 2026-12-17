@@ -103,6 +103,56 @@ class TestPhase1Security(unittest.TestCase):
             srv_a.server_close()
             srv_b.server_close()
 
+    def test_s2_safe_rm_allowlist_and_planted_symlink_rejection(self) -> None:
+        """safe_glob_dirs and safe_rm_command reject symlinks, foreign owners, and non-cache paths."""
+        from pathlib import Path
+        import tempfile
+        from types import SimpleNamespace
+        from rigbay.collectors.dcc import safe_glob_dirs, safe_rm_command
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            victim = root / "victim_projects"
+            victim.mkdir()
+            legit = root / "nuke-u1000"
+            legit.mkdir()
+            planted = root / "nuke-evil"
+            if hasattr(os, "symlink"):
+                os.symlink(victim, planted)
+
+            # 1) safe_glob_dirs skips planted symlinks and keeps genuine subdirectories inside root
+            hits = safe_glob_dirs(root, "nuke*")
+            self.assertEqual([Path(h).name for h in hits], ["nuke-u1000"])
+
+            # 2) safe_rm_command rejects planted symlinks directly
+            if hasattr(os, "symlink"):
+                self.assertIsNone(safe_rm_command(planted))
+
+            # 3) safe_rm_command rejects arbitrary non-cache directories (allow-list enforcement)
+            self.assertIsNone(safe_rm_command(Path.home() / "Documents" / "projects"))
+            self.assertIsNone(safe_rm_command("/etc/systemd/system"))
+
+            # 4) safe_rm_command accepts valid cache subdir inside allow-listed temp root and quotes spaces
+            spaced = root / "nuke cache dir"
+            spaced.mkdir()
+            cmd = safe_rm_command(spaced, contents_only=True)
+            self.assertIsNotNone(cmd)
+            self.assertIn("nuke cache dir", cmd or "")
+
+            # 5) Foreign UID check skips entries owned by another user on POSIX
+            if hasattr(os, "getuid"):
+                real_lstat = os.lstat
+
+                def _fake_foreign_lstat(p):
+                    st = real_lstat(p)
+                    if Path(p).name == "nuke-u1000":
+                        return SimpleNamespace(st_mode=st.st_mode, st_uid=os.getuid() + 1)
+                    return st
+
+                with patch("rigbay.collectors.dcc.os.lstat", side_effect=_fake_foreign_lstat):
+                    self.assertNotIn(str(legit.resolve()), safe_glob_dirs(root, "nuke*"))
+                    self.assertIsNone(safe_rm_command(legit))
+
 
 if __name__ == "__main__":
     unittest.main()
