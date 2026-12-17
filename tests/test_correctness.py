@@ -138,6 +138,36 @@ class TestPhase2Correctness(unittest.TestCase):
             win.close()
             app.processEvents()
 
+    def test_c4_dir_size_fast_truncation_flag_and_lower_bound_rendering(self) -> None:
+        """_dir_size_fast reports truncated=True when max_entries is exceeded, and UI displays '≥' lower-bound markers."""
+        from pathlib import Path
+        import tempfile
+        import threading
+        from PyQt6.QtWidgets import QLabel
+        from rigbay.collectors.storage import DirEntryUsage, _dir_size_fast
+        from rigbay.theme import get_theme
+        from rigbay.ui.modules import _UsageRow
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for i in range(12):
+                (root / f"f{i}.bin").write_bytes(b"x" * 1024)
+            cancel = threading.Event()
+            sz_full, trunc_full = _dir_size_fast(str(root), cancel, max_entries=100)
+            self.assertFalse(trunc_full)
+            self.assertGreaterEqual(sz_full, 12 * 1024)
+
+            sz_cap, trunc_cap = _dir_size_fast(str(root), cancel, max_entries=5)
+            self.assertTrue(trunc_cap)
+            self.assertGreater(sz_cap, 0)
+            self.assertLess(sz_cap, sz_full)
+
+        _ = QApplication.instance() or QApplication([])
+        pal = get_theme("romulus-crt")
+        row = _UsageRow(DirEntryUsage("big", "/tmp/big", 4 * 1024**3, True, truncated=True), 4 * 1024**3, 4 * 1024**3, pal)
+        texts = [lbl.text() for lbl in row.findChildren(QLabel)]
+        self.assertTrue(any("≥" in t for t in texts), f"Expected '≥' lower-bound prefix in labels, got {texts}")
+
 
 if __name__ == "__main__":
     unittest.main()

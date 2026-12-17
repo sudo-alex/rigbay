@@ -16,6 +16,7 @@ All notable changes to Rigbay are documented here.
 - **Instant Section Toggle Without Animations (`C1`)**: `TerminalSection.toggle()` and `set_expanded()` now apply changes immediately when the window animation timer is stopped (`--no-animations`), preventing stuck zero-height bodies.
 - **No Zombie Process Without System Tray (`C2`)**: Closing the window when no tray icon is visible now routes cleanly through `quit_app()`, shutting down workers and exiting `app.exec()` instead of leaving a dead process holding the IPC socket.
 - **Ephemeral Auto-Profiles & Complete Baseline Restore (`C3`)**: Automatic workload profiles now apply without saving temporary settings to disk, restore window flags/opacity/mode buttons cleanly on IDLE, and restore the user's baseline before saving if Rigbay quits mid-workload.
+- **Truncated Disk Scan Lower-Bound Markers (`C4`)**: `_dir_size_fast()` now returns `(size_bytes, truncated)` and marks capped directory/reclaim/DCC totals with `≥` in Disk Space Breakdown so partial scans are never presented as exact.
 
 ## [0.11.0] - 2026-12-16
 

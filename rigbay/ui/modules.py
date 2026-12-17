@@ -1376,7 +1376,7 @@ class TopProcessesDccModuleBody(QWidget):
         self._render_rows(snap, animate=animate)
 
         if snap.dcc_caches:
-            cbits = [f"{c.app} {fmt_bytes(c.size_bytes)}" for c in snap.dcc_caches[:3]]
+            cbits = [f"{c.app} {'≥ ' if c.truncated else ''}{fmt_bytes(c.size_bytes)}" for c in snap.dcc_caches[:3]]
             self._cache_btn.setText("DCC CACHE: " + " · ".join(cbits) + "  [RECLAIM →]")
             self._cache_btn.setVisible(True)
         else:
@@ -1475,9 +1475,12 @@ class _ReclaimRow(QFrame):
         nm.setStyleSheet(f"color: {palette.text_primary};")
         top.addWidget(nm, 1)
 
-        sz = QLabel(fmt_bytes(item.size_bytes))
+        sz_txt = f"≥ {fmt_bytes(item.size_bytes)}" if item.truncated else fmt_bytes(item.size_bytes)
+        sz = QLabel(sz_txt)
         sz.setFont(mono_font(8, bold=True))
         sz.setStyleSheet(f"color: {palette.warn};")
+        if item.truncated:
+            sz.setToolTip("Lower bound: scan capped at entry limit for speed")
         top.addWidget(sz)
 
         btn_cp = QPushButton("COPY CMD")
@@ -1549,10 +1552,13 @@ class _UsageRow(QFrame):
         top.addWidget(nm, 1)
 
         pct = (entry.size_bytes / total_bytes * 100.0) if total_bytes > 0 else 0.0
-        sz = QLabel(fmt_bytes(entry.size_bytes))
+        sz_txt = f"≥ {fmt_bytes(entry.size_bytes)}" if entry.truncated else fmt_bytes(entry.size_bytes)
+        sz = QLabel(sz_txt)
         sz.setFont(mono_font(8, bold=True))
         sz.setStyleSheet(f"color: {palette.accent};")
-        pl = QLabel(f"{pct:4.1f}%")
+        if entry.truncated:
+            sz.setToolTip("Lower bound: scan capped at entry limit for speed")
+        pl = QLabel(f"~{pct:4.1f}%" if entry.truncated else f"{pct:4.1f}%")
         pl.setFont(mono_font(8))
         pl.setStyleSheet(f"color: {palette.text_muted};")
         top.addWidget(sz)
@@ -1751,8 +1757,10 @@ class DiskBreakdownModuleBody(QWidget):
 
         items = self._last_reclaim
         tot = sum(x.size_bytes for x in items)
+        any_trunc = any(x.truncated for x in items)
         mx = max((x.size_bytes for x in items), default=1)
-        self.summary_changed.emit(f"RECLAIM {fmt_bytes(tot)} ({len(items)})")
+        prefix = "≥ " if any_trunc else ""
+        self.summary_changed.emit(f"RECLAIM {prefix}{fmt_bytes(tot)} ({len(items)})")
 
         if not items:
             lbl = QLabel("System is clean — no major reclaimable caches or old kernels found.")
@@ -1777,8 +1785,10 @@ class DiskBreakdownModuleBody(QWidget):
 
         entries = self._last_entries
         tot = sum(e.size_bytes for e in entries)
+        any_trunc = any(e.truncated for e in entries)
         mx = max((e.size_bytes for e in entries), default=1)
-        self.summary_changed.emit(f"{len(entries)} ITEMS · {fmt_bytes(tot)}")
+        prefix = "≥ " if any_trunc else ""
+        self.summary_changed.emit(f"{len(entries)} ITEMS · {prefix}{fmt_bytes(tot)}")
 
         if not entries:
             lbl = QLabel("No readable entries here.")

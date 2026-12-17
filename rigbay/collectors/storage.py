@@ -95,6 +95,7 @@ class DirEntryUsage:
     size_bytes: int
     is_dir: bool
     category: str = ""  # Optional label for hotspot view (e.g. "LLM", "Games", "Home")
+    truncated: bool = False
 
 
 @dataclass
@@ -106,6 +107,7 @@ class ReclaimItem:
     size_bytes: int
     detail: str
     command: str
+    truncated: bool = False
 
 
 _KERNEL_PKG_RE = re.compile(r"^linux-(?:image|modules|modules-extra|headers)-(\d+\.\d+\.\d+[^\s]*)$")
@@ -364,15 +366,19 @@ def _dir_size_fast(
     cancel: threading.Event,
     root_dev: int | None = None,
     max_entries: int = 250_000,
-) -> int:
-    """Iterative same-filesystem directory size calculation with cancellation."""
+) -> tuple[int, bool]:
+    """Iterative same-filesystem directory size calculation with cancellation and truncation flag."""
     total = 0
+    truncated = False
     seen_inodes: set[tuple[int, int]] = set()
     stack = [root_path]
     visited = 0
 
     while stack:
-        if cancel.is_set() or visited >= max_entries:
+        if cancel.is_set():
+            break
+        if visited >= max_entries:
+            truncated = True
             break
         cur = stack.pop()
         if cur in SKIP_ROOT_DIRS:
@@ -380,9 +386,12 @@ def _dir_size_fast(
         try:
             with os.scandir(cur) as it:
                 for entry in it:
+                    if visited >= max_entries:
+                        truncated = True
+                        return total, True
                     visited += 1
                     if visited & 2047 == 0 and cancel.is_set():
-                        return total
+                        return total, truncated
                     try:
                         st = entry.stat(follow_symlinks=False)
                     except OSError:
@@ -401,7 +410,7 @@ def _dir_size_fast(
                         total += blocks * 512 if blocks > 0 else st.st_size
         except OSError:
             continue
-    return total
+    return total, truncated
 
 
 class DiskUsageScanner:
@@ -439,8 +448,9 @@ class DiskUsageScanner:
             if root_dev and st.st_dev and st.st_dev != root_dev:
                 continue
             is_dir = child.is_dir(follow_symlinks=False)
+            trunc = False
             if is_dir:
-                sz = _dir_size_fast(child.path, cancel, root_dev=root_dev)
+                sz, trunc = _dir_size_fast(child.path, cancel, root_dev=root_dev)
             else:
                 blocks = getattr(st, "st_blocks", 0)
                 sz = blocks * 512 if blocks > 0 else st.st_size
@@ -451,6 +461,7 @@ class DiskUsageScanner:
                         path=child.path,
                         size_bytes=sz,
                         is_dir=is_dir,
+                        truncated=trunc,
                     )
                 )
 
@@ -542,7 +553,7 @@ class DiskUsageScanner:
                 st = os.stat(real)
             except OSError:
                 continue
-            sz = _dir_size_fast(real, cancel, root_dev=st.st_dev, max_entries=160_000)
+            sz, trunc = _dir_size_fast(real, cancel, root_dev=st.st_dev, max_entries=160_000)
             if sz >= 1024 * 1024:  # >= 1 MiB
                 results.append(
                     DirEntryUsage(
@@ -551,6 +562,7 @@ class DiskUsageScanner:
                         size_bytes=sz,
                         is_dir=True,
                         category=cat,
+                        truncated=trunc,
                     )
                 )
 
@@ -746,6 +758,7 @@ class DiskUsageScanner:
             if cancel.is_set():
                 break
             total = 0
+            any_trunc = False
             for p in paths:
                 if not p.exists():
                     continue
@@ -753,7 +766,9 @@ class DiskUsageScanner:
                     st = os.stat(p)
                 except OSError:
                     continue
-                total += _dir_size_fast(str(p), cancel, root_dev=st.st_dev, max_entries=120_000)
+                sz, trunc = _dir_size_fast(str(p), cancel, root_dev=st.st_dev, max_entries=120_000)
+                total += sz
+                any_trunc |= trunc
             if total >= 1024 * 1024:  # >= 1 MiB
                 items.append(
                     ReclaimItem(
@@ -762,6 +777,7 @@ class DiskUsageScanner:
                         size_bytes=total,
                         detail=detail,
                         command=cmd,
+                        truncated=any_trunc,
                     )
                 )
 

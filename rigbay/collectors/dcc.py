@@ -50,6 +50,7 @@ class DccCacheStatus:
     path: str
     size_bytes: int
     command: str
+    truncated: bool = False
 
 
 @dataclass
@@ -379,9 +380,11 @@ class ProcessDccCollector:
                     st = os.stat(path)
                 except OSError:
                     continue
-                sz = _dir_size_fast(path, self._stop_ev, root_dev=st.st_dev, max_entries=45_000)
+                sz, trunc = _dir_size_fast(path, self._stop_ev, root_dev=st.st_dev, max_entries=45_000)
                 if sz >= 2 * 1024 * 1024:  # >= 2 MiB
-                    found.append(DccCacheStatus(app=app, label=label, path=path, size_bytes=sz, command=cmd))
+                    found.append(
+                        DccCacheStatus(app=app, label=label, path=path, size_bytes=sz, command=cmd, truncated=trunc)
+                    )
             found.sort(key=lambda c: c.size_bytes, reverse=True)
             with self._lock:
                 self._dcc_caches = found
