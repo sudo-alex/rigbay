@@ -276,6 +276,28 @@ class TestPhase1Security(unittest.TestCase):
                 srv.close()
                 QLocalServer.removeServer(sock)
 
+    def test_s5_workflows_least_privilege_and_sha_pinning(self) -> None:
+        """GitHub Actions workflows enforce top-level contents: read and pin every action to a 40-char commit SHA."""
+        from pathlib import Path
+        import re
+
+        wf_dir = Path(__file__).resolve().parent.parent / ".github" / "workflows"
+        files = sorted(wf_dir.glob("*.yml"))
+        self.assertGreaterEqual(len(files), 2)
+        sha_re = re.compile(r"uses:\s+[\w.-]+/[\w.-]+(?:/.+)?@([0-9a-f]{40})\b")
+        any_uses_re = re.compile(r"uses:\s+(\S+)")
+
+        for wf in files:
+            text = wf.read_text(encoding="utf-8")
+            # Top-level permissions before `jobs:` must exist and must not grant write
+            top_section = text.split("\njobs:", 1)[0]
+            self.assertIn("permissions:\n  contents: read", top_section, f"{wf.name} must set top-level contents: read")
+            self.assertNotIn(": write", top_section, f"{wf.name} must not grant write scopes at top level")
+            for ln in text.splitlines():
+                m = any_uses_re.search(ln)
+                if m:
+                    self.assertRegex(ln, sha_re, f"{wf.name} action not pinned to 40-char SHA: {ln.strip()}")
+
 
 if __name__ == "__main__":
     unittest.main()

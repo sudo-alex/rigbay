@@ -9,6 +9,7 @@ All notable changes to Rigbay are documented here.
 - **Allow-Listed Cleanup Commands & Safe Cache Globbing (`S2`)**: Switched `safe_rm_command()` from a deny-list to an allow-list of known cache/temp roots and shared `safe_glob_dirs()` across DCC and storage reclaim scanners to skip symlinks/junctions, foreign-owned `/tmp` entries, and root escapes.
 - **Private Atomic Config Writes & Masked Key Prompt (`S3`)**: Created config temp files directly at `0600` (`O_EXCL`) with randomized names (never widening to `0644`), set newly created config directories to `0700`, and switched the LLM API key prompt to password echo mode without pre-filling the stored key.
 - **Per-User IPC Socket Path (`S4`)**: Moved POSIX single-instance `QLocalServer` sockets out of shared `/tmp` into a validated private `0700` `$XDG_RUNTIME_DIR/rigbay/ipc.sock` (falling back to `0700` `config_dir()` or a short `0700` user dir within the 104-byte Unix `sun_path` limit).
+- **Least-Privilege Workflows & SHA Pinning (`S5`)**: Set top-level `permissions: contents: read` on `ci.yml` and `publish.yml` (scoping write permissions strictly to the publishing jobs) and pinned all GitHub Actions to full 40-character commit SHAs.
 
 ## [0.11.0] - 2026-12-16
 
