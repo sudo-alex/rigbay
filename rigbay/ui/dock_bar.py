@@ -7,7 +7,6 @@ import math
 from PyQt6.QtCore import QPoint, QPointF, QRectF, Qt, pyqtSignal
 from PyQt6.QtGui import (
     QColor,
-    QImage,
     QLinearGradient,
     QPainter,
     QPainterPath,
@@ -25,9 +24,9 @@ from PyQt6.QtWidgets import (
 
 from ..collectors import GpuMetrics, LlmMetrics, NetworkSnapshot, StorageSnapshot, SystemSnapshot
 from ..platform_os import IS_LINUX
-from ..theme import DESIGNS, ThemePalette, UIDesignSpec, build_stylesheet, hex_rgba, is_light_palette, thermal_color
+from ..theme import DESIGNS, ThemePalette, UIDesignSpec, build_stylesheet, is_light_palette, thermal_color
 from ..x11_effects import is_wayland_platform, set_x11_window_opacity
-from .widgets import mono_font
+from .widgets import mono_font, set_style_cached
 
 
 class _DockPill(QFrame):
@@ -62,12 +61,16 @@ class _DockPill(QFrame):
         self.apply_design_and_theme(self._design, palette)
 
     def set_reading(self, value_text: str, accent_hex: str | None = None, tooltip: str = "") -> None:
-        self._v.setText(value_text)
-        self._accent = accent_hex or self._palette.accent
-        self._v.setStyleSheet(f"color: {self._accent}; background: transparent;")
-        if tooltip:
+        new_accent = accent_hex or self._palette.accent
+        changed = (value_text != self._v.text()) or (new_accent != self._accent)
+        if value_text != self._v.text():
+            self._v.setText(value_text)
+        self._accent = new_accent
+        set_style_cached(self._v, f"color: {self._accent}; background: transparent;")
+        if tooltip and tooltip != self.toolTip():
             self.setToolTip(tooltip)
-        self.update()
+        if changed:
+            self.update()
 
     def apply_design_and_theme(self, design: UIDesignSpec, palette: ThemePalette) -> None:
         self._design = design
@@ -80,8 +83,8 @@ class _DockPill(QFrame):
                 lay.setContentsMargins(9, 0, 9, 0)
             else:
                 lay.setContentsMargins(7, 0, 7, 0)
-        self._k.setStyleSheet(f"color: {palette.text_muted}; background: transparent;")
-        self._v.setStyleSheet(f"color: {self._accent or palette.text_primary}; background: transparent;")
+        set_style_cached(self._k, f"color: {palette.text_muted}; background: transparent;")
+        set_style_cached(self._v, f"color: {self._accent or palette.text_primary}; background: transparent;")
         self.update()
 
     def enterEvent(self, event) -> None:  # noqa: N802

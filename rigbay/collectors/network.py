@@ -160,6 +160,8 @@ class NetworkCollector:
         self._prev_ts: float = 0.0
         self._last_svc_ts: float = 0.0
         self._cached_svcs: list[ListeningService] = []
+        self._last_link_ts: float = 0.0
+        self._cached_links: dict[str, tuple[bool, int | None]] = {}
         self._prev = self._read_dev()
         self._prev_ts = time.monotonic()
 
@@ -225,12 +227,24 @@ class NetworkCollector:
         tot_rx = 0.0
         tot_tx = 0.0
 
-        if_stats: dict = {}
-        if not sys.platform.startswith("linux"):
-            try:
-                if_stats = psutil.net_if_stats() or {}
-            except Exception:
-                if_stats = {}
+        if not self._last_link_ts or (now - self._last_link_ts) >= 4.0:
+            links: dict[str, tuple[bool, int | None]] = {}
+            if sys.platform.startswith("linux"):
+                for name in cur:
+                    oper = _read_sys_str(f"/sys/class/net/{name}/operstate").lower()
+                    is_up = oper in ("up", "unknown", "")
+                    spd_s = _read_sys_str(f"/sys/class/net/{name}/speed")
+                    link_mbps = int(spd_s) if (spd_s.isdigit() and 0 < int(spd_s) < 1_000_000) else None
+                    links[name] = (is_up, link_mbps)
+            else:
+                try:
+                    for name, st in (psutil.net_if_stats() or {}).items():
+                        sp = int(st.speed)
+                        links[name] = (bool(st.isup), sp if 0 < sp < 1_000_000 else None)
+                except Exception:
+                    pass
+            self._cached_links = links
+            self._last_link_ts = now
 
         for name in sorted(cur.keys()):
             rx_b, tx_b = cur[name]
@@ -242,20 +256,7 @@ class NetworkCollector:
             rx_mbps = (rx_bs * 8.0) / 1_000_000.0
             tx_mbps = (tx_bs * 8.0) / 1_000_000.0
 
-            link_mbps: int | None = None
-            if sys.platform.startswith("linux"):
-                oper = _read_sys_str(f"/sys/class/net/{name}/operstate").lower()
-                is_up = oper in ("up", "unknown", "")
-                spd_s = _read_sys_str(f"/sys/class/net/{name}/speed")
-                if spd_s.isdigit():
-                    sp = int(spd_s)
-                    if 0 < sp < 1_000_000:
-                        link_mbps = sp
-            else:
-                st = if_stats.get(name)
-                is_up = bool(st.isup) if st is not None else True
-                if st is not None and 0 < int(st.speed) < 1_000_000:
-                    link_mbps = int(st.speed)
+            is_up, link_mbps = self._cached_links.get(name, (True, None))
 
             ifaces.append(
                 InterfaceMetrics(

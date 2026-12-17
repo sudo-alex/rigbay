@@ -113,7 +113,8 @@ class SystemSnapshot:
 
 def _read_text(path: str | Path) -> str:
     try:
-        return Path(path).read_text(encoding="utf-8", errors="ignore").strip()
+        with open(path, encoding="utf-8", errors="ignore") as fh:
+            return fh.read().strip()
     except OSError:
         return ""
 
@@ -240,6 +241,7 @@ class _HwmonCache:
         # (input_path, source, label)
         self._fans: list[tuple[str, str, str]] = []
         self._cached_slow_temps: list[TempReading] = []
+        self._cached_nvme_temps: dict[str, float] = {}
         self._cached_fans: list[FanReading] = []
 
     def _discover(self) -> None:
@@ -262,9 +264,10 @@ class _HwmonCache:
                 if low_name in ("k10temp", "coretemp", "zenpower", "cpu_thermal"):
                     fast_t.append((tf, name, lbl, "cpu", "", False))
                 elif low_name == "nvme":
+                    # NVMe temp1_input sends a PCIe Admin Get Log Page (~0.5ms/drive); poll at 2.5s cadence
                     is_comp = lbl.lower() == "composite"
                     if is_comp or num == "1":
-                        fast_t.append((tf, dev_base or name, dev_base.upper() if dev_base else "NVMe", "nvme", dev_base, is_comp))
+                        slow_t.append((tf, dev_base or name, dev_base.upper() if dev_base else "NVMe", "nvme", dev_base, is_comp))
                 elif low_name.startswith(("r8169", "iwlwifi", "ath", "igc", "e1000")):
                     slow_t.append((tf, name, "NIC", "nic", "", False))
                 else:
@@ -301,27 +304,27 @@ class _HwmonCache:
             self._discover()
 
         temps: list[TempReading] = []
-        nvme_temps: dict[str, float] = {}
 
-        # Fast sensors (CPU + NVMe) every tick
-        for path, src, lbl, cat, dev_key, is_comp in self._fast_temps:
+        # Ultra-fast CPU MSR sensors (~0.03ms) every 1s tick
+        for path, src, lbl, cat, dev_key, _ in self._fast_temps:
             val_c = self._read_temp_val(path)
-            if val_c is None:
-                continue
-            if cat == "nvme":
-                if is_comp or dev_key not in nvme_temps:
-                    nvme_temps[dev_key] = val_c
-                    if is_comp:
-                        temps.append(TempReading(source=src, label=lbl, temp_c=val_c, category="nvme", device_key=dev_key))
-            else:
+            if val_c is not None:
                 temps.append(TempReading(source=src, label=lbl, temp_c=val_c, category=cat, device_key=dev_key))
 
-        # Slow SMBus/board/NIC temps + fans every 2.5s to stay Conky-light
+        # NVMe PCIe admin sensors + slow SMBus/board/NIC temps + fans every 2.5s to stay Conky-light
         if not self._last_slow_ts or (now - self._last_slow_ts) >= 2.5:
             slow_res: list[TempReading] = []
-            for path, src, lbl, cat, dev_key, _ in self._slow_temps:
+            nvme_res: dict[str, float] = {}
+            for path, src, lbl, cat, dev_key, is_comp in self._slow_temps:
                 val_c = self._read_temp_val(path)
-                if val_c is not None:
+                if val_c is None:
+                    continue
+                if cat == "nvme":
+                    if is_comp or dev_key not in nvme_res:
+                        nvme_res[dev_key] = val_c
+                        if is_comp:
+                            slow_res.append(TempReading(source=src, label=lbl, temp_c=val_c, category="nvme", device_key=dev_key))
+                else:
                     slow_res.append(TempReading(source=src, label=lbl, temp_c=val_c, category=cat, device_key=dev_key))
             fan_res: list[FanReading] = []
             for path, src, lbl in self._fans:
@@ -333,11 +336,12 @@ class _HwmonCache:
                 if 100 <= rpm <= 15000:
                     fan_res.append(FanReading(source=src, label=lbl, rpm=rpm))
             self._cached_slow_temps = slow_res
+            self._cached_nvme_temps = nvme_res
             self._cached_fans = fan_res
             self._last_slow_ts = now
 
         temps.extend(self._cached_slow_temps)
-        return temps, list(self._cached_fans), nvme_temps
+        return temps, list(self._cached_fans), dict(self._cached_nvme_temps)
 
 
 def parse_librehardwaremonitor_json(
@@ -415,6 +419,11 @@ def parse_librehardwaremonitor_json(
     return temps, fans, nvme_temps
 
 
+class _LhmNoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 class _WinLhmReader:
     """Zero-admin optional LibreHardwareMonitor web-server sensor reader with 30s backoff when absent."""
 
@@ -422,6 +431,7 @@ class _WinLhmReader:
         self._url = url
         self._next_probe_ts: float = 0.0
         self._cached: tuple[list[TempReading], list[FanReading], dict[str, float]] = ([], [], {})
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _LhmNoRedirect())
 
     def sample(self) -> tuple[list[TempReading], list[FanReading], dict[str, float]]:
         now = time.monotonic()
@@ -429,7 +439,7 @@ class _WinLhmReader:
             return self._cached
         try:
             req = urllib.request.Request(self._url, headers={"Accept": "application/json"})
-            with urllib.request.urlopen(req, timeout=0.25) as resp:
+            with self._opener.open(req, timeout=0.25) as resp:
                 raw = resp.read(512 * 1024).decode("utf-8", errors="replace")
             data = json.loads(raw)
             self._cached = parse_librehardwaremonitor_json(data)

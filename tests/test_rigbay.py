@@ -312,6 +312,7 @@ class TestHeadlessModularUI(unittest.TestCase):
             palette="auto",
             opacity=0.68,
             opacity_mode="window",
+            warn_ram_avail_gib=0.5,
             _ephemeral=True,
         )
         win = RigbayWindow(cfg)
@@ -1345,6 +1346,90 @@ class TestHeadlessModularUI(unittest.TestCase):
                 t_labels = [a.text() for a in t_sub.actions()]
                 self.assertFalse(any("KWin" in lbl or "Windows 11" in lbl for lbl in t_labels))
                 menu_m.deleteLater()
+        finally:
+            win.close()
+            app.processEvents()
+
+    def test_v011_security_hardening_and_zero_stylesheet_churn(self) -> None:
+        """Verify security hardening (no-redirect SSRF guard, config caps, safe rm) & zero per-tick QSS churn."""
+        import tempfile
+        import urllib.request
+        from PyQt6.QtWidgets import QApplication, QWidget
+        from rigbay.collectors.dcc import safe_rm_command
+        from rigbay.collectors.llm import LlmCollector, _NoRedirectHandler
+        from rigbay.config import MAX_CONFIG_BYTES
+        from rigbay.ui.main_window import RigbayWindow
+
+        # 1) No-redirect handler blocks 3xx redirects (prevents SSRF / Bearer token exfiltration)
+        handler = _NoRedirectHandler()
+        req = urllib.request.Request("http://127.0.0.1:8000/v1/models", headers={"Authorization": "Bearer secret"})
+        self.assertIsNone(
+            handler.redirect_request(req, None, 302, "Found", {}, "http://169.254.169.254/latest/meta-data/")
+        )
+        col = LlmCollector(auto_start=False)
+        self.assertTrue(any(isinstance(h, _NoRedirectHandler) for h in col._opener.handlers))
+
+        # 2) Config sanitization rejects hostile schemes, control chars, oversized files, and caps dicts
+        cfg_bad = RigbayConfig(
+            llm_endpoint="file:///etc/passwd",
+            background_image="/tmp/evil\nQWidget{color:red}",
+            llm_api_key="x" * 2000,
+            custom_views={f"V{i}": {"cpu": True} for i in range(80)},
+            profiles={f"P{i}": {"design": "romulus"} for i in range(80)},
+            _ephemeral=True,
+        )
+        cfg_bad.clamp()
+        self.assertEqual(cfg_bad.llm_endpoint, "")
+        self.assertEqual(cfg_bad.background_image, "")
+        self.assertLessEqual(len(cfg_bad.llm_api_key), 512)
+        self.assertLessEqual(len(cfg_bad.custom_views), 50)
+        self.assertLessEqual(len(cfg_bad.profiles), 50)
+
+        # Valid http/https endpoint is preserved cleanly
+        cfg_ok = RigbayConfig(llm_endpoint="http://127.0.0.1:8000/v1", _ephemeral=True)
+        cfg_ok.clamp()
+        self.assertEqual(cfg_ok.llm_endpoint, "http://127.0.0.1:8000/v1")
+
+        # Oversized config (> MAX_CONFIG_BYTES) backs up & safely recovers defaults
+        with tempfile.TemporaryDirectory() as td:
+            big_p = Path(td) / "config.json"
+            big_p.write_text('{"x":"' + ("A" * (MAX_CONFIG_BYTES + 128)) + '"}', encoding="utf-8")
+            rec = RigbayConfig.load(big_p)
+            self.assertEqual(rec.width, 472)
+            self.assertTrue(any(Path(td).glob("config.corrupt-*.bak")))
+
+        # 3) safe_rm_command rejects control characters (newline / carriage return / NUL)
+        self.assertIsNone(safe_rm_command("/var/tmp/nuke-u1000\nrm -rf /"))
+        self.assertIsNone(safe_rm_command("/var/tmp/nuke-u1000\r"))
+        self.assertIsNone(safe_rm_command("/var/tmp/nuke\x00"))
+
+        # 4) Steady-state UI tick triggers zero redundant QWidget.setStyleSheet calls!
+        app = QApplication.instance() or QApplication([])
+        cfg = RigbayConfig(show_tray=False, kwin_blur=False, boot_animation=False, _ephemeral=True)
+        win = RigbayWindow(cfg)
+        try:
+            win.show()
+            win.tick()
+            win.tick()
+            app.processEvents()
+            snap = win._last_sample
+            assert snap is not None
+            # 4) Steady-state UI tick triggers zero redundant setStyleSheet calls on any child widget!
+            # Patch per-instance (never QWidget class) so PyQt6 SIP descriptors remain untouched.
+            calls: list[str] = []
+            widgets = [win, *win.findChildren(QWidget)]
+            for w in widgets:
+                orig_bound = w.setStyleSheet
+
+                def _make_spy(wname: str, fn):
+                    def _spy(css):
+                        calls.append(wname)
+                        return fn(css)
+                    return _spy
+
+                w.setStyleSheet = _make_spy(type(w).__name__, orig_bound)  # type: ignore[method-assign]
+            win._apply_telemetry(*snap, animate=False)
+            self.assertEqual(len(calls), 0, f"Expected 0 redundant setStyleSheet calls on steady tick, got {calls}")
         finally:
             win.close()
             app.processEvents()

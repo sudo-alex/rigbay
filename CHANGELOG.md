@@ -15,6 +15,15 @@ All notable changes to Rigbay are documented here.
 - **Cross-Platform Collector & UI Fixes**:
   - Guarded POSIX-only calls (`os.getuid()`, `os.uname()`, `os.getloadavg()`, `st_blocks`, `os.kill(SIGTERM)`), unified cross-platform URL/folder opening in `platform_os.py`, added `psutil.sensors_battery()` laptop battery support, and expanded GitHub Actions CI to test **Linux (`ubuntu-24.04`), Windows (`windows-latest`), and macOS (`macos-latest`)**.
 
+### Deep Measurement Efficiency, Security & Code Quality Pass
+- **14× Faster Full Telemetry Tick (`12.4 ms` → `< 0.9 ms` per 1s tick on dual-GPU workstation)**:
+  - **Zero Redundant Per-Tick QSS Reparsing (`66` → `0` `setStyleSheet()` calls/tick)**: Added `set_style_cached()` across all live telemetry labels/headers/pills, guarded `CollapsibleSectionHeader.set_summary()` against unchanged alert colors, and skipped hidden `EdgeDockBar` telemetry work when dock mode is inactive (`4.24 ms` → `0.065 ms` UI apply time, **65× faster**).
+  - **13.7× Faster GPU Sampling (`5.81 ms` → `0.42 ms`)**: Cached NVML function pointers, polled slow-changing NVML fan speed (3s) & power limits (10s), cached `/proc/<pid>` GPU process classification (5s TTL), and cached Linux AMD DRM sysfs enumeration (60s).
+  - **23× Faster Thermal Sensor Polling (`1.31 ms` → `0.056 ms`)**: Moved PCIe NVMe Admin `temp1_input` reads onto the 2.5s cadence alongside SMBus board/fan sensors while keeping fast CPU MSR sensors (`k10temp`/`coretemp`) at 1s, plus direct `open()` reads without `Path` allocations and 4s NIC link-speed caching.
+- **Security Hardening & Quality**:
+  - **Redirect SSRF / Token Exfiltration Guard**: Blocked HTTP 3xx redirects (`_NoRedirectHandler` / `_LhmNoRedirect`) and system proxies in local LLM and LibreHardwareMonitor probes.
+  - **Config & Input Hardening**: Enforced `2 MiB` config load cap, `32 MiB` background image cap, `http`/`https` scheme validation on `llm_endpoint`, control-character rejection on `background_image` and `safe_rm_command()`, `custom_views`/`profiles` size caps, PowerShell env-var argument passing (no string interpolation) + `CREATE_NO_WINDOW` in Windows shortcuts, IPC socket read-drain, adaptive low-RAM caution threshold for 8–16 GiB laptops, and zero unused imports across the entire codebase.
+
 ## [0.10.0] - 2026-12-15
 
 ### Trimmed Complexity & Clean 3-Mode Transparency

@@ -18,6 +18,7 @@ from urllib.parse import urlparse
 IS_LINUX: bool = sys.platform.startswith("linux")
 IS_WINDOWS: bool = sys.platform == "win32"
 IS_MACOS: bool = sys.platform == "darwin"
+NO_WINDOW_FLAGS: int = int(getattr(subprocess, "CREATE_NO_WINDOW", 0)) if IS_WINDOWS else 0
 
 
 def os_display_name() -> str:

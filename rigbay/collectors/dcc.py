@@ -107,7 +107,10 @@ _UNSAFE_RM_TARGETS = frozenset({
 
 def safe_rm_command(path: str | Path, contents_only: bool = True) -> str | None:
     """Build a safe read-only cleanup command, refusing root/home/system directories on all OSes."""
-    raw = os.path.expanduser(str(path)).strip()
+    raw_in = str(path)
+    if any(ch in raw_in for ch in ("\x00", "\n", "\r")):
+        return None
+    raw = os.path.expanduser(raw_in).strip()
     if not raw:
         return None
     real = os.path.realpath(raw)

@@ -11,9 +11,11 @@ import shutil
 import sys
 import time
 from typing import Any
+from urllib.parse import urlparse
 
 
 CONFIG_SCHEMA_VERSION = 2
+MAX_CONFIG_BYTES = 2 * 1024 * 1024
 VALID_DESIGNS = ("romulus", "fallout", "nerv", "lcars", "braun", "dotmatrix", "eink", "cyberdeck")
 VALID_OPACITY_MODES = ("glass", "window", "off")
 _HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
@@ -243,6 +245,9 @@ class RigbayConfig:
                 return cls()
 
         try:
+            if target.stat().st_size > MAX_CONFIG_BYTES:
+                cls._backup_file(target, f"corrupt-{int(time.time())}.bak")
+                return cls()
             raw = json.loads(target.read_text(encoding="utf-8"))
         except Exception:
             cls._backup_file(target, f"corrupt-{int(time.time())}.bak")
@@ -312,7 +317,11 @@ class RigbayConfig:
             self.background_preset = "none"
         if self.background_mode not in ("fill", "fit", "stretch", "tile"):
             self.background_mode = "fill"
-        self.background_image = str(self.background_image).strip() if isinstance(self.background_image, str) else ""
+        if isinstance(self.background_image, str):
+            bi = self.background_image.strip()
+            self.background_image = "" if ("\x00" in bi or "\n" in bi or "\r" in bi or len(bi) > 4096) else bi
+        else:
+            self.background_image = ""
         self.background_darkness = _safe_float(self.background_darkness, 0.78, 0.35, 0.95)
         self.background_blur = bool(self.background_blur)
 
@@ -352,16 +361,16 @@ class RigbayConfig:
             self.hidden_modules = []
         if isinstance(self.custom_views, dict):
             self.custom_views = {
-                str(vk): {str(mk): bool(mv) for mk, mv in vv.items()}
-                for vk, vv in self.custom_views.items()
+                str(vk)[:24]: {str(mk): bool(mv) for mk, mv in vv.items()}
+                for vk, vv in list(self.custom_views.items())[:50]
                 if isinstance(vv, dict)
             }
         else:
             self.custom_views = {}
         if isinstance(self.profiles, dict):
             self.profiles = {
-                str(pk): dict(pv)
-                for pk, pv in self.profiles.items()
+                str(pk)[:24]: dict(pv)
+                for pk, pv in list(self.profiles.items())[:50]
                 if isinstance(pv, dict)
             }
         else:
@@ -379,9 +388,16 @@ class RigbayConfig:
             self.auto_profile_dcc = "DCC WORKSTATION"
         if not isinstance(self.auto_profile_llm, str) or not self.auto_profile_llm.strip():
             self.auto_profile_llm = "LLM OPS"
-        if not isinstance(self.llm_endpoint, str):
+        if isinstance(self.llm_endpoint, str):
+            ep = self.llm_endpoint.strip()
+            if ep:
+                parsed_ep = urlparse(ep)
+                if parsed_ep.scheme not in ("http", "https") or not parsed_ep.hostname:
+                    ep = ""
+            self.llm_endpoint = ep
+        else:
             self.llm_endpoint = ""
-        if not isinstance(self.llm_api_key, str):
+        if not isinstance(self.llm_api_key, str) or len(self.llm_api_key) > 1024:
             self.llm_api_key = ""
 
         self.warn_gpu_temp_c = _safe_float(self.warn_gpu_temp_c, 82.0, 55.0, 105.0)

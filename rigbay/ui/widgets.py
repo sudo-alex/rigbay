@@ -29,7 +29,15 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from ..theme import DESIGNS, ThemePalette, UIDesignSpec, hex_rgba, is_light_palette, pick_mono_font_family
+from ..theme import DESIGNS, ThemePalette, UIDesignSpec, hex_rgba, is_light_palette, mono_css_stack, pick_mono_font_family
+
+
+def set_style_cached(widget: QWidget, css: str) -> None:
+    """Apply a widget stylesheet only when the CSS string actually changes."""
+    if getattr(widget, "_rigbay_cached_css", None) == css:
+        return
+    widget._rigbay_cached_css = css  # type: ignore[attr-defined]
+    widget.setStyleSheet(css)
 
 
 def mono_font(size: int = 10, bold: bool = False) -> QFont:
@@ -85,11 +93,12 @@ class StatusTag(QLabel):
         self.set_tag_color(color)
 
     def set_tag_color(self, color: str) -> None:
-        self.setStyleSheet(
+        set_style_cached(
+            self,
             f"background: {hex_rgba(color, 0.16)};"
             f"color: {color};"
             f"border: 1px solid {hex_rgba(color, 0.65)};"
-            "padding: 0px 4px;"
+            "padding: 0px 4px;",
         )
 
 
@@ -664,7 +673,7 @@ class CommandPaletteOverlay(QFrame):
                 background: transparent;
                 border: none;
                 outline: none;
-                font-family: "{pick_mono_font_family()}", "Hack", "Ubuntu Mono", "DejaVu Sans Mono", monospace;
+                font-family: {mono_css_stack()};
                 font-size: 9px;
                 color: {palette.text_primary};
             }}
@@ -1437,10 +1446,16 @@ class _SectionHeaderBar(QFrame):
         self.update()
 
     def set_summary(self, text: str, alert_color: str | None = None) -> None:
-        self._summary.setText(text)
-        self._alert_color = alert_color
-        self._sync_text_colors()
-        self.update()
+        text_changed = text != self._summary.text()
+        alert_changed = alert_color != self._alert_color
+        if not text_changed and not alert_changed:
+            return
+        if text_changed:
+            self._summary.setText(text)
+        if alert_changed:
+            self._alert_color = alert_color
+            self._sync_text_colors()
+            self.update()
 
     def _sync_text_colors(self) -> None:
         pal = self._palette
@@ -1459,71 +1474,74 @@ class _SectionHeaderBar(QFrame):
             self._chev.setText("[-]" if self._expanded else "[+]")
             if self._expanded:
                 ink = pal.bg_ink
-                self._chev.setStyleSheet(f"color: {ink}; background: transparent;")
-                self._code.setStyleSheet(f"color: {ink}; background: transparent;")
-                self._title.setStyleSheet(f"color: {ink}; letter-spacing: 0.7px; background: transparent;")
-                self._summary.setStyleSheet(f"color: {ink}; background: transparent;")
+                set_style_cached(self._chev, f"color: {ink}; background: transparent;")
+                set_style_cached(self._code, f"color: {ink}; background: transparent;")
+                set_style_cached(self._title, f"color: {ink}; letter-spacing: 0.7px; background: transparent;")
+                set_style_cached(self._summary, f"color: {ink}; background: transparent;")
             else:
-                self._chev.setStyleSheet(f"color: {pal.accent}; background: transparent;")
-                self._code.setStyleSheet(f"color: {pal.text_muted}; background: transparent;")
-                self._title.setStyleSheet(f"color: {pal.text_primary}; letter-spacing: 0.7px; background: transparent;")
-                self._summary.setStyleSheet(f"color: {self._alert_color or pal.text_secondary}; background: transparent;")
+                set_style_cached(self._chev, f"color: {pal.accent}; background: transparent;")
+                set_style_cached(self._code, f"color: {pal.text_muted}; background: transparent;")
+                set_style_cached(self._title, f"color: {pal.text_primary}; letter-spacing: 0.7px; background: transparent;")
+                set_style_cached(self._summary, f"color: {self._alert_color or pal.text_secondary}; background: transparent;")
         elif hs == "pipboy_notch":
             self._chev.setText("[-]" if self._expanded else "[+]")
-            self._chev.setStyleSheet(f"color: {pal.accent}; background: transparent;")
-            self._code.setStyleSheet(f"color: {pal.accent}; background: transparent;")
-            self._title.setStyleSheet(f"color: {pal.accent if self._expanded else pal.text_secondary}; letter-spacing: 0.8px; background: transparent;")
-            self._summary.setStyleSheet(f"color: {self._alert_color or pal.text_primary}; background: transparent;")
+            set_style_cached(self._chev, f"color: {pal.accent}; background: transparent;")
+            set_style_cached(self._code, f"color: {pal.accent}; background: transparent;")
+            set_style_cached(self._title, f"color: {pal.accent if self._expanded else pal.text_secondary}; letter-spacing: 0.8px; background: transparent;")
+            set_style_cached(self._summary, f"color: {self._alert_color or pal.text_primary}; background: transparent;")
         elif hs == "nerv_chevron":
             self._chev.setText("▼" if self._expanded else "▶")
-            self._chev.setStyleSheet(f"color: {self._alert_color or pal.hot if self._expanded else pal.accent}; background: transparent;")
+            set_style_cached(self._chev, f"color: {self._alert_color or pal.hot if self._expanded else pal.accent}; background: transparent;")
             if self._expanded:
-                self._code.setStyleSheet(f"color: {pal.bg_ink}; background: {pal.accent}; padding: 0px 4px;")
+                set_style_cached(self._code, f"color: {pal.bg_ink}; background: {pal.accent}; padding: 0px 4px;")
             else:
-                self._code.setStyleSheet(f"color: {pal.accent}; background: {hex_rgba(pal.accent, 0.16)}; padding: 0px 4px;")
-            self._title.setStyleSheet(f"color: {pal.text_primary}; letter-spacing: 1.0px; background: transparent;")
-            self._summary.setStyleSheet(f"color: {self._alert_color or pal.accent2}; background: transparent;")
+                set_style_cached(self._code, f"color: {pal.accent}; background: {hex_rgba(pal.accent, 0.16)}; padding: 0px 4px;")
+            set_style_cached(self._title, f"color: {pal.text_primary}; letter-spacing: 1.0px; background: transparent;")
+            set_style_cached(self._summary, f"color: {self._alert_color or pal.accent2}; background: transparent;")
         elif hs == "dot_pill":
             self._chev.setText("●" if self._expanded else "○")
             dot_col = self._alert_color or (pal.accent2 if self._expanded else pal.text_muted)
-            self._chev.setStyleSheet(f"color: {dot_col}; background: transparent;")
-            self._code.setStyleSheet(f"color: {pal.text_muted}; background: transparent;")
-            self._title.setStyleSheet(f"color: {pal.text_primary}; letter-spacing: 1.1px; background: transparent;")
-            self._summary.setStyleSheet(f"color: {self._alert_color or pal.text_secondary}; background: transparent;")
+            set_style_cached(self._chev, f"color: {dot_col}; background: transparent;")
+            set_style_cached(self._code, f"color: {pal.text_muted}; background: transparent;")
+            set_style_cached(self._title, f"color: {pal.text_primary}; letter-spacing: 1.1px; background: transparent;")
+            set_style_cached(self._summary, f"color: {self._alert_color or pal.text_secondary}; background: transparent;")
         elif hs == "lcars_bar":
             self._chev.setText("●" if self._expanded else "○")
             ink = pal.bg_ink
-            self._chev.setStyleSheet(f"color: {ink}; background: transparent;")
-            self._code.setStyleSheet(f"color: {ink}; background: transparent;")
-            self._title.setStyleSheet(
-                f"color: {ink if self._expanded else pal.accent}; letter-spacing: 1.0px; background: transparent;"
+            set_style_cached(self._chev, f"color: {ink}; background: transparent;")
+            set_style_cached(self._code, f"color: {ink}; background: transparent;")
+            set_style_cached(
+                self._title,
+                f"color: {ink if self._expanded else pal.accent}; letter-spacing: 1.0px; background: transparent;",
             )
-            self._summary.setStyleSheet(
-                f"color: {ink if self._expanded else (self._alert_color or pal.accent2)}; background: transparent;"
+            set_style_cached(
+                self._summary,
+                f"color: {ink if self._expanded else (self._alert_color or pal.accent2)}; background: transparent;",
             )
         elif hs == "eink_rule":
             self._chev.setText("■" if self._expanded else "□")
-            self._chev.setStyleSheet(f"color: {self._alert_color or pal.accent}; background: transparent;")
-            self._code.setStyleSheet(
-                f"color: {pal.bg_shell}; background: {pal.text_primary}; padding: 0px 4px;"
+            set_style_cached(self._chev, f"color: {self._alert_color or pal.accent}; background: transparent;")
+            set_style_cached(
+                self._code,
+                f"color: {pal.bg_shell}; background: {pal.text_primary}; padding: 0px 4px;",
             )
-            self._title.setStyleSheet(f"color: {pal.text_primary}; letter-spacing: 0.9px; background: transparent;")
-            self._summary.setStyleSheet(f"color: {self._alert_color or pal.text_secondary}; background: transparent;")
+            set_style_cached(self._title, f"color: {pal.text_primary}; letter-spacing: 0.9px; background: transparent;")
+            set_style_cached(self._summary, f"color: {self._alert_color or pal.text_secondary}; background: transparent;")
         elif hs == "studio_pill":
             self._chev.setText("▾" if self._expanded else "▸")
-            self._chev.setStyleSheet(f"color: {pal.text_secondary}; background: transparent;")
+            set_style_cached(self._chev, f"color: {pal.text_secondary}; background: transparent;")
             if self._expanded:
-                self._code.setStyleSheet(f"color: {pal.bg_ink}; background: {pal.accent}; border-radius: 3px; padding: 0px 4px;")
+                set_style_cached(self._code, f"color: {pal.bg_ink}; background: {pal.accent}; border-radius: 3px; padding: 0px 4px;")
             else:
-                self._code.setStyleSheet(f"color: {pal.accent}; background: {hex_rgba(pal.accent, 0.16)}; border-radius: 3px; padding: 0px 4px;")
-            self._title.setStyleSheet(f"color: {pal.text_primary}; letter-spacing: 0.5px; background: transparent;")
-            self._summary.setStyleSheet(f"color: {self._alert_color or pal.text_secondary}; background: transparent;")
+                set_style_cached(self._code, f"color: {pal.accent}; background: {hex_rgba(pal.accent, 0.16)}; border-radius: 3px; padding: 0px 4px;")
+            set_style_cached(self._title, f"color: {pal.text_primary}; letter-spacing: 0.5px; background: transparent;")
+            set_style_cached(self._summary, f"color: {self._alert_color or pal.text_secondary}; background: transparent;")
         else:  # glass_glow (Cyberdeck)
             self._chev.setText("●" if self._expanded else "○")
-            self._chev.setStyleSheet(f"color: {self._alert_color or pal.accent}; background: transparent;")
-            self._code.setStyleSheet(f"color: {pal.accent}; background: transparent;")
-            self._title.setStyleSheet(f"color: {pal.text_primary}; letter-spacing: 0.9px; background: transparent;")
-            self._summary.setStyleSheet(f"color: {self._alert_color or pal.text_secondary}; background: transparent;")
+            set_style_cached(self._chev, f"color: {self._alert_color or pal.accent}; background: transparent;")
+            set_style_cached(self._code, f"color: {pal.accent}; background: transparent;")
+            set_style_cached(self._title, f"color: {pal.text_primary}; letter-spacing: 0.9px; background: transparent;")
+            set_style_cached(self._summary, f"color: {self._alert_color or pal.text_secondary}; background: transparent;")
 
     def apply_design_and_theme(self, design: UIDesignSpec, palette: ThemePalette) -> None:
         self._design = design

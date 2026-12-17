@@ -187,6 +187,8 @@ def main(argv: list[str] | None = None) -> int:
         def _on_ipc_conn() -> None:
             conn = ipc_server.nextPendingConnection()
             if conn is not None:
+                if conn.waitForReadyRead(50):
+                    conn.read(64)
                 conn.close()
                 conn.deleteLater()
             active_w = win.dock_bar if cfg.dock_mode else win

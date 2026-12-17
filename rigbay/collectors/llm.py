@@ -177,6 +177,13 @@ def _discover_llm_ports_from_proc() -> list[tuple[int, str, str]]:
     return found
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Block HTTP 3xx redirects so local metric probes can never be redirected to external hosts."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D401
+        return None
+
+
 class LlmCollector:
     """
     Background non-blocking local LLM metrics collector.
@@ -197,7 +204,7 @@ class LlmCollector:
         self._lock = threading.Lock()
         self._latest = LlmMetrics()
         self._stop_ev = threading.Event()
-        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
 
         # Delta tracking for monotonic Prometheus counters
         self._prev_endpoint: str = ""

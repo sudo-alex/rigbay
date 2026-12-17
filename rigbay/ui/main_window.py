@@ -1846,6 +1846,8 @@ class RigbayWindow(QWidget):
             return None
         try:
             st = os.stat(path)
+            if st.st_size <= 0 or st.st_size > 32 * 1024 * 1024:
+                return None
             mtime = st.st_mtime
         except OSError:
             return None
@@ -2050,7 +2052,11 @@ class RigbayWindow(QWidget):
         if sys_snap.cpu.temp_c is not None and sys_snap.cpu.temp_c >= self._cfg.warn_cpu_temp_c:
             alerts.append(f"CPU {sys_snap.cpu.temp_c:.0f}°C")
             target = target or "cpu"
-        if sys_snap.memory.available_gib < self._cfg.warn_ram_avail_gib:
+        eff_ram_warn = min(
+            self._cfg.warn_ram_avail_gib,
+            max(1.0, sys_snap.memory.total_gib * 0.15) if sys_snap.memory.total_gib > 0 else self._cfg.warn_ram_avail_gib,
+        )
+        if sys_snap.memory.available_gib < eff_ram_warn:
             dcc_tag = f"{proc_snap.active_dccs[0].app.upper()} OOM: " if (proc_snap and proc_snap.active_dccs) else ""
             alerts.append(f"{dcc_tag}RAM {sys_snap.memory.available_gib:.1f}G AVAIL")
             target = target or "memory"
@@ -2138,9 +2144,10 @@ class RigbayWindow(QWidget):
         if proc_snap is not None:
             self._handle_auto_profile(proc_snap.workload_mode)
 
-        self._dock_bar.update_telemetry(
-            gpus, sys_snap, sto_snap, net_snap, llm_snap, llm_gpu_idx, caution_alerts
-        )
+        if self._dock_bar.isVisible() or self._cfg.dock_mode:
+            self._dock_bar.update_telemetry(
+                gpus, sys_snap, sto_snap, net_snap, llm_snap, llm_gpu_idx, caution_alerts
+            )
         if self._tray is not None:
             self._tray.setToolTip(self._format_tray_tooltip(gpus, sys_snap, llm_snap, caution_alerts))
 

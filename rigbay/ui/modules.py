@@ -6,7 +6,6 @@ import glob
 import os
 from pathlib import Path
 import signal
-import subprocess
 import threading
 
 from PyQt6.QtCore import QAbstractTableModel, QModelIndex, Qt, QThread, pyqtSignal
@@ -32,7 +31,6 @@ from PyQt6.QtWidgets import (
 
 from ..collectors import (
     DirEntryUsage,
-    DiskIoMetrics,
     DiskUsageScanner,
     GpuMetrics,
     LlmMetrics,
@@ -48,7 +46,7 @@ from ..collectors import (
     TopProcessEntry,
 )
 from ..platform_os import IS_WINDOWS, open_path, open_url
-from ..theme import DESIGNS, ThemePalette, UIDesignSpec, hex_rgba, load_color, pick_mono_font_family, thermal_color
+from ..theme import DESIGNS, ThemePalette, UIDesignSpec, hex_rgba, load_color, mono_css_stack, thermal_color
 from .widgets import (
     HtopCoreMatrix,
     PhosphorBar,
@@ -59,6 +57,7 @@ from .widgets import (
     fmt_bytes,
     fmt_kb,
     mono_font,
+    set_style_cached,
 )
 
 
@@ -218,7 +217,7 @@ class GpuModuleBody(QWidget):
         c_col = load_color(g.util_gpu_pct, pal)
         self._b_core.set_value(g.util_gpu_pct, color_start=pal.accent, color_end=c_col, animate=animate)
         self._v_core.setText(f"{g.util_gpu_pct:3.0f}%")
-        self._v_core.setStyleSheet(f"color: {c_col};")
+        set_style_cached(self._v_core, f"color: {c_col};")
 
         # VRAM — monochrome bright phosphor (warns only when near-full!)
         used_g = g.vram_used_mib / 1024.0
@@ -229,7 +228,7 @@ class GpuModuleBody(QWidget):
         v_col = pal.hot if vpct >= 92 else (pal.warn if vpct >= 84 else v_norm)
         self._b_vram.set_value(vpct, color_start=pal.accent, color_end=v_col, animate=animate)
         self._v_vram.setText(f"{used_g:.1f}/{tot_g:.0f}G")
-        self._v_vram.setStyleSheet(f"color: {v_col};")
+        set_style_cached(self._v_vram, f"color: {v_col};")
 
         # Power
         pwr_pct = 0.0
@@ -242,7 +241,7 @@ class GpuModuleBody(QWidget):
             self._v_pwr.setText("—")
         p_col = pal.hot if pwr_pct >= 94 else (pal.warn if pwr_pct >= 82 else pal.text_secondary)
         self._b_pwr.set_value(pwr_pct, color_start=pal.text_secondary, color_end=p_col, animate=animate)
-        self._v_pwr.setStyleSheet(f"color: {p_col};")
+        set_style_cached(self._v_pwr, f"color: {p_col};")
 
         self._scope.push(g.util_gpu_pct, vpct)
 
@@ -269,9 +268,10 @@ class GpuModuleBody(QWidget):
 
         if banner_txt:
             self._banner.setText(banner_txt)
-            self._banner.setStyleSheet(
+            set_style_cached(
+                self._banner,
                 f"color: {banner_col}; background: {hex_rgba(banner_col, 0.13)};"
-                f"border-left: 3px solid {banner_col}; padding: 2px 6px;"
+                f"border-left: 3px solid {banner_col}; padding: 2px 6px;",
             )
             self._banner.setVisible(True)
         else:
@@ -308,9 +308,10 @@ class GpuModuleBody(QWidget):
             )
             self._llm_wrap.setToolTip(tok_tip)
             self._llm_lbl.setText(ltxt)
-            self._llm_lbl.setStyleSheet(f"color: {lcol}; background: transparent;")
-            self._llm_wrap.setStyleSheet(
-                f"QFrame {{ background: {hex_rgba(lcol, 0.11)}; border: 1px solid {hex_rgba(lcol, 0.45)}; }}"
+            set_style_cached(self._llm_lbl, f"color: {lcol}; background: transparent;")
+            set_style_cached(
+                self._llm_wrap,
+                f"QFrame {{ background: {hex_rgba(lcol, 0.11)}; border: 1px solid {hex_rgba(lcol, 0.45)}; }}",
             )
             self._llm_wrap.setVisible(True)
         else:
@@ -579,9 +580,9 @@ class ThermalsModuleBody(QWidget):
                 self._cells.append((lk, lv))
 
         for (lk, lv), (_k, val, col) in zip(self._cells, rows):
-            lk.setStyleSheet(f"color: {pal.text_muted};")
+            set_style_cached(lk, f"color: {pal.text_muted};")
             lv.setText(val)
-            lv.setStyleSheet(f"color: {col};")
+            set_style_cached(lv, f"color: {col};")
 
         bits: list[str] = []
         if sys_snap.cpu.temp_c is not None:
@@ -655,7 +656,7 @@ class MemoryModuleBody(QWidget):
         self._used.setText(f"USED {mem.used_app_gib:.1f} / {mem.total_gib:.1f} GiB ({mem.used_pct:.0f}%)")
         av_col = pal.hot if mem.available_gib < 4.0 else (pal.warn if mem.available_gib < 10.0 else pal.ok)
         self._avail.setText(f"AVAIL {mem.available_gib:.1f} GiB")
-        self._avail.setStyleSheet(f"color: {av_col};")
+        set_style_cached(self._avail, f"color: {av_col};")
 
         self._bar.set_values(mem.used_pct, mem.cache_pct, animate=animate)
         self._breakdown.setText(
@@ -807,7 +808,7 @@ class _MountRow(QFrame):
         self._lbl_u.setText(f"{m.used_gib:.0f}/{m.total_gib:.0f}G")
         self._lbl_f.setText(f"{m.free_gib:.0f}G FREE")
         col = self._palette.hot if m.used_pct >= 90 else (self._palette.warn if m.used_pct >= 78 else self._palette.accent)
-        self._lbl_f.setStyleSheet(f"color: {self._palette.ok if m.used_pct < 78 else col};")
+        set_style_cached(self._lbl_f, f"color: {self._palette.ok if m.used_pct < 78 else col};")
         self._bar.set_value(m.used_pct, color_start=self._palette.accent, color_end=col, animate=animate)
         self.setToolTip(f"{m.device} -> {m.mountpoint} (click to inspect folders)")
 
@@ -920,12 +921,12 @@ class StorageIoModuleBody(QWidget):
         for (l1, l2, l3), d in zip(self._disk_rows, sto.disks):
             m = "990 PRO" if "990 PRO" in d.model else d.model.replace("Samsung SSD ", "")[:16]
             l1.setText(f"{d.device} · {m}")
-            l1.setStyleSheet(f"color: {pal.text_secondary};")
+            set_style_cached(l1, f"color: {pal.text_secondary};")
             l2.setText(f"{d.total_iops:5.0f} IOPS · {d.total_mb_s:4.1f}M/s")
-            l2.setStyleSheet(f"color: {pal.accent if d.total_iops >= 120 else pal.text_muted};")
+            set_style_cached(l2, f"color: {pal.accent if d.total_iops >= 120 else pal.text_muted};")
             if d.temp_c is not None:
                 l3.setText(f"{d.temp_c:.0f}°C")
-                l3.setStyleSheet(f"color: {thermal_color(d.temp_c, pal, 58, 70)};")
+                set_style_cached(l3, f"color: {thermal_color(d.temp_c, pal, 58, 70)};")
             else:
                 l3.setText("")
 
@@ -1159,7 +1160,7 @@ class _ProcRow(QFrame):
             col = pal.accent2
 
         self._val.setText(txt)
-        self._val.setStyleSheet(f"color: {col};")
+        set_style_cached(self._val, f"color: {col};")
         self._bar.set_value(pct, color_start=pal.accent, color_end=col, animate=animate)
         self.setToolTip(
             f"{entry.name} (PID {entry.pid})\n"
@@ -1356,9 +1357,10 @@ class TopProcessesDccModuleBody(QWidget):
                 mem_s = f"{d.ram_gib:.1f}G" if d.ram_gib >= 0.5 else f"{d.vram_mib / 1024.0:.1f}G V"
                 parts.append(f"{d.app.upper()}{inst} [{d.role} · {mem_s}]")
             self._dcc_bar.setText("✦ DCC // " + " · ".join(parts))
-            self._dcc_bar.setStyleSheet(
+            set_style_cached(
+                self._dcc_bar,
                 f"color: {pal.ok}; background: {hex_rgba(pal.ok, 0.13)};"
-                f"border-left: 3px solid {pal.ok}; padding: 2px 6px;"
+                f"border-left: 3px solid {pal.ok}; padding: 2px 6px;",
             )
             self._dcc_bar.setVisible(True)
         else:
@@ -2083,7 +2085,7 @@ class PackagesModuleBody(QWidget):
                 border: none;
                 border-bottom: 1px solid {hex_rgba(palette.border_subtle, 0.85)};
                 padding: 3px 4px;
-                font-family: "{pick_mono_font_family()}", "Hack", "Ubuntu Mono", "DejaVu Sans Mono", monospace;
+                font-family: {mono_css_stack()};
                 font-size: 8px;
                 font-weight: bold;
             }}

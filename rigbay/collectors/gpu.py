@@ -12,6 +12,8 @@ import subprocess
 import sys
 import time
 
+from ..platform_os import NO_WINDOW_FLAGS
+
 
 @dataclass
 class GpuProcess:
@@ -80,8 +82,19 @@ def shorten_gpu_name(name: str) -> str:
     return s
 
 
+_PROC_CLASS_CACHE: dict[int, tuple[str, str, float]] = {}
+
+
 def _classify_process(pid: int) -> tuple[str, str]:
-    """Read process name and cmdline cleanly across Linux (/proc), Windows, and macOS (psutil)."""
+    """Read process name and cmdline cleanly across Linux (/proc), Windows, and macOS (psutil), cached 5s per PID."""
+    now = time.monotonic()
+    hit = _PROC_CLASS_CACHE.get(pid)
+    if hit is not None and hit[2] > now:
+        return hit[0], hit[1]
+    if len(_PROC_CLASS_CACHE) > 128:
+        expired = [k for k, v in _PROC_CLASS_CACHE.items() if v[2] <= now]
+        for k in expired:
+            del _PROC_CLASS_CACHE[k]
     comm = ""
     cmdline = ""
     if sys.platform.startswith("linux"):
@@ -171,6 +184,7 @@ def _classify_process(pid: int) -> tuple[str, str]:
                 if not tok.startswith("-"):
                     label = os.path.basename(tok)[:24]
                     break
+    _PROC_CLASS_CACHE[pid] = (label, tag, now + 5.0)
     return label, tag
 
 
@@ -274,6 +288,15 @@ class GpuCollector:
         self._win_reg_cache: list[tuple[str, float]] | None = None
         self._mac_cache_ts: float = 0.0
         self._mac_cache: list[GpuMetrics] = []
+        # Cached NVML function pointers & slow-changing hardware values (fan 3s, power limit 10s)
+        self._fn_pwr_lim = None
+        self._fn_comp_procs: tuple | None = None
+        self._fn_gfx_procs: tuple | None = None
+        self._fan_cache: dict[int, tuple[int | None, float]] = {}
+        self._plim_cache: dict[int, tuple[float | None, float]] = {}
+        # Cached Linux AMD sysfs card list (re-discovered every 60s -> 0 syscalls on NVIDIA-only rigs)
+        self._amd_cards_ts: float = 0.0
+        self._amd_cards: list[str] = []
         self._init_nvml()
 
     def _init_nvml(self) -> None:
@@ -320,6 +343,27 @@ class GpuCollector:
                         handles.append((idx, h, full_name, shorten_gpu_name(full_name)))
                 self._nvml = lib
                 self._handles = handles
+                self._fn_pwr_lim = getattr(lib, "nvmlDeviceGetEnforcedPowerLimit", None) or getattr(
+                    lib, "nvmlDeviceGetPowerManagementLimit", None
+                )
+                for fn_name, cls in (
+                    ("nvmlDeviceGetComputeRunningProcesses_v3", _NvmlProcessInfoV2),
+                    ("nvmlDeviceGetComputeRunningProcesses_v2", _NvmlProcessInfoV2),
+                    ("nvmlDeviceGetComputeRunningProcesses", _NvmlProcessInfoV1),
+                ):
+                    f = getattr(lib, fn_name, None)
+                    if f is not None:
+                        self._fn_comp_procs = (f, cls)
+                        break
+                for fn_name, cls in (
+                    ("nvmlDeviceGetGraphicsRunningProcesses_v3", _NvmlProcessInfoV2),
+                    ("nvmlDeviceGetGraphicsRunningProcesses_v2", _NvmlProcessInfoV2),
+                    ("nvmlDeviceGetGraphicsRunningProcesses", _NvmlProcessInfoV1),
+                ):
+                    f = getattr(lib, fn_name, None)
+                    if f is not None:
+                        self._fn_gfx_procs = (f, cls)
+                        break
                 return
             except Exception:
                 continue
@@ -336,29 +380,10 @@ class GpuCollector:
 
     def _query_processes(self, handle: ctypes.c_void_p, kind: str) -> list[GpuProcess]:
         assert self._nvml is not None
-        if kind == "compute":
-            candidates = [
-                ("nvmlDeviceGetComputeRunningProcesses_v3", _NvmlProcessInfoV2),
-                ("nvmlDeviceGetComputeRunningProcesses_v2", _NvmlProcessInfoV2),
-                ("nvmlDeviceGetComputeRunningProcesses", _NvmlProcessInfoV1),
-            ]
-        else:
-            candidates = [
-                ("nvmlDeviceGetGraphicsRunningProcesses_v3", _NvmlProcessInfoV2),
-                ("nvmlDeviceGetGraphicsRunningProcesses_v2", _NvmlProcessInfoV2),
-                ("nvmlDeviceGetGraphicsRunningProcesses", _NvmlProcessInfoV1),
-            ]
-
-        fn = None
-        struct_cls = _NvmlProcessInfoV2
-        for fn_name, cls in candidates:
-            f = getattr(self._nvml, fn_name, None)
-            if f is not None:
-                fn = f
-                struct_cls = cls
-                break
-        if fn is None:
+        pair = self._fn_comp_procs if kind == "compute" else self._fn_gfx_procs
+        if pair is None:
             return []
+        fn, struct_cls = pair
 
         count = ctypes.c_uint(0)
         rc = fn(handle, ctypes.byref(count), None)
@@ -400,9 +425,20 @@ class GpuCollector:
             nv_gpus = self._sample_nvidia_smi()
 
         if sys.platform.startswith("linux"):
+            now = time.monotonic()
+            if not self._amd_cards_ts or (now - self._amd_cards_ts) >= 60.0:
+                self._amd_cards = [
+                    c for c in sorted(glob.glob("/sys/class/drm/card[0-9]*"))
+                    if "-" not in os.path.basename(c)
+                    and self._read_sys_str(Path(c) / "device" / "vendor").lower() == "0x1002"
+                ]
+                self._amd_cards_ts = now
+            if not self._amd_cards:
+                return nv_gpus
             amd_gpus = self._sample_amd_sysfs(
                 start_index=len(nv_gpus),
                 skip_tiny_igpu=bool(nv_gpus),
+                card_dirs=self._amd_cards,
             )
             return nv_gpus + amd_gpus
 
@@ -495,6 +531,7 @@ class GpuCollector:
                 text=True,
                 timeout=2,
                 check=False,
+                creationflags=NO_WINDOW_FLAGS,
             )
             if proc.returncode == 0 and proc.stdout:
                 self._mac_cache = parse_macos_ioreg_gpu(proc.stdout)
@@ -511,11 +548,17 @@ class GpuCollector:
             return ""
 
     @classmethod
-    def _sample_amd_sysfs(cls, start_index: int = 0, skip_tiny_igpu: bool = False) -> list[GpuMetrics]:
+    def _sample_amd_sysfs(
+        cls,
+        start_index: int = 0,
+        skip_tiny_igpu: bool = False,
+        card_dirs: list[str] | None = None,
+    ) -> list[GpuMetrics]:
         """Zero-subprocess AMD Radeon (amdgpu) sysfs telemetry for Ubuntu/Fedora/Arch AMD rigs."""
         out: list[GpuMetrics] = []
         idx = start_index
-        for card_dir in sorted(glob.glob("/sys/class/drm/card[0-9]*")):
+        scan_dirs = card_dirs if card_dirs is not None else sorted(glob.glob("/sys/class/drm/card[0-9]*"))
+        for card_dir in scan_dirs:
             base = os.path.basename(card_dir)
             if "-" in base:  # skip connector entries like card0-DP-1
                 continue
@@ -597,6 +640,7 @@ class GpuCollector:
         lib = self._nvml
         out: list[GpuMetrics] = []
 
+        now = time.monotonic()
         for idx, handle, full_name, short_name in self._handles:
             m = GpuMetrics(index=idx, name=full_name, short_name=short_name)
 
@@ -619,16 +663,25 @@ class GpuCollector:
             if lib.nvmlDeviceGetPowerUsage(handle, ctypes.byref(pwr)) == 0:
                 m.power_w = pwr.value / 1000.0
 
-            lim = ctypes.c_uint(0)
-            get_lim = getattr(lib, "nvmlDeviceGetEnforcedPowerLimit", None) or getattr(
-                lib, "nvmlDeviceGetPowerManagementLimit", None
-            )
-            if get_lim and get_lim(handle, ctypes.byref(lim)) == 0:
-                m.power_limit_w = lim.value / 1000.0
+            # Power limit is nearly static; poll every 10s
+            pl_hit = self._plim_cache.get(idx)
+            if pl_hit is not None and pl_hit[1] > now:
+                m.power_limit_w = pl_hit[0]
+            else:
+                lim = ctypes.c_uint(0)
+                val_lim = (lim.value / 1000.0) if (self._fn_pwr_lim and self._fn_pwr_lim(handle, ctypes.byref(lim)) == 0) else None
+                self._plim_cache[idx] = (val_lim, now + 10.0)
+                m.power_limit_w = val_lim
 
-            fan = ctypes.c_uint(0)
-            if lib.nvmlDeviceGetFanSpeed(handle, ctypes.byref(fan)) == 0:
-                m.fan_pct = int(fan.value)
+            # Fan tachometer has multi-second thermal inertia and costs ~0.5-1ms/GPU; poll every 3s
+            fan_hit = self._fan_cache.get(idx)
+            if fan_hit is not None and fan_hit[1] > now:
+                m.fan_pct = fan_hit[0]
+            else:
+                fan = ctypes.c_uint(0)
+                val_fan = int(fan.value) if lib.nvmlDeviceGetFanSpeed(handle, ctypes.byref(fan)) == 0 else None
+                self._fan_cache[idx] = (val_fan, now + 3.0)
+                m.fan_pct = val_fan
 
             clk = ctypes.c_uint(0)
             if lib.nvmlDeviceGetClockInfo(handle, self.NVML_CLOCK_GRAPHICS, ctypes.byref(clk)) == 0:
@@ -669,6 +722,7 @@ class GpuCollector:
                 text=True,
                 timeout=2,
                 check=False,
+                creationflags=NO_WINDOW_FLAGS,
             )
         except (OSError, subprocess.TimeoutExpired):
             return []

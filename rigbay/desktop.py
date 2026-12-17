@@ -9,6 +9,8 @@ import shutil
 import subprocess
 import sys
 
+from .platform_os import NO_WINDOW_FLAGS
+
 
 def _xdg_data_home() -> Path:
     val = os.environ.get("XDG_DATA_HOME", "").strip()
@@ -81,23 +83,27 @@ def _install_windows(autostart: bool = False) -> list[Path]:
     lnk_path = programs_dir / "Rigbay.lnk"
 
     exe, args = _resolve_windows_launch()
-    ps_lnk = str(lnk_path).replace("'", "''")
-    ps_exe = exe.replace("'", "''")
-    ps_args = args.replace("'", "''")
+    # Pass paths via environment variables instead of interpolating into PowerShell code
     ps_script = (
         "$ws = New-Object -ComObject WScript.Shell; "
-        f"$sc = $ws.CreateShortcut('{ps_lnk}'); "
-        f"$sc.TargetPath = '{ps_exe}'; "
-        f"$sc.Arguments = '{ps_args}'; "
+        "$sc = $ws.CreateShortcut($env:RIGBAY_LNK); "
+        "$sc.TargetPath = $env:RIGBAY_EXE; "
+        "$sc.Arguments = $env:RIGBAY_ARGS; "
         "$sc.Description = 'Rigbay Workstation HUD'; "
         "$sc.Save()"
     )
+    ps_env = os.environ.copy()
+    ps_env["RIGBAY_LNK"] = str(lnk_path)
+    ps_env["RIGBAY_EXE"] = exe
+    ps_env["RIGBAY_ARGS"] = args
     try:
         proc = subprocess.run(
             ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script],
+            env=ps_env,
             capture_output=True,
             timeout=8,
             check=False,
+            creationflags=NO_WINDOW_FLAGS,
         )
         if proc.returncode == 0 and lnk_path.exists():
             written.append(lnk_path)

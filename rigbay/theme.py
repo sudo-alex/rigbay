@@ -715,7 +715,21 @@ def pick_mono_font_family() -> str:
                     return hit
     except Exception:
         pass
+    if sys.platform == "win32":
+        return "Consolas"
+    if sys.platform == "darwin":
+        return "Menlo"
     return "DejaVu Sans Mono"
+
+
+def mono_css_stack() -> str:
+    """Return an OS-appropriate CSS font-family stack without missing-font lookup stalls."""
+    mono_fam = pick_mono_font_family()
+    if sys.platform == "win32":
+        return f'"{mono_fam}", "Cascadia Mono", "Consolas", monospace'
+    if sys.platform == "darwin":
+        return f'"{mono_fam}", "Menlo", "Monaco", monospace'
+    return f'"{mono_fam}", "Hack", "Ubuntu Mono", "DejaVu Sans Mono", monospace'
 
 
 def is_light_palette(palette: ThemePalette) -> bool:
@@ -747,8 +761,7 @@ def build_stylesheet(palette: ThemePalette, design: UIDesignSpec | None = None) 
         checked_bg = hex_rgba(palette.accent, 0.24)
         checked_fg = palette.accent
 
-    mono_fam = pick_mono_font_family()
-    font_stack = f'"{mono_fam}", "Hack", "Ubuntu Mono", "DejaVu Sans Mono", monospace'
+    font_stack = mono_css_stack()
 
     return f"""
     QWidget {{

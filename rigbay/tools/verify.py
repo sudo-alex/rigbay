@@ -24,7 +24,7 @@ import sys
 import time
 
 from PyQt6.QtCore import QPoint, QRect, Qt
-from PyQt6.QtGui import QColor, QFont, QImage, QPainter, QPixmap, QSurfaceFormat
+from PyQt6.QtGui import QColor, QFont, QImage, QPainter, QSurfaceFormat
 from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication, QWidget
 
