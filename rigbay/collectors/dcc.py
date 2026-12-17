@@ -344,26 +344,44 @@ def discover_dcc_cache_paths() -> list[tuple[str, str, str, str]]:
 class ProcessDccCollector:
     """
     Conky-light Top Processes & DCC Workstation telemetry collector.
-    Samples psutil processes at most every 2s and measures DCC scratch caches asynchronously every 30s.
+    Samples psutil processes on a background thread (never blocking the GUI thread)
+    with lazy cmdline fetching, and measures DCC scratch caches asynchronously every 30s.
     """
 
-    def __init__(self, poll_interval_s: float = 2.0, scan_caches: bool = True) -> None:
+    def __init__(self, poll_interval_s: float = 2.0, scan_caches: bool = True, auto_start: bool = True) -> None:
         self._poll_interval = max(1.0, float(poll_interval_s))
         self._last_sample_ts: float = 0.0
         self._cached_snap = ProcessDccSnapshot()
         self._cpu_cores = max(1, psutil.cpu_count(logical=True) or 1)
         self._lock = threading.Lock()
         self._dcc_caches: list[DccCacheStatus] = []
+        self._ctx_gpus: list[GpuMetrics] = []
+        self._ctx_llm: LlmMetrics | None = None
         self._stop_ev = threading.Event()
         self._cache_thread: threading.Thread | None = None
+        self._proc_thread: threading.Thread | None = None
         if scan_caches:
             self._cache_thread = threading.Thread(
                 target=self._cache_loop, name="rigbay-dcc-cache", daemon=True
             )
             self._cache_thread.start()
+        if auto_start:
+            self.start()
+
+    def start(self) -> None:
+        if self._proc_thread is not None and self._proc_thread.is_alive():
+            return
+        self._stop_ev.clear()
+        self._proc_thread = threading.Thread(target=self._proc_loop, name="rigbay-proc-scan", daemon=True)
+        self._proc_thread.start()
+
+    def set_poll_interval(self, interval_s: float) -> None:
+        self._poll_interval = max(1.0, float(interval_s))
 
     def stop(self) -> None:
         self._stop_ev.set()
+        if self._proc_thread is not None and self._proc_thread.is_alive():
+            self._proc_thread.join(timeout=0.5)
         if self._cache_thread is not None and self._cache_thread.is_alive():
             self._cache_thread.join(timeout=0.5)
 
@@ -390,20 +408,22 @@ class ProcessDccCollector:
                 self._dcc_caches = found
             self._stop_ev.wait(30.0)
 
-    def sample(
+    def _proc_loop(self) -> None:
+        while not self._stop_ev.is_set():
+            with self._lock:
+                gpus = list(self._ctx_gpus)
+                llm = self._ctx_llm
+            snap = self._scan_once(gpus, llm)
+            with self._lock:
+                self._cached_snap = snap
+                self._last_sample_ts = time.monotonic()
+            self._stop_ev.wait(self._poll_interval)
+
+    def _scan_once(
         self,
         gpus: list[GpuMetrics] | None = None,
         llm: LlmMetrics | None = None,
-        force: bool = False,
     ) -> ProcessDccSnapshot:
-        now = time.monotonic()
-        if not force and self._last_sample_ts > 0 and (now - self._last_sample_ts) < self._poll_interval:
-            # Keep DCC caches fresh even on cached process ticks
-            with self._lock:
-                self._cached_snap.dcc_caches = list(self._dcc_caches)
-            return self._cached_snap
-        self._last_sample_ts = now
-
         # Build PID -> VRAM map from NVML GPU samples
         vram_by_pid: dict[int, float] = {}
         gpu_tag_by_pid: dict[int, str] = {}
@@ -418,16 +438,16 @@ class ProcessDccCollector:
         shader_workers = 0
         has_game = False
 
-        for proc in psutil.process_iter(["pid", "name", "cmdline", "memory_info", "cpu_percent"]):
+        # Fetch lightweight attrs first; read cmdline lazily ONLY for processes passing the filter
+        for proc in psutil.process_iter(["pid", "name", "memory_info", "cpu_percent"]):
+            if self._stop_ev.is_set():
+                break
             try:
                 info = proc.info
                 pid = int(info["pid"])
                 comm = str(info.get("name") or "")
-                cmdline_list = info.get("cmdline") or []
-                cmdline = " ".join(str(a) for a in cmdline_list[:6])
                 mem_info = info.get("memory_info")
                 ram_gib = (mem_info.rss / (1024.0**3)) if mem_info else 0.0
-                # Normalize psutil cpu_percent to 0..100% total-rig scale
                 raw_cpu = float(info.get("cpu_percent") or 0.0)
                 cpu_pct = min(100.0, raw_cpu / self._cpu_cores)
             except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, TypeError, ValueError):
@@ -436,6 +456,13 @@ class ProcessDccCollector:
             vram_mib = vram_by_pid.get(pid, 0.0)
             if ram_gib < 0.03 and cpu_pct < 0.8 and vram_mib < 25.0:
                 continue
+
+            cmdline = ""
+            try:
+                cmdline_list = proc.cmdline() or []
+                cmdline = " ".join(str(a) for a in cmdline_list[:6])
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
+                cmdline = ""
 
             dcc_app, dcc_role = classify_dcc_app(comm, cmdline)
             tag = gpu_tag_by_pid.get(pid, "")
@@ -502,7 +529,7 @@ class ProcessDccCollector:
         with self._lock:
             caches = list(self._dcc_caches)
 
-        snap = ProcessDccSnapshot(
+        return ProcessDccSnapshot(
             top_ram=top_ram,
             top_cpu=top_cpu,
             top_vram=top_vram,
@@ -511,5 +538,36 @@ class ProcessDccCollector:
             dcc_caches=caches,
             workload_mode=workload,
         )
-        self._cached_snap = snap
-        return snap
+
+    def sample(
+        self,
+        gpus: list[GpuMetrics] | None = None,
+        llm: LlmMetrics | None = None,
+        force: bool = False,
+    ) -> ProcessDccSnapshot:
+        with self._lock:
+            if gpus is not None:
+                self._ctx_gpus = list(gpus)
+            self._ctx_llm = llm
+            running = self._proc_thread is not None and self._proc_thread.is_alive()
+
+        if force:
+            snap = self._scan_once(gpus, llm)
+            with self._lock:
+                self._cached_snap = snap
+                self._last_sample_ts = time.monotonic()
+            return snap
+
+        if not running:
+            now = time.monotonic()
+            if self._last_sample_ts == 0.0 or (now - self._last_sample_ts) >= self._poll_interval:
+                snap = self._scan_once(gpus, llm)
+                with self._lock:
+                    self._cached_snap = snap
+                    self._last_sample_ts = now
+                return snap
+
+        with self._lock:
+            snap = self._cached_snap
+            snap.dcc_caches = list(self._dcc_caches)
+            return snap

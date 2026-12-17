@@ -22,6 +22,9 @@ All notable changes to Rigbay are documented here.
 - **Hostile Config Resilience (`C7`)**: Handled `OverflowError` and non-finite floats (`1e999`, `NaN`, `inf`) in `_safe_int`/`_safe_float`, deep-validated every custom profile field in `clamp()`, and automatically backed up configs that required field-level repair.
 - **Additional Correctness Fixes (`C8`)**: Supported negative multi-monitor `x`/`y` coordinates (`None` unset sentinel), keyed `CautionBanner` dismissals on stable alert IDs, anchored GPU/DCC/LLM process regexes and excluded idle Steam clients, required all expected transparency modes to pass in `rigbay-verify`, fixed thousands-comma size parsing (`1,234.5 MB`), excluded newer unbooted kernels from old-kernel cleanup, and normalized `--bg-image` paths to absolute.
 
+### Performance
+- **Background Process Scanning & Lazy `cmdline` (`P1`)**: Moved `ProcessDccCollector` scanning onto a background sampler thread matching `LlmCollector` and deferred `proc.cmdline()` reads until after RAM/CPU/VRAM filtering so process enumeration never stalls the GUI thread.
+
 ## [0.11.0] - 2026-12-16
 
 ### Cross-Platform Support (Linux Primary · Windows Tier-1 · macOS Tier-2)

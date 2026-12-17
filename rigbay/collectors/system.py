@@ -627,7 +627,7 @@ class SystemCollector:
         workloads: list[WorkloadBadge] = []
         seen_tags: set[str] = set()
 
-        for p in psutil.process_iter(["pid", "name", "cpu_percent", "memory_info", "cmdline"]):
+        for p in psutil.process_iter(["pid", "name", "cpu_percent", "memory_info"]):
             try:
                 info = p.info
                 name = info.get("name") or ""
@@ -636,7 +636,12 @@ class SystemCollector:
                 cpu = float(info.get("cpu_percent") or 0.0)
                 mem_info = info.get("memory_info")
                 mem_gib = (mem_info.rss / (1024**3)) if mem_info else 0.0
-                cmd = " ".join(info.get("cmdline") or [])
+                if cpu < 0.5 and mem_gib < 0.15 and not (LLM_PATTERNS.search(name) or GAME_PATTERNS.search(name)):
+                    continue
+                try:
+                    cmd = " ".join((p.cmdline() or [])[:6])
+                except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
+                    cmd = ""
                 hay = f"{name} {cmd}"
                 tag = ""
                 if LLM_PATTERNS.search(hay):
