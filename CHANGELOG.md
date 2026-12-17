@@ -12,6 +12,9 @@ All notable changes to Rigbay are documented here.
 - **Least-Privilege Workflows & SHA Pinning (`S5`)**: Set top-level `permissions: contents: read` on `ci.yml` and `publish.yml` (scoping write permissions strictly to the publishing jobs) and pinned all GitHub Actions to full 40-character commit SHAs.
 - **HTTPS Endpoint Preservation & `install.sh` XDG Quoting (`S6`)**: Preserved explicit `https://` schemes in `LlmMetrics.endpoint` so Web UI links never downgrade to `http://`, and updated `install.sh` to honour `XDG_DATA_HOME`/`XDG_CONFIG_HOME` and quote `Exec=` paths per the Desktop Entry spec.
 
+### Correctness
+- **Instant Section Toggle Without Animations (`C1`)**: `TerminalSection.toggle()` and `set_expanded()` now apply changes immediately when the window animation timer is stopped (`--no-animations`), preventing stuck zero-height bodies.
+
 ## [0.11.0] - 2026-12-16
 
 ### Cross-Platform Support (Linux Primary · Windows Tier-1 · macOS Tier-2)

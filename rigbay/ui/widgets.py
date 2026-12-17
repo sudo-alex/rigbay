@@ -1787,10 +1787,20 @@ class TerminalSection(QFrame):
     def set_summary(self, text: str, alert_color: str | None = None) -> None:
         self._header.set_summary(text, alert_color)
 
+    def _can_animate(self) -> bool:
+        win = self.window()
+        if win is not None:
+            timer = getattr(win, "_anim_timer", None)
+            if timer is not None:
+                return bool(timer.isActive())
+        return True
+
     def toggle(self) -> None:
-        self.set_expanded(not self._expanded, animate=True)
+        self.set_expanded(not self._expanded, animate=self._can_animate())
 
     def set_expanded(self, expanded: bool, animate: bool = True, emit_signal: bool = True) -> None:
+        if animate and not self._can_animate():
+            animate = False
         if expanded == self._expanded and not self._animating:
             return
         self._expanded = expanded
