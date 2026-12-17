@@ -1127,7 +1127,14 @@ class RigbayWindow(QWidget):
             self._cfg.palette = str(spec["palette"])
         self._palette = get_theme(self._cfg.palette, self._cfg.accent_override, self._cfg.design)
         if "opacity" in spec and self._cfg.opacity_mode != "off":
-            self._cfg.opacity = max(0.25, min(1.0, float(spec["opacity"])))
+            try:
+                raw_op = spec["opacity"]
+                if not isinstance(raw_op, bool):
+                    val_op = float(raw_op)
+                    if val_op == val_op and abs(val_op) != float("inf"):
+                        self._cfg.opacity = max(0.25, min(1.0, val_op))
+            except (ValueError, TypeError, OverflowError):
+                pass
         if "window_mode" in spec and spec["window_mode"] in ("top", "float", "desktop"):
             self._cfg.window_mode = str(spec["window_mode"])
 

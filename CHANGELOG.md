@@ -19,6 +19,7 @@ All notable changes to Rigbay are documented here.
 - **Truncated Disk Scan Lower-Bound Markers (`C4`)**: `_dir_size_fast()` now returns `(size_bytes, truncated)` and marks capped directory/reclaim/DCC totals with `≥` in Disk Space Breakdown so partial scans are never presented as exact.
 - **Hidden-Window Menu Actions (`C5`)**: Replaced `sec.isVisible()` checks with `not sec.isHidden()` across `save_custom_view`, `toggle_expand_all`, `set_all_expanded`, `_jump_to_mount`, `_jump_to_module`, and the Modules submenu so dock-bar and tray-hidden actions never see an empty layout.
 - **Cancellable Package & Disk Workers (`C6`)**: Added cooperative `threading.Event` cancellation and `Popen` termination to `PackageCollector`, and detached long-running `QThread`s on shutdown so quitting mid-scan never aborts Qt.
+- **Hostile Config Resilience (`C7`)**: Handled `OverflowError` and non-finite floats (`1e999`, `NaN`, `inf`) in `_safe_int`/`_safe_float`, deep-validated every custom profile field in `clamp()`, and automatically backed up configs that required field-level repair.
 
 ## [0.11.0] - 2026-12-16
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field, fields
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -26,8 +27,10 @@ def _safe_int(val: Any, default: int, lo: int, hi: int) -> int:
     try:
         if isinstance(val, bool):
             return default
+        if isinstance(val, float) and not math.isfinite(val):
+            return default
         return max(lo, min(hi, int(val)))
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, OverflowError):
         return default
 
 
@@ -35,9 +38,39 @@ def _safe_float(val: Any, default: float, lo: float, hi: float) -> float:
     try:
         if isinstance(val, bool):
             return default
-        return max(lo, min(hi, float(val)))
-    except (ValueError, TypeError):
+        f = float(val)
+        if not math.isfinite(f):
+            return default
+        return max(lo, min(hi, f))
+    except (ValueError, TypeError, OverflowError):
         return default
+
+
+def _sanitize_profile_spec(raw_spec: dict[str, Any]) -> dict[str, Any]:
+    """Sanitize every field of a custom composite profile so selecting it never throws in a Qt slot."""
+    out: dict[str, Any] = {}
+    if isinstance(raw_spec.get("description"), str):
+        out["description"] = raw_spec["description"].strip()[:120]
+    if isinstance(raw_spec.get("design"), str) and raw_spec["design"] in VALID_DESIGNS:
+        out["design"] = raw_spec["design"]
+    if isinstance(raw_spec.get("palette"), str) and raw_spec["palette"].strip():
+        out["palette"] = raw_spec["palette"].strip()[:64]
+    if isinstance(raw_spec.get("view"), str) and raw_spec["view"].strip():
+        out["view"] = raw_spec["view"].strip()[:24]
+    if "opacity" in raw_spec:
+        raw_op = raw_spec["opacity"]
+        if not isinstance(raw_op, bool):
+            try:
+                f = float(raw_op)
+                if math.isfinite(f):
+                    out["opacity"] = max(0.25, min(1.0, f))
+            except (ValueError, TypeError, OverflowError):
+                pass
+    if raw_spec.get("window_mode") in ("top", "float", "desktop"):
+        out["window_mode"] = raw_spec["window_mode"]
+    if "dock_mode" in raw_spec:
+        out["dock_mode"] = bool(raw_spec["dock_mode"])
+    return out
 
 # Built-in one-click composite profiles binding Design + Palette + View + Opacity + Mode + Dock
 BUILTIN_PROFILES: dict[str, dict[str, Any]] = {
@@ -291,6 +324,15 @@ class RigbayConfig:
 
         cfg.config_version = CONFIG_SCHEMA_VERSION
         cfg.clamp()
+        if old_ver == CONFIG_SCHEMA_VERSION and not migrated_from_legacy_dir:
+            after_map = {k: getattr(cfg, k) for k in filtered}
+            repaired = any(
+                filtered[k] != after_map[k]
+                and not (isinstance(filtered[k], (int, float)) and isinstance(after_map[k], (int, float)) and not isinstance(filtered[k], bool) and math.isfinite(float(filtered[k])) and float(filtered[k]) == float(after_map[k]))
+                for k in filtered
+            )
+            if repaired:
+                cls._backup_file(target, f"repaired-{int(time.time())}.bak")
         return cfg
 
     def clamp(self) -> None:
@@ -370,7 +412,7 @@ class RigbayConfig:
             self.custom_views = {}
         if isinstance(self.profiles, dict):
             self.profiles = {
-                str(pk)[:24]: dict(pv)
+                str(pk)[:24]: _sanitize_profile_spec(pv)
                 for pk, pv in list(self.profiles.items())[:50]
                 if isinstance(pv, dict)
             }

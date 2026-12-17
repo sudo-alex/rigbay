@@ -258,6 +258,62 @@ class TestPhase2Correctness(unittest.TestCase):
         body.deleteLater()
         app.processEvents()
 
+    def test_c7_hostile_config_values_never_crash_and_backup_repaired(self) -> None:
+        """Hostile config.json values (1e999, NaN, null profile opacity, deep nesting, 10MB) never crash startup or slots."""
+        from pathlib import Path
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            # 1) 1e999 (JSON parses as inf -> OverflowError in int()), NaN/inf floats, and bad profile fields
+            p_inf = root / "inf_cfg.json"
+            p_inf.write_text(
+                '{"config_version": 2, "width": 1e999, "height": -1e999, "opacity": "NaN", '
+                '"profiles": {"HOSTILE": {"design": "lcars", "opacity": null, "window_mode": 123, "dock_mode": 0}}}',
+                encoding="utf-8",
+            )
+            cfg = RigbayConfig.load(p_inf)
+            self.assertEqual(cfg.width, 472)
+            self.assertEqual(cfg.height, 860)
+            self.assertAlmostEqual(cfg.opacity, 0.78, places=2)
+            self.assertIn("HOSTILE", cfg.profiles)
+            self.assertNotIn("opacity", cfg.profiles["HOSTILE"])
+            self.assertNotIn("window_mode", cfg.profiles["HOSTILE"])
+            self.assertTrue(any(root.glob("inf_cfg.repaired-*.bak")), "Repaired v2 config must be backed up")
+
+            # Applying the sanitized profile inside a live RigbayWindow must NOT raise in Qt slot
+            app = QApplication.instance() or QApplication([])
+            cfg.show_tray = False
+            cfg.kwin_blur = False
+            cfg.boot_animation = False
+            cfg._ephemeral = True
+            win = RigbayWindow(cfg)
+            try:
+                self.assertTrue(win.apply_profile("HOSTILE", animate=False))
+                self.assertEqual(win._design.id, "lcars")
+            finally:
+                win._quitting = True
+                win.close()
+                app.processEvents()
+
+            # 2) Deeply nested JSON recovers cleanly with backup
+            p_nest = root / "nested.json"
+            p_nest.write_text("[" * 2000 + "]" * 2000, encoding="utf-8")
+            rec_nest = RigbayConfig.load(p_nest)
+            self.assertEqual(rec_nest.width, 472)
+            self.assertTrue(any(root.glob("nested.corrupt-*.bak")))
+
+            # 3) 10 MB oversized file is rejected before json.loads and backed up
+            p_big = root / "ten_mb.json"
+            with p_big.open("wb") as fh:
+                fh.write(b'{"x":"')
+                fh.write(b"A" * (10 * 1024 * 1024))
+                fh.write(b'"}')
+            rec_big = RigbayConfig.load(p_big)
+            self.assertEqual(rec_big.width, 472)
+            self.assertTrue(any(root.glob("ten_mb.corrupt-*.bak")))
+
 
 if __name__ == "__main__":
     unittest.main()
