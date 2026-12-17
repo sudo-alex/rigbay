@@ -232,6 +232,7 @@ class RigbayWindow(QWidget):
         self._drag_offset: QPoint | None = None
         self._ghost_mode = False
         self._quitting = False
+        self._workers_shutdown = False
         self._tray: QSystemTrayIcon | None = None
         self._tray_menu: QMenu | None = None
         self._tray_retry_count = 0
@@ -1528,7 +1529,7 @@ class RigbayWindow(QWidget):
         self._help_overlay.setVisible(False)
 
     def _setup_tray(self) -> None:
-        if self._tray is not None or not self._cfg.show_tray:
+        if self._quitting or self._tray is not None or not self._cfg.show_tray:
             return
         if not QSystemTrayIcon.isSystemTrayAvailable():
             if os.environ.get("QT_QPA_PLATFORM", "").lower() not in ("offscreen", "minimal"):
@@ -2921,6 +2922,9 @@ class RigbayWindow(QWidget):
             self.quit_app()
 
     def _shutdown_workers(self) -> None:
+        if self._workers_shutdown:
+            return
+        self._workers_shutdown = True
         self._timer.stop()
         self._anim_timer.stop()
         self._dock_bar.hide()
@@ -2933,6 +2937,9 @@ class RigbayWindow(QWidget):
         self._gpu_col.close()
 
     def quit_app(self) -> None:
+        if self._quitting:
+            self._shutdown_workers()
+            return
         self._quitting = True
         if not is_wayland_platform():
             pos = self.pos()
@@ -2954,5 +2961,8 @@ class RigbayWindow(QWidget):
             self._dock_bar.hide()
             self._rebuild_tray_menu()
             return
-        self._shutdown_workers()
+        if not self._quitting:
+            self.quit_app()
+        else:
+            self._shutdown_workers()
         super().closeEvent(event)

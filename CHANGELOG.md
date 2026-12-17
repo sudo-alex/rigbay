@@ -14,6 +14,7 @@ All notable changes to Rigbay are documented here.
 
 ### Correctness
 - **Instant Section Toggle Without Animations (`C1`)**: `TerminalSection.toggle()` and `set_expanded()` now apply changes immediately when the window animation timer is stopped (`--no-animations`), preventing stuck zero-height bodies.
+- **No Zombie Process Without System Tray (`C2`)**: Closing the window when no tray icon is visible now routes cleanly through `quit_app()`, shutting down workers and exiting `app.exec()` instead of leaving a dead process holding the IPC socket.
 
 ## [0.11.0] - 2026-12-16
 
