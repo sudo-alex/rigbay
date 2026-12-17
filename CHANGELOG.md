@@ -17,6 +17,7 @@ All notable changes to Rigbay are documented here.
 - **No Zombie Process Without System Tray (`C2`)**: Closing the window when no tray icon is visible now routes cleanly through `quit_app()`, shutting down workers and exiting `app.exec()` instead of leaving a dead process holding the IPC socket.
 - **Ephemeral Auto-Profiles & Complete Baseline Restore (`C3`)**: Automatic workload profiles now apply without saving temporary settings to disk, restore window flags/opacity/mode buttons cleanly on IDLE, and restore the user's baseline before saving if Rigbay quits mid-workload.
 - **Truncated Disk Scan Lower-Bound Markers (`C4`)**: `_dir_size_fast()` now returns `(size_bytes, truncated)` and marks capped directory/reclaim/DCC totals with `≥` in Disk Space Breakdown so partial scans are never presented as exact.
+- **Hidden-Window Menu Actions (`C5`)**: Replaced `sec.isVisible()` checks with `not sec.isHidden()` across `save_custom_view`, `toggle_expand_all`, `set_all_expanded`, `_jump_to_mount`, `_jump_to_module`, and the Modules submenu so dock-bar and tray-hidden actions never see an empty layout.
 
 ## [0.11.0] - 2026-12-16
 

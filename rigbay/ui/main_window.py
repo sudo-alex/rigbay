@@ -664,7 +664,7 @@ class RigbayWindow(QWidget):
         clean = name.strip().upper()[:10]
         if not clean:
             return
-        state = {mid: sec.is_expanded for mid, sec in self._sections.items() if sec.isVisible()}
+        state = {mid: sec.is_expanded for mid, sec in self._sections.items() if not sec.isHidden()}
         self._cfg.custom_views[clean] = state
         self._cfg.active_view = clean
         self._cfg.save()
@@ -686,13 +686,13 @@ class RigbayWindow(QWidget):
             self._rebuild_tray_menu()
 
     def toggle_expand_all(self) -> None:
-        visible = [s for s in self._sections.values() if s.isVisible()]
+        visible = [s for s in self._sections.values() if not s.isHidden()]
         self.set_all_expanded(any(not s.is_expanded for s in visible))
 
     def set_all_expanded(self, expanded: bool) -> None:
         self._cfg.active_view = "ALL" if expanded else "MINI"
         for mid, sec in self._sections.items():
-            if not sec.isVisible():
+            if sec.isHidden():
                 continue
             sec.set_expanded(expanded, animate=self._cfg.animations, emit_signal=False)
             self._cfg.expanded[mid] = expanded
@@ -755,7 +755,7 @@ class RigbayWindow(QWidget):
     def _jump_to_mount(self, mountpoint: str) -> None:
         sec = self._sections.get("diskmap")
         if sec is not None and self._diskmap_body is not None:
-            if not sec.isVisible():
+            if sec.isHidden():
                 self.set_module_visible("diskmap", True)
             sec.set_expanded(True, animate=self._cfg.animations)
             self._diskmap_body.explore_path(mountpoint)
@@ -1053,7 +1053,7 @@ class RigbayWindow(QWidget):
         sec = self._sections.get(module_id)
         if sec is None:
             return
-        if not sec.isVisible():
+        if sec.isHidden():
             self.set_module_visible(module_id, True)
         if not sec.is_expanded:
             sec.set_expanded(True, animate=self._cfg.animations)
@@ -2711,7 +2711,7 @@ class RigbayWindow(QWidget):
                 continue
             act = QAction(f"{spec.code}  {spec.title}", mmenu)
             act.setCheckable(True)
-            act.setChecked(sec.isVisible())
+            act.setChecked(not sec.isHidden())
             act.triggered.connect(lambda chk, mid=spec.id: self.set_module_visible(mid, chk))
             mmenu.addAction(act)
 

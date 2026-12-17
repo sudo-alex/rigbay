@@ -168,6 +168,39 @@ class TestPhase2Correctness(unittest.TestCase):
         texts = [lbl.text() for lbl in row.findChildren(QLabel)]
         self.assertTrue(any("≥" in t for t in texts), f"Expected '≥' lower-bound prefix in labels, got {texts}")
 
+    def test_c5_menu_actions_work_while_main_window_hidden(self) -> None:
+        """save_custom_view, toggle_expand_all, set_all_expanded, and Modules checkmarks use isHidden(), not isVisible()."""
+        app = QApplication.instance() or QApplication([])
+        cfg = RigbayConfig(show_tray=False, kwin_blur=False, boot_animation=False, _ephemeral=True)
+        win = RigbayWindow(cfg)
+        try:
+            # Main window is hidden (as in dock-bar or tray-hidden mode)
+            win.hide()
+            app.processEvents()
+            self.assertFalse(win.isVisible())
+
+            # Modules submenu checkmarks must reflect non-hidden modules, not all-unchecked!
+            menu = win._build_context_menu(include_show_hide=False)
+            mmenu = next(a.menu() for a in menu.actions() if a.menu() and a.text() == "Modules")
+            checked_count = sum(1 for a in mmenu.actions() if a.isChecked())
+            self.assertGreater(checked_count, 0, "Modules submenu must keep checkmarks when main window is hidden")
+            menu.deleteLater()
+
+            # save_custom_view must NOT save {} while hidden
+            win.save_custom_view("HIDDEN_OK")
+            self.assertIn("HIDDEN_OK", win._cfg.custom_views)
+            self.assertGreater(len(win._cfg.custom_views["HIDDEN_OK"]), 0)
+
+            # set_all_expanded & toggle_expand_all must operate on non-hidden sections while hidden
+            win.set_all_expanded(False)
+            self.assertTrue(all(not s.is_expanded for s in win._sections.values() if not s.isHidden()))
+            win.toggle_expand_all()
+            self.assertTrue(all(s.is_expanded for s in win._sections.values() if not s.isHidden()))
+        finally:
+            win._quitting = True
+            win.close()
+            app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()
