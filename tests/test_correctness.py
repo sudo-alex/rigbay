@@ -71,6 +71,73 @@ class TestPhase2Correctness(unittest.TestCase):
         self.assertTrue(win._workers_shutdown)
         self.assertFalse(win._timer.isActive())
 
+    def test_c3_auto_profile_ephemeral_and_full_restore(self) -> None:
+        """Auto-profiles do not persist temporary state, restore window_mode/opacity/flags cleanly on IDLE, and restore baseline on quit."""
+        from unittest.mock import patch
+
+        app = QApplication.instance() or QApplication([])
+        cfg = RigbayConfig(
+            show_tray=False,
+            kwin_blur=False,
+            boot_animation=False,
+            design="braun",
+            palette="braun-orange",
+            opacity=0.88,
+            window_mode="float",
+            auto_profile=True,
+            auto_profile_game="GAMING HUD",
+            _ephemeral=True,
+        )
+        win = RigbayWindow(cfg)
+        try:
+            win.show()
+            app.processEvents()
+            with (
+                patch.object(win._cfg, "save") as save_mock,
+                patch.object(win, "_apply_window_flags", wraps=win._apply_window_flags) as flags_mock,
+                patch.object(win, "_apply_transparency", wraps=win._apply_transparency) as trans_mock,
+                patch.object(win, "_sync_mode_buttons", wraps=win._sync_mode_buttons) as btns_mock,
+            ):
+                # Trigger GAME auto-profile (needs 2 ticks)
+                win._handle_auto_profile("GAME")
+                win._handle_auto_profile("GAME")
+                self.assertEqual(win._cfg.design, "cyberdeck")
+                self.assertEqual(win._cfg.window_mode, "top")
+                self.assertAlmostEqual(win._cfg.opacity, 0.58, places=2)
+                save_mock.assert_not_called()
+
+                flags_mock.reset_mock()
+                trans_mock.reset_mock()
+                btns_mock.reset_mock()
+
+                # Return to IDLE (needs 6 ticks) -> must restore full baseline via apply path
+                for _ in range(6):
+                    win._handle_auto_profile("IDLE")
+                self.assertEqual(win._cfg.design, "braun")
+                self.assertEqual(win._cfg.palette, "braun-orange")
+                self.assertEqual(win._cfg.window_mode, "float")
+                self.assertAlmostEqual(win._cfg.opacity, 0.88, places=2)
+                self.assertEqual(win._btn_mode.text(), "FLT")
+                self.assertGreaterEqual(flags_mock.call_count, 1)
+                self.assertGreaterEqual(trans_mock.call_count, 1)
+                self.assertGreaterEqual(btns_mock.call_count, 1)
+                save_mock.assert_not_called()
+
+                # Re-enter GAME and quit_app() mid-game -> saved config must be baseline, not GAMING HUD
+                win._handle_auto_profile("GAME")
+                win._handle_auto_profile("GAME")
+                self.assertEqual(win._cfg.design, "cyberdeck")
+                with patch.object(app, "quit"):
+                    win.quit_app()
+                self.assertEqual(win._cfg.design, "braun")
+                self.assertEqual(win._cfg.window_mode, "float")
+                self.assertAlmostEqual(win._cfg.opacity, 0.88, places=2)
+                save_mock.assert_called_once()
+        finally:
+            win._quitting = True
+            win.close()
+            app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()

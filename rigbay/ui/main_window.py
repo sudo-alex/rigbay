@@ -638,7 +638,7 @@ class RigbayWindow(QWidget):
         menu.exec(global_pos)
         menu.deleteLater()
 
-    def apply_view(self, name: str, animate: bool | None = None) -> None:
+    def apply_view(self, name: str, animate: bool | None = None, persist: bool = True) -> None:
         views = self._all_views()
         if name not in views:
             return
@@ -656,7 +656,8 @@ class RigbayWindow(QWidget):
             btn.setChecked(vname == name)
         if not use_anim and self._cfg.auto_fit:
             self.fit_height_to_content()
-        self._cfg.save()
+        if persist:
+            self._cfg.save()
         self._rebuild_tray_menu()
 
     def save_custom_view(self, name: str) -> None:
@@ -1068,7 +1069,7 @@ class RigbayWindow(QWidget):
     def dock_bar(self) -> EdgeDockBar:
         return self._dock_bar
 
-    def set_dock_mode(self, enabled: bool) -> None:
+    def set_dock_mode(self, enabled: bool, persist: bool = True) -> None:
         self._cfg.dock_mode = bool(enabled)
         if self._cfg.dock_mode:
             self._dock_bar.set_edge(self._cfg.dock_edge)
@@ -1086,7 +1087,8 @@ class RigbayWindow(QWidget):
             self._dock_bar.hide()
             self.show()
             self.raise_()
-        self._cfg.save()
+        if persist:
+            self._cfg.save()
         self._rebuild_tray_menu()
 
     def toggle_dock_mode(self) -> None:
@@ -1109,20 +1111,15 @@ class RigbayWindow(QWidget):
                 combined[k] = dict(v)
         return combined
 
-    def apply_profile(self, name: str, animate: bool | None = None) -> bool:
-        """Apply a composite profile (UI Design + Palette + View + Opacity + Mode + Dock)."""
-        profiles = self.all_profiles()
-        key = name.strip().upper()
-        matched = None
-        for pname, spec in profiles.items():
-            if pname.upper() == key:
-                matched = (pname, spec)
-                break
-        if matched is None:
-            return False
-        pname, spec = matched
+    def _apply_profile_spec(
+        self,
+        pname: str,
+        spec: dict,
+        animate: bool | None = None,
+        persist: bool = True,
+        expanded_override: dict[str, bool] | None = None,
+    ) -> None:
         self._cfg.active_profile = pname
-
         if "design" in spec:
             self._cfg.design = str(spec["design"])
             self._design = get_design(self._cfg.design)
@@ -1136,15 +1133,42 @@ class RigbayWindow(QWidget):
 
         self._sync_mode_buttons()
         self._apply_design_and_theme()
+        self._apply_transparency()
+        use_anim = False if animate is None else animate
         if "view" in spec and str(spec["view"]) in self._all_views():
-            self.apply_view(str(spec["view"]), animate=(False if animate is None else animate))
+            self.apply_view(str(spec["view"]), animate=use_anim, persist=persist)
+        elif expanded_override is not None:
+            self._cfg.active_view = str(spec.get("view", self._cfg.active_view))
+            self._cfg.expanded = dict(expanded_override)
+            for mid, sec in self._sections.items():
+                if mid in expanded_override:
+                    sec.set_expanded(bool(expanded_override[mid]), animate=use_anim, emit_signal=False)
+            for vname, btn in self._view_btns.items():
+                btn.setChecked(vname == self._cfg.active_view)
+            if not use_anim and self._cfg.auto_fit:
+                self.fit_height_to_content()
         self._apply_window_flags()
         if "dock_mode" in spec:
             want_dock = bool(spec["dock_mode"])
             if want_dock != self._cfg.dock_mode:
-                self.set_dock_mode(want_dock)
-        self._cfg.save()
+                self.set_dock_mode(want_dock, persist=persist)
+        if persist:
+            self._cfg.save()
         self._rebuild_tray_menu()
+
+    def apply_profile(self, name: str, animate: bool | None = None, persist: bool = True) -> bool:
+        """Apply a composite profile (UI Design + Palette + View + Opacity + Mode + Dock)."""
+        profiles = self.all_profiles()
+        key = name.strip().upper()
+        matched = None
+        for pname, spec in profiles.items():
+            if pname.upper() == key:
+                matched = (pname, spec)
+                break
+        if matched is None:
+            return False
+        pname, spec = matched
+        self._apply_profile_spec(pname, spec, animate=animate, persist=persist)
         return True
 
     def save_custom_profile(self, name: str) -> None:
@@ -2021,17 +2045,13 @@ class RigbayWindow(QWidget):
             if self._auto_saved_baseline is not None:
                 base = self._auto_saved_baseline
                 self._auto_saved_baseline = None
-                self._cfg.design = base["design"]
-                self._cfg.palette = base["palette"]
-                self._cfg.opacity = base["opacity"]
-                self._cfg.window_mode = base["window_mode"]
-                self._design = get_design(self._cfg.design)
-                self._palette = get_theme(self._cfg.palette, self._cfg.accent_override, self._cfg.design)
-                self._apply_design_and_theme()
-                if base["view"] in self._all_views():
-                    self.apply_view(base["view"], animate=False)
-                if base["dock_mode"] != self._cfg.dock_mode:
-                    self.set_dock_mode(base["dock_mode"])
+                self._apply_profile_spec(
+                    str(base.get("active_profile", "")),
+                    base,
+                    animate=False,
+                    persist=False,
+                    expanded_override=base.get("expanded"),
+                )
         else:
             target_map = {
                 "GAME": self._cfg.auto_profile_game,
@@ -2043,16 +2063,18 @@ class RigbayWindow(QWidget):
                 prev_baseline = self._auto_saved_baseline
                 if prev_baseline is None:
                     cand_baseline = {
+                        "active_profile": self._cfg.active_profile,
                         "design": self._cfg.design,
                         "palette": self._cfg.palette,
                         "view": self._cfg.active_view,
+                        "expanded": dict(self._cfg.expanded),
                         "opacity": self._cfg.opacity,
                         "window_mode": self._cfg.window_mode,
                         "dock_mode": self._cfg.dock_mode,
                     }
                 else:
                     cand_baseline = prev_baseline
-                if self.apply_profile(prof, animate=False):
+                if self.apply_profile(prof, animate=False, persist=False):
                     self._auto_saved_baseline = cand_baseline
 
     def _pick_llm_gpu_index(self, gpus, llm_snap: LlmMetrics | None) -> int:
@@ -2941,6 +2963,18 @@ class RigbayWindow(QWidget):
             self._shutdown_workers()
             return
         self._quitting = True
+        if self._auto_saved_baseline is not None:
+            base = self._auto_saved_baseline
+            self._auto_saved_baseline = None
+            self._cfg.active_profile = str(base.get("active_profile", ""))
+            self._cfg.design = str(base.get("design", self._cfg.design))
+            self._cfg.palette = str(base.get("palette", self._cfg.palette))
+            self._cfg.active_view = str(base.get("view", self._cfg.active_view))
+            if isinstance(base.get("expanded"), dict):
+                self._cfg.expanded = dict(base["expanded"])
+            self._cfg.opacity = float(base.get("opacity", self._cfg.opacity))
+            self._cfg.window_mode = str(base.get("window_mode", self._cfg.window_mode))
+            self._cfg.dock_mode = bool(base.get("dock_mode", self._cfg.dock_mode))
         if not is_wayland_platform():
             pos = self.pos()
             self._cfg.x = pos.x()
