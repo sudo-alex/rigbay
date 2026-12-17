@@ -28,6 +28,9 @@ All notable changes to Rigbay are documented here.
 - **Hidden-State Throttling (`P3`)**: Centralized visibility handling across both `RigbayWindow` and `EdgeDockBar` to stop 30 FPS animations, slow telemetry and background collectors to 6s while hidden, and skip hidden widget repaints while keeping tray tooltips and auto-profiles alive.
 - **Smooth Opacity Slider (`P4`)**: Cached applied X11/DWM opacity & blur state to avoid redundant native window calls per drag step, debounced config writes (`350 ms` timer flushed on exit), and stopped rebuilding the tray menu on every slider tick.
 
+### Windows Usability
+- **LibreHardwareMonitor Setup Guide & Direct Link**: Added a Windows-only `Setup Windows Temps & Fans (LibreHardwareMonitor)…` menu & Command Palette action (plus `?` Help overlay tip and 3-step `README.md` guide) linking directly to LibreHardwareMonitor Releases for 1-click setup of CPU, motherboard, NVMe temperatures, and fan RPMs.
+
 ## [0.11.0] - 2026-12-16
 
 ### Cross-Platform Support (Linux Primary · Windows Tier-1 · macOS Tier-2)
