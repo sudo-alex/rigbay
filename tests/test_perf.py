@@ -159,6 +159,86 @@ class TestPhase3Performance(unittest.TestCase):
             win.close()
             app.processEvents()
 
+    def test_p4_opacity_slider_debounces_save_skips_redundant_x11_and_tray(self) -> None:
+        """Dragging set_opacity across 30 steps debounces disk writes, skips tray menu rebuilds, and caches X11 atoms."""
+        from PyQt6.QtWidgets import QApplication
+        from rigbay.config import RigbayConfig
+        from rigbay.ui.main_window import RigbayWindow
+
+        app = QApplication.instance() or QApplication([])
+        cfg = RigbayConfig(
+            show_tray=False,
+            kwin_blur=True,
+            boot_animation=False,
+            opacity=0.70,
+            opacity_mode="glass",
+            _ephemeral=True,
+        )
+        win = RigbayWindow(cfg)
+        try:
+            win.show()
+            app.processEvents()
+            with (
+                patch.object(win._cfg, "save") as save_mock,
+                patch.object(win, "_rebuild_tray_menu") as tray_mock,
+                patch("rigbay.ui.main_window.IS_LINUX", True),
+                patch("rigbay.ui.main_window.is_wayland_platform", return_value=False),
+                patch("rigbay.ui.main_window.set_x11_window_opacity") as x11_op_mock,
+                patch("rigbay.ui.main_window.set_kwin_blur") as x11_blur_mock,
+            ):
+                for step in range(30):
+                    win.set_opacity(0.35 + step * 0.02)
+                # 0 synchronous disk saves & 0 tray menu rebuilds during slider drag!
+                save_mock.assert_not_called()
+                tray_mock.assert_not_called()
+                self.assertTrue(win._save_debounce_timer.isActive())
+                # In glass mode win_op stays 1.0 and blur size is unchanged -> at most 1 X11 call across 30 steps
+                self.assertLessEqual(x11_op_mock.call_count, 1)
+                self.assertLessEqual(x11_blur_mock.call_count, 1)
+
+                # Flushing the debounce timer persists once
+                win._flush_debounced_save()
+                save_mock.assert_called_once()
+        finally:
+            win._quitting = True
+            win.close()
+            app.processEvents()
+
+    def test_phase3_60_tick_offscreen_benchmark(self) -> None:
+        """60 offscreen ticks with all live telemetry sections expanded stay well within GUI-thread latency bounds."""
+        import statistics
+        from PyQt6.QtWidgets import QApplication
+        from rigbay.config import RigbayConfig
+        from rigbay.ui.main_window import RigbayWindow
+
+        app = QApplication.instance() or QApplication([])
+        cfg = RigbayConfig(show_tray=False, kwin_blur=False, boot_animation=False, _ephemeral=True)
+        win = RigbayWindow(cfg)
+        try:
+            for sec in win._sections.values():
+                if sec.module_id not in ("diskmap", "packages"):
+                    sec.set_expanded(True, animate=False)
+            win.show()
+            app.processEvents()
+            win.tick()
+            app.processEvents()
+
+            tick_ms: list[float] = []
+            for _ in range(60):
+                t0 = time.perf_counter()
+                win.tick()
+                tick_ms.append((time.perf_counter() - t0) * 1000.0)
+                app.processEvents()
+
+            med = statistics.median(tick_ms)
+            worst = max(tick_ms)
+            self.assertLess(med, 20.0, f"Median GUI tick too slow: {med:.2f}ms (worst={worst:.2f}ms)")
+            self.assertLess(worst, 150.0, f"Worst GUI tick stalled: {worst:.2f}ms (median={med:.2f}ms)")
+        finally:
+            win._quitting = True
+            win.close()
+            app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()

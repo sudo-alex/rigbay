@@ -235,6 +235,9 @@ class RigbayWindow(QWidget):
         self._workers_shutdown = False
         self._was_ever_shown = False
         self._is_hidden_throttled = False
+        self._x11_applied_op: tuple[int, float] | None = None
+        self._x11_applied_blur: tuple[int, bool, int, int] | None = None
+        self._dwm_applied_blur: tuple[int, bool] | None = None
         self._tray: QSystemTrayIcon | None = None
         self._tray_menu: QMenu | None = None
         self._tray_retry_count = 0
@@ -462,6 +465,11 @@ class RigbayWindow(QWidget):
         self._anim_timer.timeout.connect(self._on_anim_frame)
         if self._cfg.animations:
             self._anim_timer.start()
+
+        self._save_debounce_timer = QTimer(self)
+        self._save_debounce_timer.setSingleShot(True)
+        self._save_debounce_timer.setInterval(350)
+        self._save_debounce_timer.timeout.connect(self._flush_debounced_save)
 
         self.tick()
         if self._cfg.auto_fit:
@@ -1246,18 +1254,29 @@ class RigbayWindow(QWidget):
             except Exception:
                 wid = 0
             if wid:
-                set_x11_window_opacity(wid, win_op)
-                if self._is_solid_mode():
-                    set_kwin_blur(wid, False)
-                elif self._cfg.kwin_blur:
-                    set_kwin_blur(wid, True, self.width(), self.height())
+                op_key = (wid, round(win_op, 3))
+                if op_key != self._x11_applied_op:
+                    set_x11_window_opacity(wid, win_op)
+                    self._x11_applied_op = op_key
+                want_blur = bool(self._cfg.kwin_blur and not self._is_solid_mode())
+                blur_key = (wid, want_blur, self.width() if want_blur else 0, self.height() if want_blur else 0)
+                if blur_key != self._x11_applied_blur:
+                    if want_blur:
+                        set_kwin_blur(wid, True, self.width(), self.height())
+                    else:
+                        set_kwin_blur(wid, False)
+                    self._x11_applied_blur = blur_key
         elif IS_WINDOWS:
             try:
                 wid = int(self.winId())
             except Exception:
                 wid = 0
             if wid:
-                set_windows_dwm_blur(wid, bool(self._cfg.kwin_blur and not self._is_solid_mode()))
+                want_blur = bool(self._cfg.kwin_blur and not self._is_solid_mode())
+                dwm_key = (wid, want_blur)
+                if dwm_key != self._dwm_applied_blur:
+                    set_windows_dwm_blur(wid, want_blur)
+                    self._dwm_applied_blur = dwm_key
 
         self._dock_bar.set_opacity(self._shell_alpha(), win_op)
         self._opacity_bar.set_value(1.0 if mode == "off" else op)
@@ -1335,14 +1354,17 @@ class RigbayWindow(QWidget):
     def adjust_opacity(self, delta: float) -> None:
         self.set_opacity(self._cfg.opacity + delta)
 
+    def _flush_debounced_save(self) -> None:
+        if not self._quitting:
+            self._cfg.save()
+
     def set_opacity(self, val: float) -> None:
         clamped = max(0.25, min(1.0, round(val, 2)))
         self._cfg.opacity = clamped
         if clamped < 0.99 and self._cfg.opacity_mode == "off":
             self._cfg.opacity_mode = "glass"
         self._apply_transparency()
-        self._cfg.save()
-        self._rebuild_tray_menu()
+        self._save_debounce_timer.start()
 
     def set_opacity_mode(self, mode: str) -> None:
         if mode in ("auto", "both", "pseudo"):
@@ -1509,6 +1531,9 @@ class RigbayWindow(QWidget):
         if self._cfg.animations and (self.isVisible() or self._dock_bar.isVisible()) and not self._anim_timer.isActive():
             self._last_anim_ts = time.monotonic()
             self._anim_timer.start()
+        self._x11_applied_op = None
+        self._x11_applied_blur = None
+        self._dwm_applied_blur = None
         self._invalidate_shell_cache()
         self._apply_transparency()
         QTimer.singleShot(60, self._probe_x11_state)
@@ -3014,6 +3039,7 @@ class RigbayWindow(QWidget):
             self._shutdown_workers()
             return
         self._quitting = True
+        self._save_debounce_timer.stop()
         if self._auto_saved_baseline is not None:
             base = self._auto_saved_baseline
             self._auto_saved_baseline = None
