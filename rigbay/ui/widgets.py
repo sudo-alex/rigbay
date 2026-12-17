@@ -361,6 +361,7 @@ class CautionBanner(QFrame):
         self._palette = palette
         self._design = DESIGNS["romulus"]
         self._alerts: list[str] = []
+        self._alert_keys: tuple[str, ...] = ()
         self._target_mod: str = ""
         self._pulse = 0.5
         self._dismissed_sig: tuple[str, ...] = ()
@@ -369,20 +370,22 @@ class CautionBanner(QFrame):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setVisible(False)
 
-    def set_alerts(self, alerts: list[str], target_module: str = "") -> bool:
-        """Update active caution alerts. Returns True if visibility changed."""
-        sig = tuple(alerts)
+    def set_alerts(self, alerts: list[str], target_module: str = "", alert_keys: list[str] | None = None) -> bool:
+        """Update active caution alerts. Dismissal is keyed on stable alert_keys so live reading drift won't re-pop."""
+        keys = tuple(alert_keys) if alert_keys is not None else tuple(alerts)
         was_vis = self.isVisible()
-        if not sig:
+        if not alerts:
             self._alerts = []
+            self._alert_keys = ()
             self._target_mod = ""
             self._dismissed_sig = ()
             self.setVisible(False)
             return was_vis != self.isVisible()
 
         self._alerts = list(alerts)
+        self._alert_keys = keys
         self._target_mod = target_module
-        if sig != self._dismissed_sig:
+        if keys != self._dismissed_sig:
             self.setVisible(True)
         self.setToolTip("Click to jump to module · Right-click to dismiss caution banner")
         self.update()
@@ -408,13 +411,13 @@ class CautionBanner(QFrame):
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.RightButton:
-            self._dismissed_sig = tuple(self._alerts)
+            self._dismissed_sig = self._alert_keys or tuple(self._alerts)
             self.setVisible(False)
             self.dismissed.emit()
             event.accept()
         elif event.button() == Qt.MouseButton.LeftButton:
             if event.position().x() >= self.width() - 22:
-                self._dismissed_sig = tuple(self._alerts)
+                self._dismissed_sig = self._alert_keys or tuple(self._alerts)
                 self.setVisible(False)
                 self.dismissed.emit()
             else:

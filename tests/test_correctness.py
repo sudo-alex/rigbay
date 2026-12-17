@@ -314,6 +314,95 @@ class TestPhase2Correctness(unittest.TestCase):
             self.assertEqual(rec_big.width, 472)
             self.assertTrue(any(root.glob("ten_mb.corrupt-*.bak")))
 
+    def test_c8_negative_coords_caution_keys_regexes_sizes_kernels_and_bg_path(self) -> None:
+        """Verify all 7 C8 correctness fixes: negative x/y, caution dismissal keys, anchored process tags, sizes, kernels, relative bg path."""
+        import os
+        from pathlib import Path
+        import tempfile
+        from unittest.mock import MagicMock, patch
+        from PyQt6.QtCore import QPoint, QRect, Qt
+        from PyQt6.QtTest import QTest
+        from rigbay.collectors.gpu import classify_process_tag
+        from rigbay.collectors.packages import _parse_human_size_kb
+        from rigbay.collectors.storage import detect_old_kernels_from_dpkg_status
+        from rigbay.theme import get_theme
+        from rigbay.ui.widgets import CautionBanner
+
+        # 1) Negative multi-monitor coordinates are preserved & restored when intersecting a screen
+        app = QApplication.instance() or QApplication([])
+        cfg_neg = RigbayConfig(show_tray=False, kwin_blur=False, boot_animation=False, x=-1200, y=50, _ephemeral=True)
+        cfg_neg.clamp()
+        self.assertEqual(cfg_neg.x, -1200)
+        self.assertEqual(cfg_neg.y, 50)
+        fake_scr = MagicMock()
+        fake_scr.availableGeometry.return_value = QRect(-1920, 0, 1920, 1080)
+        with (
+            patch("rigbay.ui.main_window.is_wayland_platform", return_value=False),
+            patch("rigbay.ui.main_window.QApplication.screens", return_value=[fake_scr]),
+        ):
+            win = RigbayWindow(cfg_neg)
+            try:
+                self.assertEqual(win.x(), -1200)
+                self.assertEqual(win.y(), 50)
+            finally:
+                win._quitting = True
+                win.close()
+                app.processEvents()
+
+        # Legacy (-1, -1) config migrates to (None, None)
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "legacy_xy.json"
+            p.write_text('{"config_version": 2, "x": -1, "y": -1}', encoding="utf-8")
+            loaded = RigbayConfig.load(p)
+            self.assertIsNone(loaded.x)
+            self.assertIsNone(loaded.y)
+
+        # 2) CautionBanner dismissal keyed on alert identity (reading drift 83°C -> 84°C stays dismissed!)
+        banner = CautionBanner(get_theme("romulus-crt"))
+        banner.resize(300, 23)
+        banner.set_alerts(["GPU0 83°C"], "gpu:0", alert_keys=["gpu_temp:0"])
+        self.assertTrue(banner.isVisible())
+        QTest.mouseClick(banner, Qt.MouseButton.RightButton, pos=QPoint(10, 10))
+        self.assertFalse(banner.isVisible())
+        banner.set_alerts(["GPU0 84°C"], "gpu:0", alert_keys=["gpu_temp:0"])
+        self.assertFalse(banner.isVisible(), "Dismissed alert must stay dismissed when live value changes")
+        banner.set_alerts(["GPU0 84°C", "CPU 88°C"], "gpu:0", alert_keys=["gpu_temp:0", "cpu_temp"])
+        self.assertTrue(banner.isVisible(), "A new alert identity must re-open the caution banner")
+        banner.deleteLater()
+
+        # 3) Anchored process regexes avoid false positives & idle Steam client is not tagged GAME
+        self.assertEqual(classify_process_tag("systemd-resolved", "/usr/lib/systemd/systemd-resolved"), "")
+        self.assertEqual(classify_process_tag("mariadbd", "/usr/sbin/mariadbd"), "")
+        self.assertEqual(classify_process_tag("protonvpn-app", "/usr/bin/protonvpn-app"), "")
+        self.assertEqual(classify_process_tag("smartgit", "/opt/smartgit/bin/smartgit.sh"), "")
+        self.assertEqual(classify_process_tag("steam", "/usr/bin/steam -silent"), "")
+        self.assertEqual(classify_process_tag("steamwebhelper", "/home/u/.steam/steamwebhelper"), "")
+        self.assertEqual(classify_process_tag("resolve", "/opt/resolve/bin/resolve"), "DCC")
+        self.assertEqual(classify_process_tag("mari", "/opt/Mari7.0/bin/mari"), "DCC")
+        self.assertEqual(classify_process_tag("cs2", "/home/u/.steam/steamapps/common/Counter-Strike/cs2"), "GAME")
+        self.assertEqual(classify_process_tag("vllm", "python -m vllm.entrypoints"), "LLM")
+
+        # 4) _parse_human_size_kb handles US thousands commas and European decimal commas
+        self.assertEqual(_parse_human_size_kb("1,234.5 MB"), int(1234.5 * 1024))
+        self.assertEqual(_parse_human_size_kb("1,234 MB"), 1234 * 1024)
+        self.assertEqual(_parse_human_size_kb("412,5 MB"), int(412.5 * 1024))
+
+        # 5) Old-kernel detector ignores newer installed-but-not-yet-booted kernels
+        dpkg_sample = (
+            "Package: linux-image-6.8.0-40-generic\nStatus: install ok installed\nInstalled-Size: 15000\n\n"
+            "Package: linux-image-6.8.0-45-generic\nStatus: install ok installed\nInstalled-Size: 15000\n\n"
+            "Package: linux-image-6.12.0-10-generic\nStatus: install ok installed\nInstalled-Size: 16000\n\n"
+        )
+        old_vers, _ = detect_old_kernels_from_dpkg_status(dpkg_sample, "6.8.0-45-generic")
+        self.assertEqual(old_vers, ["6.8.0-40-generic"])
+        self.assertEqual(detect_old_kernels_from_dpkg_status(dpkg_sample, ""), ([], 0))
+
+        # 6) Relative --bg-image path is normalized to absolute
+        cfg_bg = RigbayConfig(background_image="./relative_art.png", _ephemeral=True)
+        cfg_bg.clamp()
+        self.assertTrue(os.path.isabs(cfg_bg.background_image))
+        self.assertTrue(cfg_bg.background_image.endswith("relative_art.png"))
+
 
 if __name__ == "__main__":
     unittest.main()

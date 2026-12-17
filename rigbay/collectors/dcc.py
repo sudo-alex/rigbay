@@ -16,7 +16,7 @@ import time
 
 import psutil
 
-from .gpu import DCC_PATTERNS, GAME_PATTERNS, LLM_PATTERNS, GpuMetrics
+from .gpu import GpuMetrics, classify_process_tag
 from .llm import LlmMetrics
 from .storage import _dir_size_fast
 
@@ -437,16 +437,10 @@ class ProcessDccCollector:
             if ram_gib < 0.03 and cpu_pct < 0.8 and vram_mib < 25.0:
                 continue
 
-            hay = f"{comm} {cmdline}"
             dcc_app, dcc_role = classify_dcc_app(comm, cmdline)
             tag = gpu_tag_by_pid.get(pid, "")
             if not tag:
-                if LLM_PATTERNS.search(hay):
-                    tag = "LLM"
-                elif dcc_app or DCC_PATTERNS.search(hay):
-                    tag = "DCC"
-                elif GAME_PATTERNS.search(hay):
-                    tag = "GAME"
+                tag = "DCC" if dcc_app else classify_process_tag(comm, cmdline)
 
             if tag == "GAME" and (vram_mib >= 128.0 or cpu_pct >= 6.0):
                 has_game = True

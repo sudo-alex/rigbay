@@ -20,6 +20,7 @@ All notable changes to Rigbay are documented here.
 - **Hidden-Window Menu Actions (`C5`)**: Replaced `sec.isVisible()` checks with `not sec.isHidden()` across `save_custom_view`, `toggle_expand_all`, `set_all_expanded`, `_jump_to_mount`, `_jump_to_module`, and the Modules submenu so dock-bar and tray-hidden actions never see an empty layout.
 - **Cancellable Package & Disk Workers (`C6`)**: Added cooperative `threading.Event` cancellation and `Popen` termination to `PackageCollector`, and detached long-running `QThread`s on shutdown so quitting mid-scan never aborts Qt.
 - **Hostile Config Resilience (`C7`)**: Handled `OverflowError` and non-finite floats (`1e999`, `NaN`, `inf`) in `_safe_int`/`_safe_float`, deep-validated every custom profile field in `clamp()`, and automatically backed up configs that required field-level repair.
+- **Additional Correctness Fixes (`C8`)**: Supported negative multi-monitor `x`/`y` coordinates (`None` unset sentinel), keyed `CautionBanner` dismissals on stable alert IDs, anchored GPU/DCC/LLM process regexes and excluded idle Steam clients, required all expected transparency modes to pass in `rigbay-verify`, fixed thousands-comma size parsing (`1,234.5 MB`), excluded newer unbooted kernels from old-kernel cleanup, and normalized `--bg-image` paths to absolute.
 
 ## [0.11.0] - 2026-12-16
 

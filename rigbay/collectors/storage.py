@@ -111,16 +111,25 @@ class ReclaimItem:
 
 
 _KERNEL_PKG_RE = re.compile(r"^linux-(?:image|modules|modules-extra|headers)-(\d+\.\d+\.\d+[^\s]*)$")
+_KERNEL_NUM_RE = re.compile(r"\d+")
+
+
+def _kernel_ver_tuple(ver: str) -> tuple[int, ...]:
+    """Extract numeric version tuple (e.g. '6.8.0-45-generic' -> (6, 8, 0, 45))."""
+    return tuple(int(tok) for tok in _KERNEL_NUM_RE.findall(ver)[:6])
 
 
 def detect_old_kernels_from_dpkg_status(status_text: str, running_release: str) -> tuple[list[str], int]:
     """
-    Parse /var/lib/dpkg/status for installed kernel packages older/different than running_release.
+    Parse /var/lib/dpkg/status for installed kernel packages strictly older than running_release.
     Returns (sorted_obsolete_versions, total_installed_bytes).
     """
     obsolete_versions: set[str] = set()
     total_kb = 0
     running = running_release.strip()
+    if not running:
+        return [], 0
+    running_key = _kernel_ver_tuple(running)
 
     for block in status_text.split("\n\n"):
         if not block.strip():
@@ -144,8 +153,11 @@ def detect_old_kernels_from_dpkg_status(status_text: str, running_release: str) 
         if not m:
             continue
         ver = m.group(1)
-        # Skip unsigned/dbg suffix mismatches if they match the running kernel release
-        if running and (ver == running or running.startswith(ver) or ver.startswith(running)):
+        # Skip running kernel release and any newer installed-but-not-yet-booted kernels
+        if ver == running or running.startswith(ver) or ver.startswith(running):
+            continue
+        ver_key = _kernel_ver_tuple(ver)
+        if running_key and ver_key and ver_key >= running_key:
             continue
         obsolete_versions.add(ver)
         total_kb += size_kb

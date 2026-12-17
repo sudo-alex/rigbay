@@ -1469,7 +1469,7 @@ class RigbayWindow(QWidget):
         self.resize(self._cfg.width, self._cfg.height)
         if is_wayland_platform():
             return
-        if self._cfg.x >= 0 and self._cfg.y >= 0:
+        if self._cfg.x is not None and self._cfg.y is not None:
             # Guard against unplugged monitors / changed display layouts leaving window off-screen
             from PyQt6.QtCore import QRect
             cand = QRect(self._cfg.x, self._cfg.y, self._cfg.width, min(120, self._cfg.height))
@@ -1845,7 +1845,8 @@ class RigbayWindow(QWidget):
         self._shell_cache_pm = None
 
     def set_background_image(self, path: str) -> None:
-        self._cfg.background_image = path.strip()
+        raw = path.strip()
+        self._cfg.background_image = os.path.abspath(os.path.expanduser(raw)) if raw else ""
         self._bg_img_path_loaded = ""
         self._bg_img_raw = None
         self._invalidate_shell_cache()
@@ -2093,20 +2094,27 @@ class RigbayWindow(QWidget):
         best = max(gpus, key=lambda x: x.vram_used_mib)
         return best.index
 
-    def _evaluate_cautions(self, gpus, sys_snap, sto_snap, proc_snap: ProcessDccSnapshot | None = None) -> tuple[list[str], str]:
+    def _evaluate_cautions(
+        self, gpus, sys_snap, sto_snap, proc_snap: ProcessDccSnapshot | None = None
+    ) -> tuple[list[str], str, list[str]]:
         if self._caution_override is not None:
-            return self._caution_override
+            ov_alerts, ov_target = self._caution_override
+            return ov_alerts, ov_target, [f"override:{i}" for i in range(len(ov_alerts))]
         alerts: list[str] = []
+        keys: list[str] = []
         target = ""
         for g in gpus:
             if g.temp_c is not None and g.temp_c >= self._cfg.warn_gpu_temp_c:
                 alerts.append(f"GPU{g.index} {g.temp_c:.0f}°C")
+                keys.append(f"gpu_temp:{g.index}")
                 target = target or f"gpu:{g.index}"
             if g.vram_pct >= self._cfg.warn_vram_pct:
                 alerts.append(f"GPU{g.index} VRAM {g.vram_pct:.0f}%")
+                keys.append(f"gpu_vram:{g.index}")
                 target = target or f"gpu:{g.index}"
         if sys_snap.cpu.temp_c is not None and sys_snap.cpu.temp_c >= self._cfg.warn_cpu_temp_c:
             alerts.append(f"CPU {sys_snap.cpu.temp_c:.0f}°C")
+            keys.append("cpu_temp")
             target = target or "cpu"
         eff_ram_warn = min(
             self._cfg.warn_ram_avail_gib,
@@ -2115,12 +2123,14 @@ class RigbayWindow(QWidget):
         if sys_snap.memory.available_gib < eff_ram_warn:
             dcc_tag = f"{proc_snap.active_dccs[0].app.upper()} OOM: " if (proc_snap and proc_snap.active_dccs) else ""
             alerts.append(f"{dcc_tag}RAM {sys_snap.memory.available_gib:.1f}G AVAIL")
+            keys.append("ram_low")
             target = target or "memory"
         for d in sto_snap.disks:
             if d.temp_c is not None and d.temp_c >= self._cfg.warn_nvme_temp_c:
                 alerts.append(f"{d.device.upper()} {d.temp_c:.0f}°C")
+                keys.append(f"nvme_temp:{d.device}")
                 target = target or "storage"
-        return alerts, target
+        return alerts, target, keys
 
     def _apply_telemetry(
         self,
@@ -2193,8 +2203,8 @@ class RigbayWindow(QWidget):
 
         self._peak_strip.set_summary(self._peak_tracker.summary_line())
 
-        caution_alerts, caution_target = self._evaluate_cautions(gpus, sys_snap, sto_snap, proc_snap)
-        if self._caution.set_alerts(caution_alerts, caution_target) and self._cfg.auto_fit:
+        caution_alerts, caution_target, caution_keys = self._evaluate_cautions(gpus, sys_snap, sto_snap, proc_snap)
+        if self._caution.set_alerts(caution_alerts, caution_target, alert_keys=caution_keys) and self._cfg.auto_fit:
             self.fit_height_to_content()
 
         if proc_snap is not None:

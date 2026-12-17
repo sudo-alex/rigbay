@@ -563,7 +563,11 @@ def run_verify(live: bool, out_dir: Path, opacity: float = 0.55) -> int:
     print(f"Comparison Sheet: {sheet_path}")
     print("=" * 78)
 
-    all_ok = click_collapse_ok and any(r.passed for r in results)
+    expected_results = [
+        r for r in results
+        if not (live and is_x11_live and not r.x11_compositor_active and r.mode != "off")
+    ]
+    all_ok = click_collapse_ok and bool(expected_results) and all(r.passed for r in expected_results)
     return 0 if all_ok else 2
 
 

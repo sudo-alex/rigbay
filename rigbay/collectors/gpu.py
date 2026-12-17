@@ -50,26 +50,63 @@ class GpuMetrics:
         return (self.vram_used_mib / self.vram_total_mib) * 100.0
 
 
+_WB_L = r"(?<![A-Za-z0-9_-])"
+_WB_R = r"(?:\.exe)?(?![A-Za-z0-9_-])"
+
 LLM_PATTERNS = re.compile(
-    r"(llama[-_]?server|llama[-_]?swap|llama\.cpp|vllm|ollama|kobold|exllama|"
-    r"sglang|text-generation|comfyui|tabbyapi|trellis|lmstudio|aphrodite|tgi)",
+    _WB_L
+    + r"(?:llama[-_]?server|llama[-_]?swap|llama\.cpp|vllm|ollama|kobold(?:cpp)?|exllama\d*|"
+    + r"sglang|text-generation(?:-launcher)?|comfyui|tabbyapi|trellis|lmstudio|aphrodite|tgi)"
+    + _WB_R,
     re.IGNORECASE,
 )
 
 DCC_PATTERNS = re.compile(
-    r"(nuke\d*|nukex|nukestudio|houdini(?:fx|core)?|hindie|hython|hbatch|"
-    r"karma|mantra|husk|pdg|unrealeditor|shadercompilewo|unreallightmass|"
-    r"blender|maya\.bin|mayabatch|\bkick\b|resolve|substance|mari|katana|"
-    r"natron|zbrush|cinema4d|octane|redshift)",
+    _WB_L
+    + r"(?:nuke\d*(?:\.\d+)?|nukex|nukestudio|houdini(?:fx|core)?|hindie|hython|hbatch|"
+    + r"karma|mantra|husk|pdg|unrealeditor|shadercompilewo(?:rker)?|unreallightmass|"
+    + r"blender|maya\.bin|mayabatch|maya|kick|resolve|substance(?:[_\s-]?3d)?|"
+    + r"mari(?:\d+(?:\.\d+)*)?|katana|natron|zbrush|cinema4d|octane|redshift)"
+    + _WB_R,
     re.IGNORECASE,
 )
 
 GAME_PATTERNS = re.compile(
-    r"(gamescope|proton|wine64|wineserver|steam|lutris|heroic|retroarch|"
-    r"mangohud|cyberpunk|eldenring|baldurs|hl2_linux|cs2|dota2|factorio|"
-    r"minecraft|starfield|witcher|valheim|helldivers)",
+    _WB_L
+    + r"(?:gamescope|proton|wine64(?:-preloader)?|wineserver|lutris|heroic|retroarch|"
+    + r"mangohud|cyberpunk\d*|eldenring|baldurs\w*|hl2_linux|cs2|dota2|factorio|"
+    + r"minecraft|starfield|witcher\d*|valheim|helldivers\d*)"
+    + _WB_R
+    + r"|steamapps[/\\]common[/\\]",
     re.IGNORECASE,
 )
+
+_IDLE_GAME_CLIENTS = frozenset({
+    "steam",
+    "steamwebhelper",
+    "steamservice",
+    "steamerrorreporter",
+    "steam-runtime-launcher-service",
+})
+
+
+def classify_process_tag(comm: str, cmdline: str = "") -> str:
+    """Classify a process as 'LLM', 'DCC', 'GAME', or '' without false substring matches or idle Steam."""
+    clean_comm = (comm or "").strip().lower()
+    if clean_comm.endswith(".exe"):
+        clean_comm = clean_comm[:-4]
+    hay = f"{comm} {cmdline}".strip()
+    if not hay:
+        return ""
+    if LLM_PATTERNS.search(hay):
+        return "LLM"
+    if DCC_PATTERNS.search(hay):
+        return "DCC"
+    if clean_comm in _IDLE_GAME_CLIENTS:
+        return ""
+    if GAME_PATTERNS.search(hay):
+        return "GAME"
+    return ""
 
 
 def shorten_gpu_name(name: str) -> str:
@@ -120,14 +157,7 @@ def _classify_process(pid: int) -> tuple[str, str]:
         except Exception:
             pass
 
-    haystack = f"{comm} {cmdline}"
-    tag = ""
-    if LLM_PATTERNS.search(haystack):
-        tag = "LLM"
-    elif DCC_PATTERNS.search(haystack):
-        tag = "DCC"
-    elif GAME_PATTERNS.search(haystack):
-        tag = "GAME"
+    tag = classify_process_tag(comm, cmdline)
 
     label = comm or f"pid:{pid}"
     low_lbl = label.lower()

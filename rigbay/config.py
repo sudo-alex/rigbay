@@ -34,6 +34,17 @@ def _safe_int(val: Any, default: int, lo: int, hi: int) -> int:
         return default
 
 
+def _safe_optional_int(val: Any, lo: int, hi: int) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        if isinstance(val, float) and not math.isfinite(val):
+            return None
+        return max(lo, min(hi, int(val)))
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
 def _safe_float(val: Any, default: float, lo: float, hi: float) -> float:
     try:
         if isinstance(val, bool):
@@ -181,9 +192,9 @@ class RigbayConfig:
     # Schema version for safe forward upgrades & automatic migration backups
     config_version: int = CONFIG_SCHEMA_VERSION
 
-    # Window placement & behavior
-    x: int = -1
-    y: int = -1
+    # Window placement & behavior (None = unset; supports negative multi-monitor coordinates)
+    x: int | None = None
+    y: int | None = None
     width: int = 472
     height: int = 860
     window_mode: str = "top"     # "top" | "float" | "desktop"
@@ -322,6 +333,11 @@ class RigbayConfig:
         elif raw_om in ("solid", "none", "off"):
             cfg.opacity_mode = "off"
 
+        # Migrate legacy (-1, -1) unset window coordinate sentinel to (None, None)
+        if raw.get("x") == -1 and raw.get("y") == -1:
+            cfg.x = None
+            cfg.y = None
+
         cfg.config_version = CONFIG_SCHEMA_VERSION
         cfg.clamp()
         if old_ver == CONFIG_SCHEMA_VERSION and not migrated_from_legacy_dir:
@@ -337,8 +353,8 @@ class RigbayConfig:
 
     def clamp(self) -> None:
         self.config_version = CONFIG_SCHEMA_VERSION
-        self.x = _safe_int(self.x, -1, -32768, 32768)
-        self.y = _safe_int(self.y, -1, -32768, 32768)
+        self.x = _safe_optional_int(self.x, -32768, 32768)
+        self.y = _safe_optional_int(self.y, -32768, 32768)
         self.width = _safe_int(self.width, 472, 360, 1400)
         self.height = _safe_int(self.height, 860, 180, 1600)
         self.opacity = _safe_float(self.opacity, 0.78, 0.25, 1.0)
@@ -362,7 +378,10 @@ class RigbayConfig:
             self.background_mode = "fill"
         if isinstance(self.background_image, str):
             bi = self.background_image.strip()
-            self.background_image = "" if ("\x00" in bi or "\n" in bi or "\r" in bi or len(bi) > 4096) else bi
+            if not bi or "\x00" in bi or "\n" in bi or "\r" in bi or len(bi) > 4096:
+                self.background_image = ""
+            else:
+                self.background_image = os.path.abspath(os.path.expanduser(bi))
         else:
             self.background_image = ""
         self.background_darkness = _safe_float(self.background_darkness, 0.78, 0.35, 0.95)

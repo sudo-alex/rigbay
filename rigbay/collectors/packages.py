@@ -39,11 +39,26 @@ _SIZE_RE = re.compile(r"([\d.,]+)\s*([KMGT]?i?B)", re.IGNORECASE)
 
 
 def _parse_human_size_kb(raw: str) -> int:
-    """Convert Flatpak size strings like '412.5 MB' or '1.2 GB' into KiB."""
+    """Convert Flatpak size strings like '412.5 MB', '1,234.5 MB', or '1,2 GB' into KiB."""
     m = _SIZE_RE.search(raw.replace("\xa0", " "))
     if not m:
         return 0
-    val = float(m.group(1).replace(",", "."))
+    num_s = m.group(1)
+    if "," in num_s and "." in num_s:
+        # US thousands separator + decimal dot (e.g. "1,234.5")
+        num_s = num_s.replace(",", "")
+    elif "," in num_s:
+        parts = num_s.split(",")
+        if len(parts) > 2 or (len(parts) == 2 and len(parts[1]) == 3):
+            # Thousands separators (e.g. "1,234" or "1,234,567")
+            num_s = num_s.replace(",", "")
+        else:
+            # European decimal comma (e.g. "412,5")
+            num_s = num_s.replace(",", ".")
+    try:
+        val = float(num_s)
+    except ValueError:
+        return 0
     unit = m.group(2).upper()
     if unit.startswith("T"):
         return int(val * 1024 * 1024 * 1024)
