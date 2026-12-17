@@ -29,6 +29,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from ..platform_os import IS_WINDOWS
 from ..theme import DESIGNS, ThemePalette, UIDesignSpec, hex_rgba, is_light_palette, mono_css_stack, pick_mono_font_family
 
 
@@ -724,6 +725,11 @@ class HelpOverlay(QFrame):
         self._hdr.setFont(mono_font(8, bold=True))
         lay.addWidget(self._hdr)
 
+        win_tip = (
+            "\n  WIN TEMPS     RMB → Display & Speed → Setup LibreHardwareMonitor"
+            if IS_WINDOWS
+            else ""
+        )
         self._body = QLabel(
             "  / or Ctrl+K   Fuzzy Command Palette\n"
             "  D             Cycle 8 UI Designs (Romulus, NERV, LCARS, E-Ink…)\n"
@@ -737,6 +743,7 @@ class HelpOverlay(QFrame):
             "  HOVER SCOPE   Scrub historical CRT crosshair & timestamps\n"
             "  DCC / LLM     Right-click LLM strip for Web UI / API key;\n"
             "                Disk Breakdown → RECLAIM for Nuke/Houdini/DDC cache"
+            + win_tip
         )
         self._body.setFont(mono_font(8))
         lay.addWidget(self._body)
@@ -749,7 +756,7 @@ class HelpOverlay(QFrame):
         par = self.parentWidget()
         if par is not None:
             w = max(330, par.width() - 28)
-            self.setGeometry(14, 42, w, 232)
+            self.setGeometry(14, 42, w, 248 if IS_WINDOWS else 232)
         self.raise_()
         self.setVisible(True)
 

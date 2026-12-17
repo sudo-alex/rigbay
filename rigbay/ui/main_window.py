@@ -58,6 +58,7 @@ from ..platform_os import (
     IS_LINUX,
     IS_MACOS,
     IS_WINDOWS,
+    open_url,
     set_windows_click_through,
     set_windows_dwm_blur,
 )
@@ -104,6 +105,8 @@ from .widgets import (
     TerminalSection,
     mono_font,
 )
+
+LHM_RELEASES_URL = "https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/releases"
 
 
 class _CrtBootOverlay(QWidget):
@@ -827,6 +830,25 @@ class RigbayWindow(QWidget):
             self._llm_col.configure(self._cfg.llm_endpoint, self._cfg.llm_api_key)
             self._cfg.save()
 
+    def show_windows_lhm_setup(self) -> None:
+        """Show quick 3-step setup guide for optional Windows CPU/board/NVMe temps & fans via LibreHardwareMonitor."""
+        box = QMessageBox(self)
+        box.setWindowTitle("Windows Temps & Fans Setup (LibreHardwareMonitor)")
+        box.setIcon(QMessageBox.Icon.Information)
+        box.setText("Unlock CPU, motherboard, NVMe temperatures, and fan RPMs on Windows:")
+        box.setInformativeText(
+            "1. Download & extract LibreHardwareMonitor from GitHub Releases\n"
+            "2. Run LibreHardwareMonitor and enable:\n"
+            "   Options → Remote Web Server → Run  (default port 8085)\n"
+            "3. Rigbay auto-detects http://127.0.0.1:8085/data.json — no extra setup needed.\n\n"
+            f"Download: {LHM_RELEASES_URL}"
+        )
+        btn_open = box.addButton("Open LibreHardwareMonitor Releases", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton(QMessageBox.StandardButton.Close)
+        box.exec()
+        if box.clickedButton() is btn_open:
+            open_url(LHM_RELEASES_URL)
+
     # ---------------- Session Benchmark Peak-Hold Strip (P) ----------------
 
     def set_cpu_view(self, mode: str) -> None:
@@ -984,6 +1006,14 @@ class RigbayWindow(QWidget):
                 ("act:help", "Show Keybindings & DCC/LLM Help (?)", "help shortcuts keys"),
             ]
         )
+        if IS_WINDOWS:
+            cmds.append(
+                (
+                    "act:win_lhm",
+                    "Windows Temps & Fans Setup (LibreHardwareMonitor)…",
+                    "windows temp fan librehardwaremonitor lhm sensor setup download",
+                )
+            )
         self._cmd_palette.set_commands(cmds)
 
     def open_command_palette(self) -> None:
@@ -1055,6 +1085,8 @@ class RigbayWindow(QWidget):
             self.set_background_preset(cid.split(":", 1)[1])
         elif cid == "act:llm_key":
             self.set_llm_api_key_prompt()
+        elif cid == "act:win_lhm":
+            self.show_windows_lhm_setup()
         elif cid == "act:help":
             self.toggle_help_overlay()
 
@@ -3002,6 +3034,8 @@ class RigbayWindow(QWidget):
         smenu.addAction(act_peaks)
         smenu.addAction("Copy Session Peak Report (Markdown)", self.copy_peak_report)
         smenu.addAction("Set Local LLM API Key…", self.set_llm_api_key_prompt)
+        if IS_WINDOWS:
+            smenu.addAction("Setup Windows Temps & Fans (LibreHardwareMonitor)…", self.show_windows_lhm_setup)
 
         menu.addSeparator()
         menu.addAction("Command Palette (/ or Ctrl+K)", self.open_command_palette)

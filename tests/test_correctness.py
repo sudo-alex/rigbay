@@ -403,6 +403,48 @@ class TestPhase2Correctness(unittest.TestCase):
         self.assertTrue(os.path.isabs(cfg_bg.background_image))
         self.assertTrue(cfg_bg.background_image.endswith("relative_art.png"))
 
+    def test_windows_lhm_setup_menu_and_releases_link(self) -> None:
+        """Windows menu & command palette expose LibreHardwareMonitor setup link; hidden on Linux."""
+        from unittest.mock import MagicMock, patch
+        from rigbay.ui.main_window import LHM_RELEASES_URL
+
+        app = QApplication.instance() or QApplication([])
+        cfg = RigbayConfig(show_tray=False, kwin_blur=False, boot_animation=False, _ephemeral=True)
+        win = RigbayWindow(cfg)
+        try:
+            with patch("rigbay.ui.main_window.IS_WINDOWS", True):
+                menu_w = win._build_context_menu(include_show_hide=False)
+                smenu = next(a.menu() for a in menu_w.actions() if a.menu() and "Display & Speed" in a.text())
+                labels = [a.text() for a in smenu.actions()]
+                self.assertTrue(any("LibreHardwareMonitor" in lbl for lbl in labels))
+                menu_w.deleteLater()
+
+                win._refresh_command_palette()
+                cmd_ids = [cid for cid, _lbl, _kw in win._cmd_palette._commands]
+                self.assertIn("act:win_lhm", cmd_ids)
+
+                fake_btn = MagicMock()
+                fake_box = MagicMock()
+                fake_box.addButton.side_effect = [fake_btn, MagicMock()]
+                fake_box.clickedButton.return_value = fake_btn
+                with (
+                    patch("rigbay.ui.main_window.QMessageBox", return_value=fake_box),
+                    patch("rigbay.ui.main_window.open_url") as open_mock,
+                ):
+                    win.show_windows_lhm_setup()
+                    open_mock.assert_called_once_with(LHM_RELEASES_URL)
+
+            with patch("rigbay.ui.main_window.IS_WINDOWS", False):
+                menu_l = win._build_context_menu(include_show_hide=False)
+                smenu_l = next(a.menu() for a in menu_l.actions() if a.menu() and "Display & Speed" in a.text())
+                labels_l = [a.text() for a in smenu_l.actions()]
+                self.assertFalse(any("LibreHardwareMonitor" in lbl for lbl in labels_l))
+                menu_l.deleteLater()
+        finally:
+            win._quitting = True
+            win.close()
+            app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()

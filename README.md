@@ -76,7 +76,7 @@ rigbay --cpu-view heat              # 2D core heatmap (htop | heat | eq)
 ## Platform Notes
 
 - **Linux (Wayland / X11)**: Native glass works out of the box on Wayland. On KDE Wayland, add a KWin Window Rule matching class `rigbay` to force Always-on-Top and remember window position.
-- **Windows**: Runs without admin rights. For CPU/motherboard/NVMe temps and fans, enable [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor)'s built-in web server (`127.0.0.1:8085`) and Rigbay picks it up automatically.
+- **Windows**: Runs without admin rights. For CPU, motherboard, NVMe temps and fan RPMs, download [LibreHardwareMonitor (Releases)](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/releases), open **Options → Remote Web Server → Run** (default port `8085`), and Rigbay detects it automatically (also accessible inside Rigbay via **RMB → Display & Speed → Setup Windows Temps & Fans**).
 - **macOS**: Native Quartz transparency and zero-sudo Apple Silicon / Metal GPU telemetry.
 
 ---
