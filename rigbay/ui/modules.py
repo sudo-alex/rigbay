@@ -1418,6 +1418,40 @@ class TopProcessesDccModuleBody(QWidget):
 # ==============================================================================
 
 
+_DETACHED_WORKERS: list[QThread] = []
+
+
+def _retire_qthread(worker: QThread | None, wait_ms: int = 800) -> None:
+    """Cancel and wait on a QThread; if still running, detach from parent so Qt never aborts on widget destroy."""
+    if worker is None:
+        return
+    for sig_name in ("finished_entries", "loaded"):
+        sig = getattr(worker, sig_name, None)
+        if sig is not None:
+            try:
+                sig.disconnect()
+            except (TypeError, RuntimeError):
+                pass
+    cancel_fn = getattr(worker, "cancel", None)
+    if callable(cancel_fn):
+        cancel_fn()
+    if worker.isRunning():
+        worker.wait(wait_ms)
+    if worker.isRunning():
+        worker.setParent(None)
+        if worker not in _DETACHED_WORKERS:
+            _DETACHED_WORKERS.append(worker)
+
+        def _cleanup(w: QThread = worker) -> None:
+            if w in _DETACHED_WORKERS:
+                _DETACHED_WORKERS.remove(w)
+            w.deleteLater()
+
+        worker.finished.connect(_cleanup)
+        if not worker.isRunning():
+            _cleanup()
+
+
 class _ScanWorker(QThread):
     finished_entries = pyqtSignal(str, list)
 
@@ -1686,9 +1720,9 @@ class DiskBreakdownModuleBody(QWidget):
             self.show_hotspots()
 
     def _start(self, mode: str, path: str = "") -> None:
-        if self._worker is not None and self._worker.isRunning():
-            self._worker.cancel()
-            self._worker.wait(400)
+        if self._worker is not None:
+            _retire_qthread(self._worker, wait_ms=400)
+            self._worker = None
         self._has_scanned = True
         self.summary_changed.emit("SCANNING…")
         w = _ScanWorker(mode, path, self)
@@ -1803,9 +1837,9 @@ class DiskBreakdownModuleBody(QWidget):
         self._list_lay.addStretch(1)
 
     def shutdown(self) -> None:
-        if self._worker is not None and self._worker.isRunning():
-            self._worker.cancel()
-            self._worker.wait(800)
+        if self._worker is not None:
+            _retire_qthread(self._worker, wait_ms=800)
+            self._worker = None
 
     def apply_design_and_theme(self, design: UIDesignSpec, palette: ThemePalette) -> None:
         self._palette = palette
@@ -1828,8 +1862,17 @@ class DiskBreakdownModuleBody(QWidget):
 class _PkgWorker(QThread):
     loaded = pyqtSignal(object)
 
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.cancel_event = threading.Event()
+
+    def cancel(self) -> None:
+        self.cancel_event.set()
+
     def run(self) -> None:
-        self.loaded.emit(PackageCollector.collect_all())
+        inv = PackageCollector.collect_all(cancel=self.cancel_event)
+        if not self.cancel_event.is_set():
+            self.loaded.emit(inv)
 
 
 class _PkgModel(QAbstractTableModel):
@@ -2061,8 +2104,9 @@ class PackagesModuleBody(QWidget):
         self._model.set_rows(rows)
 
     def shutdown(self) -> None:
-        if self._worker is not None and self._worker.isRunning():
-            self._worker.wait(800)
+        if self._worker is not None:
+            _retire_qthread(self._worker, wait_ms=800)
+            self._worker = None
 
     def apply_theme(self, palette: ThemePalette) -> None:
         self._palette = palette

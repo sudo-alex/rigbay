@@ -12,6 +12,10 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
+import time
+
+from ..platform_os import NO_WINDOW_FLAGS
 
 
 @dataclass
@@ -52,45 +56,84 @@ def _parse_human_size_kb(raw: str) -> int:
     return max(1, int(val / 1024))
 
 
+def _run_cmd_cancellable(
+    args: list[str],
+    timeout: float,
+    cancel: threading.Event | None = None,
+) -> tuple[int, str]:
+    """Run a command with cooperative cancellation so app shutdown never hangs on slow package managers."""
+    if cancel is not None and cancel.is_set():
+        return -1, ""
+    kwargs: dict = {
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.DEVNULL,
+        "text": True,
+    }
+    if NO_WINDOW_FLAGS:
+        kwargs["creationflags"] = NO_WINDOW_FLAGS
+    try:
+        proc = subprocess.Popen(args, **kwargs)
+    except OSError:
+        return -1, ""
+    deadline = time.monotonic() + max(0.2, float(timeout))
+    try:
+        while True:
+            if cancel is not None and cancel.is_set():
+                proc.terminate()
+                try:
+                    proc.wait(timeout=0.2)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=0.2)
+                return -1, ""
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=0.2)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=0.2)
+                return -1, ""
+            try:
+                out, _ = proc.communicate(timeout=min(0.08, rem))
+                return int(proc.returncode or 0), out or ""
+            except subprocess.TimeoutExpired:
+                continue
+    except OSError:
+        return -1, ""
+    finally:
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+
+
 class PackageCollector:
     """Gathers installed packages from APT, Flatpak, Python, and Cargo."""
 
     @staticmethod
-    def _collect_apt() -> tuple[list[PackageEntry], set[str]]:
+    def _collect_apt(cancel: threading.Event | None = None) -> tuple[list[PackageEntry], set[str]]:
         manual: set[str] = set()
-        try:
-            proc_m = subprocess.run(
-                ["apt-mark", "showmanual"],
-                capture_output=True,
-                text=True,
-                timeout=8,
-                check=False,
-            )
-            if proc_m.returncode == 0:
-                manual = {ln.strip() for ln in proc_m.stdout.splitlines() if ln.strip()}
-        except (OSError, subprocess.TimeoutExpired):
-            pass
+        rc_m, out_m = _run_cmd_cancellable(["apt-mark", "showmanual"], timeout=8, cancel=cancel)
+        if rc_m == 0:
+            manual = {ln.strip() for ln in out_m.splitlines() if ln.strip()}
 
         entries: list[PackageEntry] = []
-        try:
-            proc = subprocess.run(
-                [
-                    "dpkg-query",
-                    "-W",
-                    "-f=${db:Status-Abbrev}\t${Package}\t${Architecture}\t${Version}\t${Installed-Size}\t${Section}\t${binary:Summary}\n",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=12,
-                check=False,
-            )
-        except (OSError, subprocess.TimeoutExpired):
+        rc, out = _run_cmd_cancellable(
+            [
+                "dpkg-query",
+                "-W",
+                "-f=${db:Status-Abbrev}\t${Package}\t${Architecture}\t${Version}\t${Installed-Size}\t${Section}\t${binary:Summary}\n",
+            ],
+            timeout=12,
+            cancel=cancel,
+        )
+        if rc != 0:
             return entries, manual
 
-        if proc.returncode != 0:
-            return entries, manual
-
-        for line in proc.stdout.splitlines():
+        for line in out.splitlines():
             parts = line.split("\t")
             if len(parts) < 7:
                 continue
@@ -116,22 +159,17 @@ class PackageCollector:
         return entries, manual
 
     @staticmethod
-    def _collect_flatpak() -> list[PackageEntry]:
+    def _collect_flatpak(cancel: threading.Event | None = None) -> list[PackageEntry]:
         entries: list[PackageEntry] = []
-        try:
-            proc = subprocess.run(
-                ["flatpak", "list", "--app", "--columns=name,application,version,size,origin"],
-                capture_output=True,
-                text=True,
-                timeout=8,
-                check=False,
-            )
-        except (OSError, subprocess.TimeoutExpired):
-            return entries
-        if proc.returncode != 0:
+        rc, out = _run_cmd_cancellable(
+            ["flatpak", "list", "--app", "--columns=name,application,version,size,origin"],
+            timeout=8,
+            cancel=cancel,
+        )
+        if rc != 0:
             return entries
 
-        for line in proc.stdout.splitlines():
+        for line in out.splitlines():
             parts = line.split("\t")
             if len(parts) < 2:
                 continue
@@ -240,24 +278,15 @@ class PackageCollector:
         return entries
 
     @staticmethod
-    def _collect_snap() -> list[PackageEntry]:
+    def _collect_snap(cancel: threading.Event | None = None) -> list[PackageEntry]:
         """Collect installed Snap packages (Ubuntu 24.04 / 26.04 LTS)."""
         entries: list[PackageEntry] = []
         if not shutil.which("snap"):
             return entries
-        try:
-            proc = subprocess.run(
-                ["snap", "list"],
-                capture_output=True,
-                text=True,
-                timeout=6,
-                check=False,
-            )
-        except (OSError, subprocess.TimeoutExpired):
+        rc, out = _run_cmd_cancellable(["snap", "list"], timeout=6, cancel=cancel)
+        if rc != 0:
             return entries
-        if proc.returncode != 0:
-            return entries
-        for line in proc.stdout.splitlines()[1:]:
+        for line in out.splitlines()[1:]:
             cols = line.split()
             if len(cols) < 4:
                 continue
@@ -276,24 +305,19 @@ class PackageCollector:
         return entries
 
     @staticmethod
-    def _collect_rpm() -> list[PackageEntry]:
+    def _collect_rpm(cancel: threading.Event | None = None) -> list[PackageEntry]:
         """Collect installed RPM packages (Fedora KDE / openSUSE)."""
         entries: list[PackageEntry] = []
         if not shutil.which("rpm"):
             return entries
-        try:
-            proc = subprocess.run(
-                ["rpm", "-qa", "--qf", "%{NAME}\t%{VERSION}-%{RELEASE}\t%{SIZE}\t%{GROUP}\t%{SUMMARY}\n"],
-                capture_output=True,
-                text=True,
-                timeout=10,
-                check=False,
-            )
-        except (OSError, subprocess.TimeoutExpired):
+        rc, out = _run_cmd_cancellable(
+            ["rpm", "-qa", "--qf", "%{NAME}\t%{VERSION}-%{RELEASE}\t%{SIZE}\t%{GROUP}\t%{SUMMARY}\n"],
+            timeout=10,
+            cancel=cancel,
+        )
+        if rc != 0:
             return entries
-        if proc.returncode != 0:
-            return entries
-        for line in proc.stdout.splitlines():
+        for line in out.splitlines():
             parts = line.split("\t")
             if len(parts) < 5:
                 continue
@@ -312,24 +336,15 @@ class PackageCollector:
         return entries
 
     @staticmethod
-    def _collect_pacman() -> list[PackageEntry]:
+    def _collect_pacman(cancel: threading.Event | None = None) -> list[PackageEntry]:
         """Collect explicitly installed Pacman packages (Arch / CachyOS / SteamOS)."""
         entries: list[PackageEntry] = []
         if not shutil.which("pacman"):
             return entries
-        try:
-            proc = subprocess.run(
-                ["pacman", "-Qe"],
-                capture_output=True,
-                text=True,
-                timeout=8,
-                check=False,
-            )
-        except (OSError, subprocess.TimeoutExpired):
+        rc, out = _run_cmd_cancellable(["pacman", "-Qe"], timeout=8, cancel=cancel)
+        if rc != 0:
             return entries
-        if proc.returncode != 0:
-            return entries
-        for line in proc.stdout.splitlines():
+        for line in out.splitlines():
             cols = line.split()
             if len(cols) >= 2:
                 entries.append(
@@ -446,25 +461,22 @@ class PackageCollector:
         return entries
 
     @staticmethod
-    def _collect_homebrew() -> list[PackageEntry]:
+    def _collect_homebrew(cancel: threading.Event | None = None) -> list[PackageEntry]:
         """Collect Homebrew formulae & casks on macOS/Linuxbrew."""
         entries: list[PackageEntry] = []
         if not shutil.which("brew"):
             return entries
         for extra_flag, kind in (([], "formula"), (["--cask"], "cask")):
-            try:
-                proc = subprocess.run(
-                    ["brew", "list", "--versions", *extra_flag],
-                    capture_output=True,
-                    text=True,
-                    timeout=10,
-                    check=False,
-                )
-            except (OSError, subprocess.TimeoutExpired):
+            if cancel is not None and cancel.is_set():
+                return entries
+            rc, out = _run_cmd_cancellable(
+                ["brew", "list", "--versions", *extra_flag],
+                timeout=10,
+                cancel=cancel,
+            )
+            if rc != 0:
                 continue
-            if proc.returncode != 0:
-                continue
-            for line in proc.stdout.splitlines():
+            for line in out.splitlines():
                 cols = line.split()
                 if len(cols) >= 1:
                     entries.append(
@@ -524,12 +536,18 @@ class PackageCollector:
         return entries
 
     @classmethod
-    def collect_all(cls) -> PackageInventory:
+    def collect_all(cls, cancel: threading.Event | None = None) -> PackageInventory:
+        def _cancelled() -> bool:
+            return cancel is not None and cancel.is_set()
+
+        if _cancelled():
+            return PackageInventory()
+
         if sys.platform == "win32":
             win_entries = cls._collect_windows_apps()
-            scoop_entries = cls._collect_scoop()
-            pip_entries = cls._collect_pip()
-            cargo_entries = cls._collect_cargo()
+            scoop_entries = [] if _cancelled() else cls._collect_scoop()
+            pip_entries = [] if _cancelled() else cls._collect_pip()
+            cargo_entries = [] if _cancelled() else cls._collect_cargo()
             all_entries = win_entries + scoop_entries + pip_entries + cargo_entries
             all_entries.sort(key=lambda e: (-e.size_kb, e.name.lower()))
             counts = {
@@ -547,10 +565,10 @@ class PackageCollector:
             return PackageInventory(entries=all_entries, counts=counts, total_size_kb=sizes)
 
         if sys.platform == "darwin":
-            brew_entries = cls._collect_homebrew()
-            app_entries = cls._collect_macos_apps()
-            pip_entries = cls._collect_pip()
-            cargo_entries = cls._collect_cargo()
+            brew_entries = cls._collect_homebrew(cancel=cancel)
+            app_entries = [] if _cancelled() else cls._collect_macos_apps()
+            pip_entries = [] if _cancelled() else cls._collect_pip()
+            cargo_entries = [] if _cancelled() else cls._collect_cargo()
             all_entries = brew_entries + app_entries + pip_entries + cargo_entries
             all_entries.sort(key=lambda e: (-e.size_kb, e.name.lower()))
             counts = {
@@ -567,14 +585,14 @@ class PackageCollector:
             }
             return PackageInventory(entries=all_entries, counts=counts, total_size_kb=sizes)
 
-        # Linux paths (100% unchanged)
-        apt_entries, _ = cls._collect_apt()
-        snap_entries = cls._collect_snap()
-        flatpak_entries = cls._collect_flatpak()
-        rpm_entries = cls._collect_rpm() if not apt_entries else []
-        pacman_entries = cls._collect_pacman() if not apt_entries else []
-        pip_entries = cls._collect_pip()
-        cargo_entries = cls._collect_cargo()
+        # Linux paths (with cooperative cancellation between managers)
+        apt_entries, _ = cls._collect_apt(cancel=cancel)
+        snap_entries = [] if _cancelled() else cls._collect_snap(cancel=cancel)
+        flatpak_entries = [] if _cancelled() else cls._collect_flatpak(cancel=cancel)
+        rpm_entries = [] if (_cancelled() or apt_entries) else cls._collect_rpm(cancel=cancel)
+        pacman_entries = [] if (_cancelled() or apt_entries) else cls._collect_pacman(cancel=cancel)
+        pip_entries = [] if _cancelled() else cls._collect_pip()
+        cargo_entries = [] if _cancelled() else cls._collect_cargo()
 
         all_entries = (
             apt_entries

@@ -201,6 +201,63 @@ class TestPhase2Correctness(unittest.TestCase):
             win.close()
             app.processEvents()
 
+    def test_c6_cancellable_pkg_and_scan_workers_safe_shutdown(self) -> None:
+        """PackageCollector supports cooperative cancellation and shutting down live QThreads detaches safely without abort."""
+        import threading
+        import time
+        from unittest.mock import patch
+        from PyQt6.QtCore import QThread
+        from rigbay.collectors.packages import PackageCollector, PackageInventory
+        from rigbay.theme import get_theme
+        from rigbay.ui.modules import _DETACHED_WORKERS, PackagesModuleBody, _retire_qthread
+
+        # 1) Pre-cancelled PackageCollector returns immediately with empty inventory
+        ev = threading.Event()
+        ev.set()
+        inv = PackageCollector.collect_all(cancel=ev)
+        self.assertEqual(inv.entries, [])
+
+        # 2) PackagesModuleBody.shutdown cancels a slow _PkgWorker cleanly
+        app = QApplication.instance() or QApplication([])
+        pal = get_theme("romulus-crt")
+        body = PackagesModuleBody(pal, sources=["pip"])
+        started = threading.Event()
+
+        def _slow_collect(cancel=None):
+            started.set()
+            for _ in range(50):
+                if cancel is not None and cancel.is_set():
+                    return PackageInventory()
+                time.sleep(0.02)
+            return PackageInventory()
+
+        with patch.object(PackageCollector, "collect_all", side_effect=_slow_collect):
+            body.reload_packages()
+            self.assertTrue(started.wait(timeout=1.5))
+            t0 = time.monotonic()
+            body.shutdown()
+            self.assertLess(time.monotonic() - t0, 1.0)
+            self.assertIsNone(body._worker)
+
+        # 3) Stubborn QThread that outlives wait_ms is detached from parent (no QThread destroy abort!)
+        release = threading.Event()
+
+        class _StubbornThread(QThread):
+            def run(self) -> None:
+                release.wait(timeout=1.5)
+
+        t = _StubbornThread(body)
+        t.start()
+        _retire_qthread(t, wait_ms=20)
+        self.assertIsNone(t.parent())
+        self.assertIn(t, _DETACHED_WORKERS)
+        release.set()
+        t.wait(1500)
+        app.processEvents()
+        self.assertNotIn(t, _DETACHED_WORKERS)
+        body.deleteLater()
+        app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()

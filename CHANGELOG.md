@@ -18,6 +18,7 @@ All notable changes to Rigbay are documented here.
 - **Ephemeral Auto-Profiles & Complete Baseline Restore (`C3`)**: Automatic workload profiles now apply without saving temporary settings to disk, restore window flags/opacity/mode buttons cleanly on IDLE, and restore the user's baseline before saving if Rigbay quits mid-workload.
 - **Truncated Disk Scan Lower-Bound Markers (`C4`)**: `_dir_size_fast()` now returns `(size_bytes, truncated)` and marks capped directory/reclaim/DCC totals with `≥` in Disk Space Breakdown so partial scans are never presented as exact.
 - **Hidden-Window Menu Actions (`C5`)**: Replaced `sec.isVisible()` checks with `not sec.isHidden()` across `save_custom_view`, `toggle_expand_all`, `set_all_expanded`, `_jump_to_mount`, `_jump_to_module`, and the Modules submenu so dock-bar and tray-hidden actions never see an empty layout.
+- **Cancellable Package & Disk Workers (`C6`)**: Added cooperative `threading.Event` cancellation and `Popen` termination to `PackageCollector`, and detached long-running `QThread`s on shutdown so quitting mid-scan never aborts Qt.
 
 ## [0.11.0] - 2026-12-16
 
