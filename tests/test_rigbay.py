@@ -1157,7 +1157,7 @@ class TestHeadlessModularUI(unittest.TestCase):
 
             # 1) Execute EVERY non-modal Command Palette command cleanly!
             win._refresh_command_palette()
-            modal_skip = {"act:llm_key", "act:bg_choose"}
+            modal_skip = {"act:llm_key", "act:bg_choose", "act:win_lhm"}
             executed = 0
             for cid, _title, _kw in list(win._cmd_palette._commands):
                 if cid in modal_skip:
