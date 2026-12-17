@@ -213,6 +213,69 @@ class TestPhase1Security(unittest.TestCase):
             win.close()
             app.processEvents()
 
+    def test_s4_single_instance_ipc_socket_private_path_and_stale_recovery(self) -> None:
+        """POSIX single-instance socket uses private 0700 dir (not shared /tmp), enforces <=100B, and recovers stale files."""
+        from pathlib import Path
+        import stat
+        import sys
+        import tempfile
+        from PyQt6.QtNetwork import QLocalServer
+        from PyQt6.QtWidgets import QApplication
+        from rigbay.__main__ import _resolve_ipc_server_name
+
+        if sys.platform == "win32":
+            name = _resolve_ipc_server_name()
+            self.assertTrue(name.startswith("rigbay-ipc-"))
+            return
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            good_rt = root / "rt"
+            good_rt.mkdir(mode=0o700)
+            os.chmod(good_rt, 0o700)
+            cfg_home = root / "cfg"
+            cfg_home.mkdir(mode=0o700)
+
+            # 1) Valid 0700 XDG_RUNTIME_DIR is preferred
+            with patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(good_rt), "XDG_CONFIG_HOME": str(cfg_home)}, clear=False):
+                sock = _resolve_ipc_server_name()
+            self.assertTrue(os.path.isabs(sock))
+            self.assertTrue(sock.startswith(str(good_rt)))
+            self.assertEqual(stat.S_IMODE(Path(sock).parent.stat().st_mode), 0o700)
+            self.assertLessEqual(len(sock.encode("utf-8")), 100)
+
+            # 2) World-readable XDG_RUNTIME_DIR is rejected -> falls back to 0700 config_dir()
+            bad_rt = root / "bad_rt"
+            bad_rt.mkdir(mode=0o755)
+            os.chmod(bad_rt, 0o755)
+            with patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(bad_rt), "XDG_CONFIG_HOME": str(cfg_home)}, clear=False):
+                sock_fb = _resolve_ipc_server_name()
+            self.assertTrue(sock_fb.startswith(str(cfg_home / "rigbay")))
+            self.assertEqual(stat.S_IMODE(Path(sock_fb).parent.stat().st_mode), 0o700)
+
+            # 3) Overly long runtime/config paths (>100 bytes) fall back safely within sun_path cap
+            long_seg = "a" * 90
+            long_rt = root / long_seg / "rt"
+            long_rt.mkdir(parents=True, mode=0o700)
+            os.chmod(long_rt, 0o700)
+            with patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(long_rt), "XDG_CONFIG_HOME": str(long_rt)}, clear=False):
+                sock_short = _resolve_ipc_server_name()
+            self.assertLessEqual(len(sock_short.encode("utf-8")), 100)
+            self.assertEqual(stat.S_IMODE(Path(sock_short).parent.stat().st_mode), 0o700)
+
+            # 4) Stale socket file is cleaned up via removeServer and listen() succeeds
+            _ = QApplication.instance() or QApplication([])
+            stale = Path(sock)
+            stale.write_text("stale", encoding="utf-8")
+            QLocalServer.removeServer(sock)
+            srv = QLocalServer()
+            srv.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
+            try:
+                self.assertTrue(srv.listen(sock))
+            finally:
+                srv.close()
+                QLocalServer.removeServer(sock)
+
 
 if __name__ == "__main__":
     unittest.main()

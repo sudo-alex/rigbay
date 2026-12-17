@@ -6,12 +6,14 @@ import argparse
 import os
 from pathlib import Path
 import signal
+import stat
 import sys
+import tempfile
 
 from . import __version__
-from .config import RigbayConfig
+from .config import RigbayConfig, config_dir
 from .desktop import bundled_icon_path, install_desktop_integration, uninstall_desktop_integration
-from .platform_os import current_user_tag
+from .platform_os import IS_WINDOWS, current_user_tag
 from .theme import DESIGN_ORDER, PALETTE_ORDER, THEME_ALIASES
 
 
@@ -59,6 +61,64 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--autostart", action="store_true", help="With --install-desktop, also enable login autostart")
     p.add_argument("--uninstall-desktop", action="store_true", help="Remove user app launcher / shortcut and autostart entry")
     return p.parse_args(argv)
+
+
+def _is_private_user_dir(path: Path) -> bool:
+    """Return True if path is an existing non-symlink directory owned by current uid with no group/other perms."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode):
+        return False
+    if hasattr(os, "getuid") and st.st_uid != os.getuid():
+        return False
+    return (stat.S_IMODE(st.st_mode) & 0o077) == 0
+
+
+def _ensure_private_subdir(path: Path) -> bool:
+    """Create or verify a private 0700 user-owned directory (never following symlinks)."""
+    try:
+        if not os.path.lexists(path):
+            path.mkdir(parents=True, mode=0o700, exist_ok=True)
+            os.chmod(path, 0o700)
+        elif not _is_private_user_dir(path):
+            st = os.lstat(path)
+            if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode):
+                return False
+            if hasattr(os, "getuid") and st.st_uid != os.getuid():
+                return False
+            os.chmod(path, 0o700)
+        return _is_private_user_dir(path)
+    except OSError:
+        return False
+
+
+def _resolve_ipc_server_name() -> str:
+    """Resolve a per-user IPC server name (named pipe on Windows, private absolute AF_UNIX socket on POSIX)."""
+    user_tag = current_user_tag()
+    if IS_WINDOWS:
+        return f"rigbay-ipc-{user_tag}"
+
+    candidates: list[Path] = []
+    xdg_rt = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    if xdg_rt:
+        rt_path = Path(xdg_rt)
+        if _is_private_user_dir(rt_path):
+            candidates.append(rt_path / "rigbay")
+
+    candidates.append(config_dir())
+    candidates.append(Path(tempfile.gettempdir()) / f"rigbay-{user_tag}")
+
+    for base in candidates:
+        sock = base / "ipc.sock"
+        # macOS sockaddr_un.sun_path limit is 104 bytes (Linux 108); stay safely <= 100 bytes
+        if len(str(sock).encode("utf-8")) > 100:
+            continue
+        if _ensure_private_subdir(base):
+            return str(sock)
+
+    return f"rigbay-ipc-{user_tag}"
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -148,7 +208,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             from PyQt6.QtNetwork import QLocalServer, QLocalSocket
 
-            sock_name = f"rigbay-ipc-{current_user_tag()}"
+            sock_name = _resolve_ipc_server_name()
             probe = QLocalSocket()
             probe.connectToServer(sock_name)
             if probe.waitForConnected(150):
@@ -157,6 +217,7 @@ def main(argv: list[str] | None = None) -> int:
                 probe.waitForBytesWritten(150)
                 probe.disconnectFromServer()
                 return 0
+            probe.abort()
             QLocalServer.removeServer(sock_name)
             ipc_server = QLocalServer(app)
             ipc_server.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
