@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import sys
 import time
@@ -412,15 +413,37 @@ class RigbayConfig:
             return
         target = path or config_path()
         data = {k: v for k, v in asdict(self).items() if not k.startswith("_")}
+        payload = json.dumps(data, indent=2) + "\n"
+        tmp: Path | None = None
         try:
+            parent_existed = target.parent.exists()
             target.parent.mkdir(parents=True, exist_ok=True)
-            tmp = target.with_name(f"{target.name}.{os.getpid()}.tmp")
-            tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-            if not sys.platform == "win32":
+            if sys.platform != "win32" and not parent_existed:
                 try:
-                    os.chmod(tmp, 0o600 if self.llm_api_key else 0o644)
+                    os.chmod(target.parent, 0o700)
                 except OSError:
                     pass
+            tmp = target.with_name(f".{target.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp")
+            if sys.platform == "win32":
+                tmp.write_text(payload, encoding="utf-8")
+            else:
+                fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                        fh.write(payload)
+                except BaseException:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                    raise
             tmp.replace(target)
+            tmp = None
         except OSError:
             pass
+        finally:
+            if tmp is not None:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass

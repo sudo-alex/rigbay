@@ -153,6 +153,66 @@ class TestPhase1Security(unittest.TestCase):
                     self.assertNotIn(str(legit.resolve()), safe_glob_dirs(root, "nuke*"))
                     self.assertIsNone(safe_rm_command(legit))
 
+    def test_s3_config_0600_atomic_create_0700_dir_and_password_key_prompt(self) -> None:
+        """Config dir is created 0700, saves stay 0600 (never 0644), and API key dialog uses Password mode with empty prefill."""
+        from pathlib import Path
+        import stat
+        import sys
+        import tempfile
+        from PyQt6.QtWidgets import QApplication, QLineEdit
+        from rigbay.config import RigbayConfig
+        from rigbay.ui.main_window import RigbayWindow
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg_dir = Path(td) / "new_rigbay_dir"
+            cfg_file = cfg_dir / "config.json"
+
+            # Save without secret -> still 0600, newly created dir is 0700
+            cfg = RigbayConfig(llm_api_key="", _ephemeral=True)
+            cfg.save(cfg_file)
+            if sys.platform != "win32":
+                self.assertEqual(stat.S_IMODE(cfg_dir.stat().st_mode), 0o700)
+                self.assertEqual(stat.S_IMODE(cfg_file.stat().st_mode), 0o600)
+
+            # Save with secret -> still 0600
+            cfg.llm_api_key = "sk-top-secret"
+            cfg.save(cfg_file)
+            if sys.platform != "win32":
+                self.assertEqual(stat.S_IMODE(cfg_file.stat().st_mode), 0o600)
+
+        # Password echo mode + empty initial text on API key dialog
+        app = QApplication.instance() or QApplication([])
+        wcfg = RigbayConfig(
+            show_tray=False,
+            kwin_blur=False,
+            boot_animation=False,
+            llm_endpoint="http://127.0.0.1:8000",
+            llm_api_key="existing-secret-key",
+            _ephemeral=True,
+        )
+        win = RigbayWindow(wcfg)
+        try:
+            calls: list[tuple[tuple, dict]] = []
+
+            def _fake_get_text(*args, **kwargs):
+                calls.append((args, kwargs))
+                if len(calls) == 1:
+                    return ("http://127.0.0.1:8000", True)
+                return ("new-secret", True)
+
+            with patch("rigbay.ui.main_window.QInputDialog.getText", side_effect=_fake_get_text):
+                win.set_llm_api_key_prompt()
+
+            self.assertEqual(len(calls), 2)
+            key_kwargs = calls[1][1]
+            self.assertEqual(key_kwargs.get("echo"), QLineEdit.EchoMode.Password)
+            self.assertEqual(key_kwargs.get("text"), "")
+            self.assertEqual(win._cfg.llm_api_key, "new-secret")
+        finally:
+            win._quitting = True
+            win.close()
+            app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()

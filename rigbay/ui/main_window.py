@@ -804,7 +804,8 @@ class RigbayWindow(QWidget):
             self,
             "Local LLM API Key",
             f"Bearer API key for {ep_clean} (blank = clear key):",
-            text=self._cfg.llm_api_key,
+            echo=QLineEdit.EchoMode.Password,
+            text="",
         )
         if ok:
             self._cfg.llm_endpoint = ep_clean

@@ -7,6 +7,7 @@ All notable changes to Rigbay are documented here.
 ### Security
 - **Origin-Scoped LLM API Keys (`S1`)**: `LlmCollector` now sends `Authorization: Bearer` only when scheme, host, and port exactly match the user's explicitly configured endpoint; dropped generic `LLM_API_KEY` env fallback (keeping `RIGBAY_LLM_API_KEY`), synchronized endpoint/key access under lock, and updated the UI prompt to bind an explicit endpoint alongside the key.
 - **Allow-Listed Cleanup Commands & Safe Cache Globbing (`S2`)**: Switched `safe_rm_command()` from a deny-list to an allow-list of known cache/temp roots and shared `safe_glob_dirs()` across DCC and storage reclaim scanners to skip symlinks/junctions, foreign-owned `/tmp` entries, and root escapes.
+- **Private Atomic Config Writes & Masked Key Prompt (`S3`)**: Created config temp files directly at `0600` (`O_EXCL`) with randomized names (never widening to `0644`), set newly created config directories to `0700`, and switched the LLM API key prompt to password echo mode without pre-filling the stored key.
 
 ## [0.11.0] - 2026-12-16
 

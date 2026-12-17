@@ -1046,13 +1046,13 @@ class TestHeadlessModularUI(unittest.TestCase):
             self.assertEqual(downgraded.design, "nerv")
             self.assertEqual(downgraded.auto_profile_game, "GAMING HUD")
 
-            # 6) Valid hex accent_override is preserved; non-secret save uses 0644 on POSIX
+            # 6) Valid hex accent_override is preserved; saves stay 0600 on POSIX
             valid_p = root / "valid_accent.json"
             cfg_ok = RigbayConfig(accent_override="#00ffaa", llm_api_key="", _ephemeral=True)
             cfg_ok.save(valid_p)
             self.assertEqual(RigbayConfig.load(valid_p).accent_override, "#00ffaa")
             if sys.platform != "win32":
-                self.assertEqual(stat.S_IMODE(valid_p.stat().st_mode), 0o644)
+                self.assertEqual(stat.S_IMODE(valid_p.stat().st_mode), 0o600)
 
     def test_v010_security_guards_ssrf_url_pid_reuse_desktop_ipv6(self) -> None:
         from unittest.mock import MagicMock, patch
