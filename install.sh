@@ -12,10 +12,13 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LAUNCHER_SRC="${SCRIPT_DIR}/bin/rigbay"
 ICON_SRC="${SCRIPT_DIR}/rigbay/assets/rigbay.svg"
 
+XDG_DATA_HOME_EFF="${XDG_DATA_HOME:-${HOME}/.local/share}"
+XDG_CONFIG_HOME_EFF="${XDG_CONFIG_HOME:-${HOME}/.config}"
+
 BIN_DIR="${HOME}/.local/bin"
-APP_DIR="${HOME}/.local/share/applications"
-ICON_DIR="${HOME}/.local/share/icons/hicolor/scalable/apps"
-AUTOSTART_DIR="${HOME}/.config/autostart"
+APP_DIR="${XDG_DATA_HOME_EFF}/applications"
+ICON_DIR="${XDG_DATA_HOME_EFF}/icons/hicolor/scalable/apps"
+AUTOSTART_DIR="${XDG_CONFIG_HOME_EFF}/autostart"
 
 BIN_DST="${BIN_DIR}/rigbay"
 ICON_DST="${ICON_DIR}/rigbay.svg"
@@ -64,14 +67,29 @@ check_deps() {
     fi
 }
 
+quote_desktop_arg() {
+    local arg="$1"
+    if [[ "$arg" =~ [[:space:]\"\'\\\$\`\&\|\;\(\)\<\>\~\*\?\#] ]]; then
+        arg="${arg//\\/\\\\}"
+        arg="${arg//\"/\\\"}"
+        arg="${arg//\$/\\\$}"
+        arg="${arg//\`/\\\`}"
+        printf '"%s"' "$arg"
+    else
+        printf '%s' "$arg"
+    fi
+}
+
 desktop_content() {
+    local exec_quoted
+    exec_quoted="$(quote_desktop_arg "${BIN_DST}")"
     cat <<EOF
 [Desktop Entry]
 Type=Application
 Name=Rigbay
 GenericName=System Resource HUD
 Comment=Conky-light multi-design GPU, CPU, thermal, IOPS, LLM & DCC HUD
-Exec=${BIN_DST}
+Exec=${exec_quoted}
 Icon=rigbay
 Terminal=false
 Categories=System;Monitor;Utility;

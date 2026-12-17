@@ -529,7 +529,8 @@ class LlmCollector:
             u = explicit_ep
             if not u.startswith(("http://", "https://")):
                 u = f"http://{u}"
-            add(u, u.replace("http://", "").replace("https://", ""), "", "")
+            lbl = u if u.startswith("https://") else u.removeprefix("http://")
+            add(u, lbl, "", "")
 
         # Prefer direct vLLM / llama.cpp process ports first (no gateway auth needed!)
         for port, eng, mhint in self._discovered_ports:

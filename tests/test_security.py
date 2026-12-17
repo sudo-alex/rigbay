@@ -298,6 +298,58 @@ class TestPhase1Security(unittest.TestCase):
                 if m:
                     self.assertRegex(ln, sha_re, f"{wf.name} action not pinned to 40-char SHA: {ln.strip()}")
 
+    def test_s6_https_endpoint_scheme_preserved_and_install_sh_xdg_quoting(self) -> None:
+        """Explicit https:// LLM endpoint keeps https:// (never downgraded to http://) and install.sh quotes Exec= + honors XDG."""
+        from pathlib import Path
+        import subprocess
+        import sys
+        import tempfile
+
+        # 1) Explicit https:// endpoint stays https:// in LlmMetrics.endpoint
+        col = LlmCollector(endpoint="https://llm.internal:8443", auto_start=False)
+
+        def _fake_get(url: str, timeout: float = 0.35) -> tuple[int, str]:
+            if url == "https://llm.internal:8443/metrics":
+                return 200, "vllm:generation_tokens_total 100\n"
+            return 0, ""
+
+        with patch.object(col, "_http_get", side_effect=_fake_get), patch(
+            "rigbay.collectors.llm._discover_llm_ports_from_proc", return_value=[]
+        ):
+            snap = col.probe_once()
+        self.assertTrue(snap.active)
+        self.assertTrue(snap.endpoint.startswith("https://"), f"Expected https:// preserved, got {snap.endpoint!r}")
+
+        # 2) install.sh honours XDG_DATA_HOME / XDG_CONFIG_HOME and quotes Exec= when HOME has spaces
+        if sys.platform != "win32":
+            repo = Path(__file__).resolve().parent.parent
+            inst = repo / "install.sh"
+            self.assertEqual(subprocess.run(["bash", "-n", str(inst)], check=False).returncode, 0)
+            with tempfile.TemporaryDirectory() as td:
+                fake_home = Path(td) / "My User Home"
+                fake_home.mkdir()
+                xdg_data = Path(td) / "xdg data"
+                xdg_cfg = Path(td) / "xdg cfg"
+                env = dict(os.environ)
+                env["HOME"] = str(fake_home)
+                env["XDG_DATA_HOME"] = str(xdg_data)
+                env["XDG_CONFIG_HOME"] = str(xdg_cfg)
+                res = subprocess.run(
+                    ["bash", str(inst), "--autostart"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                desktop = xdg_data / "applications" / "rigbay.desktop"
+                autostart = xdg_cfg / "autostart" / "rigbay.desktop"
+                self.assertTrue(desktop.exists())
+                self.assertTrue(autostart.exists())
+                content = desktop.read_text(encoding="utf-8")
+                expected_exec = f'Exec="{fake_home}/.local/bin/rigbay"'
+                self.assertIn(expected_exec, content)
+
 
 if __name__ == "__main__":
     unittest.main()
