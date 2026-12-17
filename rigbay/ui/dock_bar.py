@@ -163,6 +163,7 @@ class EdgeDockBar(QWidget):
     design_cycle_requested = pyqtSignal()
     context_menu_requested = pyqtSignal(QPoint)
     close_requested = pyqtSignal()
+    visibility_changed = pyqtSignal(bool)
     drag_finished = pyqtSignal()
 
     def __init__(
@@ -441,6 +442,14 @@ class EdgeDockBar(QWidget):
             event.accept()
         else:
             super().mouseMoveEvent(event)
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        self.visibility_changed.emit(True)
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        super().hideEvent(event)
+        self.visibility_changed.emit(False)
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
         if self._drag_offset is not None:

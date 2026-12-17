@@ -109,6 +109,56 @@ class TestPhase3Performance(unittest.TestCase):
         finally:
             reader.stop()
 
+    def test_p3_hidden_main_and_dock_bar_throttle_polling_and_stop_animations(self) -> None:
+        """Hiding both HUD and Edge Dock Bar stops 30 FPS animations and slows polling; showing restores full speed."""
+        from PyQt6.QtWidgets import QApplication
+        from rigbay.config import RigbayConfig
+        from rigbay.ui.main_window import RigbayWindow
+
+        app = QApplication.instance() or QApplication([])
+        cfg = RigbayConfig(
+            show_tray=False,
+            kwin_blur=False,
+            boot_animation=False,
+            animations=True,
+            refresh_ms=1000,
+            _ephemeral=True,
+        )
+        win = RigbayWindow(cfg)
+        try:
+            win.show()
+            app.processEvents()
+            self.assertTrue(win._anim_timer.isActive())
+            self.assertEqual(win._timer.interval(), 1000)
+
+            # Hide main window -> animations stop and timer slows to >= 5s
+            win.hide()
+            app.processEvents()
+            self.assertFalse(win._anim_timer.isActive())
+            self.assertGreaterEqual(win._timer.interval(), 5000)
+
+            # Enter Dock Bar mode -> animations resume at normal poll rate; then hiding Dock Bar stops them again
+            win.set_dock_mode(True)
+            app.processEvents()
+            self.assertTrue(win.dock_bar.isVisible())
+            self.assertTrue(win._anim_timer.isActive())
+            self.assertEqual(win._timer.interval(), 1000)
+
+            win.dock_bar.hide()
+            app.processEvents()
+            self.assertFalse(win._anim_timer.isActive(), "Hiding Edge Dock Bar must stop 30 FPS anim timer")
+            self.assertGreaterEqual(win._timer.interval(), 5000)
+
+            # Show main window again -> full speed restored
+            win.set_dock_mode(False)
+            app.processEvents()
+            self.assertTrue(win._anim_timer.isActive())
+            self.assertEqual(win._timer.interval(), 1000)
+        finally:
+            win._quitting = True
+            win.close()
+            app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -271,6 +271,9 @@ class LlmCollector:
     def close(self) -> None:
         self.stop()
 
+    def set_poll_interval(self, interval_s: float) -> None:
+        self._poll_interval = max(0.5, float(interval_s))
+
     def configure(self, endpoint: str = "", api_key: str = "") -> None:
         with self._lock:
             self._explicit_endpoint = _normalize_explicit_endpoint(endpoint)

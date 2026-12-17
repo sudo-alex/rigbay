@@ -233,6 +233,8 @@ class RigbayWindow(QWidget):
         self._ghost_mode = False
         self._quitting = False
         self._workers_shutdown = False
+        self._was_ever_shown = False
+        self._is_hidden_throttled = False
         self._tray: QSystemTrayIcon | None = None
         self._tray_menu: QMenu | None = None
         self._tray_retry_count = 0
@@ -433,6 +435,7 @@ class RigbayWindow(QWidget):
         self._dock_bar.design_cycle_requested.connect(self.cycle_design)
         self._dock_bar.context_menu_requested.connect(self._show_popup_menu)
         self._dock_bar.close_requested.connect(self._on_close_button)
+        self._dock_bar.visibility_changed.connect(lambda _v: self._sync_hidden_state())
 
         # CRT Power-on Boot Sequence Overlay + Inline Fuzzy Command Palette (/) + Help Overlay (?)
         self._boot_overlay = _CrtBootOverlay(self._palette, self)
@@ -1702,17 +1705,44 @@ class RigbayWindow(QWidget):
         self._dock_bar.step_animation(dt, elapsed)
         self.update()
 
-    def hideEvent(self, event) -> None:  # noqa: N802
-        if not self._dock_bar.isVisible():
+    def _sync_hidden_state(self) -> None:
+        """Stop animations and slow polling when neither main HUD nor Edge Dock Bar is visible."""
+        if self._quitting:
+            return
+        any_vis = self.isVisible() or self._dock_bar.isVisible()
+        if any_vis:
+            was_throttled = self._is_hidden_throttled
+            self._was_ever_shown = True
+            self._is_hidden_throttled = False
+            self._timer.setInterval(self._cfg.refresh_ms)
+            if not self._timer.isActive():
+                self._timer.start(self._cfg.refresh_ms)
+            self._proc_col.set_poll_interval(2.0)
+            self._gpu_col.set_bg_interval(2.0)
+            self._llm_col.set_poll_interval(1.5)
+            if self._cfg.animations and not self._anim_timer.isActive():
+                self._last_anim_ts = time.monotonic()
+                self._anim_timer.start()
+            if was_throttled:
+                QTimer.singleShot(0, self.tick)
+        else:
+            self._is_hidden_throttled = True
             self._anim_timer.stop()
+            hidden_ms = max(self._cfg.refresh_ms, 6000)
+            if self._timer.isActive():
+                self._timer.setInterval(hidden_ms)
+            self._proc_col.set_poll_interval(6.0)
+            self._gpu_col.set_bg_interval(6.0)
+            self._llm_col.set_poll_interval(6.0)
+
+    def hideEvent(self, event) -> None:  # noqa: N802
         super().hideEvent(event)
+        self._sync_hidden_state()
 
     def showEvent(self, event) -> None:  # noqa: N802
         self._last_anim_ts = time.monotonic()
-        if not self._timer.isActive():
-            self._timer.start(self._cfg.refresh_ms)
-        if self._cfg.animations and not self._anim_timer.isActive():
-            self._anim_timer.start()
+        super().showEvent(event)
+        self._sync_hidden_state()
         # Trigger subtle 380ms CRT power-on beam sequence once on initial launch for CRT designs
         if (
             not self._boot_played
@@ -1727,7 +1757,6 @@ class RigbayWindow(QWidget):
             self._boot_played = True
         QTimer.singleShot(60, self._probe_x11_state)
         QTimer.singleShot(280, self._probe_x11_state)
-        super().showEvent(event)
 
     # ---------------- Actions ----------------
 
@@ -2142,70 +2171,73 @@ class RigbayWindow(QWidget):
         proc_snap: ProcessDccSnapshot | None = None,
         animate: bool = True,
     ) -> None:
-        self._host_meta.setText(
-            f"HOST: {sys_snap.hostname.upper()} · AUTO[{self._profile.summary_tag}] · {_format_uptime(sys_snap.uptime_s)}"
-        )
-
-        self._live_tok_s = llm_snap.tok_per_s if (llm_snap is not None and llm_snap.active) else 0.0
-        peak_t = max(
-            [g.temp_c for g in gpus if g.temp_c is not None]
-            + ([sys_snap.cpu.temp_c] if sys_snap.cpu.temp_c is not None else [0.0])
-        )
-        self._thermal_aura = max(0.0, min(1.0, (peak_t - 76.0) / 12.0))
-
-        tot_pwr = sum(g.power_w or 0.0 for g in gpus)
-        tot_lim = sum(g.power_limit_w or 0.0 for g in gpus)
-        tot_vram_u = sum(g.vram_used_mib for g in gpus) / 1024.0
-        tot_vram_t = sum(g.vram_total_mib for g in gpus) / 1024.0
-        self._hero.update_summary(
-            tot_pwr, tot_lim, tot_vram_u, tot_vram_t,
-            sys_snap.cpu.util_total_pct, sys_snap.cpu.temp_c, animate=animate,
-            ram_used_gib=sys_snap.memory.used_app_gib,
-            ram_tot_gib=sys_snap.memory.total_gib,
-        )
-
         llm_gpu_idx = self._pick_llm_gpu_index(gpus, llm_snap)
-        for g in gpus:
-            body = self._gpu_bodies.get(g.index)
-            sec = self._sections.get(f"gpu:{g.index}")
-            if body is not None and sec is not None:
-                g_llm = llm_snap if g.index == llm_gpu_idx else None
-                summary, alert = body.update_gpu(g, llm=g_llm, animate=animate)
-                sec.set_summary(summary, alert)
+        update_main_widgets = (not self._was_ever_shown) or self.isVisible()
+        if update_main_widgets:
+            self._host_meta.setText(
+                f"HOST: {sys_snap.hostname.upper()} · AUTO[{self._profile.summary_tag}] · {_format_uptime(sys_snap.uptime_s)}"
+            )
 
-        if self._cpu_body is not None and "cpu" in self._sections:
-            summary, alert = self._cpu_body.update_cpu(sys_snap, animate=animate)
-            self._sections["cpu"].set_summary(summary, alert)
+            self._live_tok_s = llm_snap.tok_per_s if (llm_snap is not None and llm_snap.active) else 0.0
+            peak_t = max(
+                [g.temp_c for g in gpus if g.temp_c is not None]
+                + ([sys_snap.cpu.temp_c] if sys_snap.cpu.temp_c is not None else [0.0])
+            )
+            self._thermal_aura = max(0.0, min(1.0, (peak_t - 76.0) / 12.0))
 
-        if self._thermals_body is not None and "thermals" in self._sections:
-            summary, alert = self._thermals_body.update_thermals(sys_snap)
-            self._sections["thermals"].set_summary(summary, alert)
+            tot_pwr = sum(g.power_w or 0.0 for g in gpus)
+            tot_lim = sum(g.power_limit_w or 0.0 for g in gpus)
+            tot_vram_u = sum(g.vram_used_mib for g in gpus) / 1024.0
+            tot_vram_t = sum(g.vram_total_mib for g in gpus) / 1024.0
+            self._hero.update_summary(
+                tot_pwr, tot_lim, tot_vram_u, tot_vram_t,
+                sys_snap.cpu.util_total_pct, sys_snap.cpu.temp_c, animate=animate,
+                ram_used_gib=sys_snap.memory.used_app_gib,
+                ram_tot_gib=sys_snap.memory.total_gib,
+            )
 
-        if self._memory_body is not None and "memory" in self._sections:
-            summary, alert = self._memory_body.update_memory(sys_snap, animate=animate)
-            self._sections["memory"].set_summary(summary, alert)
+            for g in gpus:
+                body = self._gpu_bodies.get(g.index)
+                sec = self._sections.get(f"gpu:{g.index}")
+                if body is not None and sec is not None:
+                    g_llm = llm_snap if g.index == llm_gpu_idx else None
+                    summary, alert = body.update_gpu(g, llm=g_llm, animate=animate)
+                    sec.set_summary(summary, alert)
 
-        if self._battery_body is not None and "battery" in self._sections:
-            summary, alert = self._battery_body.update_battery(animate=animate)
-            self._sections["battery"].set_summary(summary, alert)
+            if self._cpu_body is not None and "cpu" in self._sections:
+                summary, alert = self._cpu_body.update_cpu(sys_snap, animate=animate)
+                self._sections["cpu"].set_summary(summary, alert)
 
-        if self._storage_body is not None and "storage" in self._sections:
-            summary, alert = self._storage_body.update_storage(sto_snap, animate=animate)
-            self._sections["storage"].set_summary(summary, alert)
+            if self._thermals_body is not None and "thermals" in self._sections:
+                summary, alert = self._thermals_body.update_thermals(sys_snap)
+                self._sections["thermals"].set_summary(summary, alert)
 
-        if self._network_body is not None and net_snap is not None and "network" in self._sections:
-            summary, alert = self._network_body.update_network(net_snap, animate=animate)
-            self._sections["network"].set_summary(summary, alert)
+            if self._memory_body is not None and "memory" in self._sections:
+                summary, alert = self._memory_body.update_memory(sys_snap, animate=animate)
+                self._sections["memory"].set_summary(summary, alert)
 
-        if self._processes_body is not None and proc_snap is not None and "processes" in self._sections:
-            summary, alert = self._processes_body.update_processes(proc_snap, animate=animate)
-            self._sections["processes"].set_summary(summary, alert)
+            if self._battery_body is not None and "battery" in self._sections:
+                summary, alert = self._battery_body.update_battery(animate=animate)
+                self._sections["battery"].set_summary(summary, alert)
 
-        self._peak_strip.set_summary(self._peak_tracker.summary_line())
+            if self._storage_body is not None and "storage" in self._sections:
+                summary, alert = self._storage_body.update_storage(sto_snap, animate=animate)
+                self._sections["storage"].set_summary(summary, alert)
+
+            if self._network_body is not None and net_snap is not None and "network" in self._sections:
+                summary, alert = self._network_body.update_network(net_snap, animate=animate)
+                self._sections["network"].set_summary(summary, alert)
+
+            if self._processes_body is not None and proc_snap is not None and "processes" in self._sections:
+                summary, alert = self._processes_body.update_processes(proc_snap, animate=animate)
+                self._sections["processes"].set_summary(summary, alert)
+
+            self._peak_strip.set_summary(self._peak_tracker.summary_line())
 
         caution_alerts, caution_target, caution_keys = self._evaluate_cautions(gpus, sys_snap, sto_snap, proc_snap)
-        if self._caution.set_alerts(caution_alerts, caution_target, alert_keys=caution_keys) and self._cfg.auto_fit:
-            self.fit_height_to_content()
+        if update_main_widgets:
+            if self._caution.set_alerts(caution_alerts, caution_target, alert_keys=caution_keys) and self._cfg.auto_fit:
+                self.fit_height_to_content()
 
         if proc_snap is not None:
             self._handle_auto_profile(proc_snap.workload_mode)
