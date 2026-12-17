@@ -777,14 +777,39 @@ class RigbayWindow(QWidget):
             self._scroll.ensureWidgetVisible(sec, 0, 12)
 
     def set_llm_api_key_prompt(self) -> None:
+        detected_ep = ""
+        if self._last_sample is not None and self._last_sample[4] is not None and self._last_sample[4].endpoint:
+            raw_ep = self._last_sample[4].endpoint.strip()
+            detected_ep = raw_ep if raw_ep.startswith(("http://", "https://")) else f"http://{raw_ep}"
+        default_ep = self._cfg.llm_endpoint or detected_ep or "http://127.0.0.1:8080"
+        ep, ep_ok = QInputDialog.getText(
+            self,
+            "Local LLM Endpoint",
+            "Explicit endpoint URL to authorize (scheme://host:port; blank = no auth):",
+            text=default_ep,
+        )
+        if not ep_ok:
+            return
+        ep_clean = ep.strip().rstrip("/")
+        if ep_clean and "://" not in ep_clean:
+            ep_clean = f"http://{ep_clean}"
+        if not ep_clean:
+            self._cfg.llm_endpoint = ""
+            self._cfg.llm_api_key = ""
+            self._cfg.clamp()
+            self._llm_col.configure(self._cfg.llm_endpoint, self._cfg.llm_api_key)
+            self._cfg.save()
+            return
         key, ok = QInputDialog.getText(
             self,
             "Local LLM API Key",
-            "Bearer API key for local llama-swap / vLLM (blank = none):",
+            f"Bearer API key for {ep_clean} (blank = clear key):",
             text=self._cfg.llm_api_key,
         )
         if ok:
+            self._cfg.llm_endpoint = ep_clean
             self._cfg.llm_api_key = key.strip()
+            self._cfg.clamp()
             self._llm_col.configure(self._cfg.llm_endpoint, self._cfg.llm_api_key)
             self._cfg.save()
 

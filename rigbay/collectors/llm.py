@@ -184,6 +184,40 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def _normalize_explicit_endpoint(raw: str) -> str:
+    """Normalize an explicit http/https endpoint URL, returning '' for invalid schemes."""
+    s = (raw or "").strip().rstrip("/")
+    if not s:
+        return ""
+    if "://" not in s:
+        s = f"http://{s}"
+    parsed = urllib.parse.urlparse(s)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+        return ""
+    try:
+        _ = parsed.port
+    except ValueError:
+        return ""
+    return s
+
+
+def _origin_tuple(url: str) -> tuple[str, str, int] | None:
+    """Return normalized (scheme, hostname, effective_port) for http/https URLs."""
+    try:
+        parsed = urllib.parse.urlparse(url)
+    except ValueError:
+        return None
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https") or not parsed.hostname:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    eff_port = port if port is not None else (443 if scheme == "https" else 80)
+    return (scheme, parsed.hostname.lower(), eff_port)
+
+
 class LlmCollector:
     """
     Background non-blocking local LLM metrics collector.
@@ -198,8 +232,8 @@ class LlmCollector:
         poll_interval_s: float = 1.5,
         auto_start: bool = True,
     ) -> None:
-        self._explicit_endpoint = endpoint.strip().rstrip("/")
-        self._api_key = (api_key or os.environ.get("RIGBAY_LLM_API_KEY", "") or os.environ.get("LLM_API_KEY", "")).strip()
+        self._explicit_endpoint = _normalize_explicit_endpoint(endpoint)
+        self._api_key = (api_key or os.environ.get("RIGBAY_LLM_API_KEY", "")).strip()
         self._poll_interval = max(0.5, float(poll_interval_s))
         self._lock = threading.Lock()
         self._latest = LlmMetrics()
@@ -239,29 +273,35 @@ class LlmCollector:
 
     def configure(self, endpoint: str = "", api_key: str = "") -> None:
         with self._lock:
-            self._explicit_endpoint = endpoint.strip().rstrip("/")
-            self._api_key = (api_key or os.environ.get("RIGBAY_LLM_API_KEY", "") or os.environ.get("LLM_API_KEY", "")).strip()
+            self._explicit_endpoint = _normalize_explicit_endpoint(endpoint)
+            self._api_key = (api_key or os.environ.get("RIGBAY_LLM_API_KEY", "")).strip()
 
     def sample(self) -> LlmMetrics:
         with self._lock:
             return LlmMetrics(**self._latest.__dict__)
 
     def _http_get(self, url: str, timeout: float = 0.35) -> tuple[int, str]:
-        parsed_u = urllib.parse.urlparse(url)
-        if parsed_u.scheme not in ("http", "https") or not parsed_u.hostname:
+        target_origin = _origin_tuple(url)
+        if target_origin is None:
             return 0, ""
         headers = {"Accept": "text/plain, application/json"}
-        # Only attach Bearer API key to loopback or the user's explicit endpoint host
-        explicit_host = urllib.parse.urlparse(self._explicit_endpoint).hostname if self._explicit_endpoint else None
-        if self._api_key and (parsed_u.hostname in ("127.0.0.1", "localhost", "::1") or parsed_u.hostname == explicit_host):
-            headers["Authorization"] = f"Bearer {self._api_key}"
+        with self._lock:
+            explicit_ep = self._explicit_endpoint
+            api_key = self._api_key
+        # Send Bearer key ONLY when scheme, host, and port exactly match the user's explicit endpoint
+        if api_key and explicit_ep:
+            explicit_origin = _origin_tuple(explicit_ep)
+            if explicit_origin is not None and target_origin == explicit_origin:
+                headers["Authorization"] = f"Bearer {api_key}"
         req = urllib.request.Request(url, headers=headers, method="GET")
         try:
             with self._opener.open(req, timeout=timeout) as resp:
                 body = resp.read(262_144).decode("utf-8", errors="ignore")
                 return int(getattr(resp, "status", 200)), body
         except urllib.error.HTTPError as exc:
-            return int(exc.code), ""
+            code = int(exc.code)
+            exc.close()
+            return code, ""
         except Exception:
             return 0, ""
 
@@ -483,8 +523,10 @@ class LlmCollector:
                 seen_urls.add(url)
                 candidates.append((url, label, hint, mhint))
 
-        if self._explicit_endpoint:
-            u = self._explicit_endpoint
+        with self._lock:
+            explicit_ep = self._explicit_endpoint
+        if explicit_ep:
+            u = explicit_ep
             if not u.startswith(("http://", "https://")):
                 u = f"http://{u}"
             add(u, u.replace("http://", "").replace("https://", ""), "", "")

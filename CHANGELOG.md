@@ -2,6 +2,11 @@
 
 All notable changes to Rigbay are documented here.
 
+## [0.12.0] - Unreleased
+
+### Security
+- **Origin-Scoped LLM API Keys (`S1`)**: `LlmCollector` now sends `Authorization: Bearer` only when scheme, host, and port exactly match the user's explicitly configured endpoint; dropped generic `LLM_API_KEY` env fallback (keeping `RIGBAY_LLM_API_KEY`), synchronized endpoint/key access under lock, and updated the UI prompt to bind an explicit endpoint alongside the key.
+
 ## [0.11.0] - 2026-12-16
 
 ### Cross-Platform Support (Linux Primary · Windows Tier-1 · macOS Tier-2)
