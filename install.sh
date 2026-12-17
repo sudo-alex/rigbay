@@ -68,7 +68,7 @@ check_deps() {
 }
 
 quote_desktop_arg() {
-    local arg="$1"
+    local arg="${1//%/%%}"
     if [[ "$arg" =~ [[:space:]\"\'\\\$\`\&\|\;\(\)\<\>\~\*\?\#] ]]; then
         arg="${arg//\\/\\\\}"
         arg="${arg//\"/\\\"}"
@@ -95,6 +95,7 @@ Terminal=false
 Categories=System;Monitor;Utility;
 Keywords=monitor;gpu;nvidia;amd;conky;hud;temps;iops;llm;dcc;htop;wayland;
 StartupNotify=false
+StartupWMClass=rigbay
 EOF
 }
 

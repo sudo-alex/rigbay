@@ -117,16 +117,25 @@ class TestPhase1Security(unittest.TestCase):
             legit = root / "nuke-u1000"
             legit.mkdir()
             planted = root / "nuke-evil"
+            nested_target = victim / "subcache"
+            nested_target.mkdir()
+            symlink_created = False
             if hasattr(os, "symlink"):
-                os.symlink(victim, planted)
+                try:
+                    os.symlink(victim, planted)
+                    symlink_created = True
+                except OSError:
+                    symlink_created = False
 
             # 1) safe_glob_dirs skips planted symlinks and keeps genuine subdirectories inside root
             hits = safe_glob_dirs(root, "nuke*")
             self.assertEqual([Path(h).name for h in hits], ["nuke-u1000"])
 
-            # 2) safe_rm_command rejects planted symlinks directly
-            if hasattr(os, "symlink"):
+            # 2) safe_rm_command rejects planted symlinks directly, with trailing slash, and as intermediate parent
+            if symlink_created:
                 self.assertIsNone(safe_rm_command(planted))
+                self.assertIsNone(safe_rm_command(f"{planted}{os.sep}"))
+                self.assertIsNone(safe_rm_command(planted / "subcache"))
 
             # 3) safe_rm_command rejects arbitrary non-cache directories (allow-list enforcement)
             self.assertIsNone(safe_rm_command(Path.home() / "Documents" / "projects"))

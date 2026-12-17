@@ -108,10 +108,22 @@ _UNSAFE_RM_TARGETS = frozenset({
 })
 
 
+def _strip_trailing_sep(path: str | Path) -> str:
+    """Strip trailing path separators without stripping filesystem root ('/' or 'C:\\')."""
+    s = str(path)
+    if sys.platform == "win32":
+        stripped = s.rstrip("\\/")
+        if len(stripped) == 2 and stripped[1] == ":":
+            return stripped + "\\"
+        return stripped or s
+    stripped = s.rstrip("/")
+    return stripped or ("/" if s.startswith("/") else s)
+
+
 def _is_link_or_reparse(path: str | Path) -> bool:
     """Return True if path is a symlink or Windows NTFS junction/reparse point."""
     try:
-        lst = os.lstat(path)
+        lst = os.lstat(_strip_trailing_sep(path))
     except OSError:
         return False
     if stat.S_ISLNK(lst.st_mode):
@@ -125,9 +137,29 @@ def _is_owned_by_current_user(path: str | Path) -> bool:
     if not hasattr(os, "getuid"):
         return True
     try:
-        return os.lstat(path).st_uid == os.getuid()
+        return os.lstat(_strip_trailing_sep(path)).st_uid == os.getuid()
     except OSError:
         return False
+
+
+def _has_intermediate_link_under_root(raw_path: str | Path, allowed_roots: list[Path]) -> bool:
+    """Reject symlinks/junctions anywhere from an allow-listed root down to the target."""
+    p = Path(_strip_trailing_sep(os.path.abspath(str(raw_path))))
+    cur = p
+    for _ in range(64):
+        if _is_link_or_reparse(cur):
+            return True
+        try:
+            cur_real = Path(os.path.realpath(str(cur)))
+        except OSError:
+            return True
+        if any(cur_real == r for r in allowed_roots):
+            return False
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    return False
 
 
 def _allowed_cache_roots() -> list[Path]:
@@ -214,7 +246,7 @@ def safe_rm_command(
     raw_in = str(path)
     if any(ch in raw_in for ch in ("\x00", "\n", "\r")):
         return None
-    raw = os.path.expanduser(raw_in).strip()
+    raw = _strip_trailing_sep(os.path.expanduser(raw_in).strip())
     if not raw:
         return None
     if os.path.lexists(raw):
@@ -225,6 +257,8 @@ def safe_rm_command(
     real_p = Path(real)
     home_real = os.path.realpath(str(Path.home()))
     roots = allowed_roots if allowed_roots is not None else _allowed_cache_roots()
+    if _has_intermediate_link_under_root(raw, roots):
+        return None
 
     if sys.platform == "win32":
         norm = real.rstrip("\\/").lower()
@@ -251,9 +285,9 @@ def safe_rm_command(
             return None
         ps_escaped = real.replace("'", "''")
         return (
-            f"Remove-Item -Recurse -Force '{ps_escaped}\\*'"
+            f"Get-ChildItem -LiteralPath '{ps_escaped}' -Force | Remove-Item -Recurse -Force"
             if contents_only
-            else f"Remove-Item -Recurse -Force '{ps_escaped}'"
+            else f"Remove-Item -LiteralPath '{ps_escaped}' -Recurse -Force"
         )
 
     real_posix = real.rstrip("/") or "/"
@@ -390,33 +424,39 @@ class ProcessDccCollector:
 
     def _cache_loop(self) -> None:
         while not self._stop_ev.is_set():
-            found: list[DccCacheStatus] = []
-            for app, label, path, cmd in discover_dcc_cache_paths():
-                if self._stop_ev.is_set():
-                    break
-                try:
-                    st = os.stat(path)
-                except OSError:
-                    continue
-                sz, trunc = _dir_size_fast(path, self._stop_ev, root_dev=st.st_dev, max_entries=45_000)
-                if sz >= 2 * 1024 * 1024:  # >= 2 MiB
-                    found.append(
-                        DccCacheStatus(app=app, label=label, path=path, size_bytes=sz, command=cmd, truncated=trunc)
-                    )
-            found.sort(key=lambda c: c.size_bytes, reverse=True)
-            with self._lock:
-                self._dcc_caches = found
+            try:
+                found: list[DccCacheStatus] = []
+                for app, label, path, cmd in discover_dcc_cache_paths():
+                    if self._stop_ev.is_set():
+                        break
+                    try:
+                        st = os.stat(path)
+                    except OSError:
+                        continue
+                    sz, trunc = _dir_size_fast(path, self._stop_ev, root_dev=st.st_dev, max_entries=45_000)
+                    if sz >= 2 * 1024 * 1024:  # >= 2 MiB
+                        found.append(
+                            DccCacheStatus(app=app, label=label, path=path, size_bytes=sz, command=cmd, truncated=trunc)
+                        )
+                found.sort(key=lambda c: c.size_bytes, reverse=True)
+                with self._lock:
+                    self._dcc_caches = found
+            except Exception:
+                pass
             self._stop_ev.wait(30.0)
 
     def _proc_loop(self) -> None:
         while not self._stop_ev.is_set():
-            with self._lock:
-                gpus = list(self._ctx_gpus)
-                llm = self._ctx_llm
-            snap = self._scan_once(gpus, llm)
-            with self._lock:
-                self._cached_snap = snap
-                self._last_sample_ts = time.monotonic()
+            try:
+                with self._lock:
+                    gpus = list(self._ctx_gpus)
+                    llm = self._ctx_llm
+                snap = self._scan_once(gpus, llm)
+                with self._lock:
+                    self._cached_snap = snap
+                    self._last_sample_ts = time.monotonic()
+            except Exception:
+                pass
             self._stop_ev.wait(self._poll_interval)
 
     def _scan_once(

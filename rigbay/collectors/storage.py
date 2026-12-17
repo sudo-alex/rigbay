@@ -153,7 +153,7 @@ def detect_old_kernels_from_dpkg_status(status_text: str, running_release: str) 
             continue
         ver = m.group(1)
         # Skip running kernel release and any newer installed-but-not-yet-booted kernels
-        if ver == running or running.startswith(ver) or ver.startswith(running):
+        if ver == running or running.startswith(f"{ver}-") or ver.startswith(f"{running}-"):
             continue
         ver_key = _kernel_ver_tuple(ver)
         if running_key and ver_key and ver_key >= running_key:
@@ -749,17 +749,31 @@ class DiskUsageScanner:
             houdini_paths = [Path(p) for p in safe_glob_dirs("/tmp", "houdini_temp*") + safe_glob_dirs("/var/tmp", "houdini_temp*")]
 
         # Dynamically include active Nuke Disk Cache & Houdini Temp / Sim Cache dirs if present & safe
-        nuke_env = os.environ.get("NUKE_DISK_CACHE", "").strip()
-        if nuke_env and os.path.isdir(nuke_env) and not _is_link_or_reparse(nuke_env) and _is_owned_by_current_user(nuke_env):
-            nuke_paths.insert(0, Path(nuke_env))
+        nuke_env_raw = os.environ.get("NUKE_DISK_CACHE", "").strip()
+        nuke_env = os.path.expanduser(nuke_env_raw) if nuke_env_raw else ""
+        if (
+            nuke_env
+            and os.path.isdir(nuke_env)
+            and not _is_link_or_reparse(nuke_env)
+            and _is_owned_by_current_user(nuke_env)
+            and safe_rm_command(nuke_env, contents_only=True)
+        ):
+            nuke_paths.insert(0, Path(os.path.realpath(nuke_env)))
         if nuke_paths:
             ncmd = safe_rm_command(nuke_paths[0], contents_only=True)
             if ncmd:
                 buckets.append(("Nuke Disk Cache", "DCC", nuke_paths, str(nuke_paths[0]), ncmd))
 
-        h_env = os.environ.get("HOUDINI_TEMP_DIR", "").strip()
-        if h_env and os.path.isdir(h_env) and not _is_link_or_reparse(h_env) and _is_owned_by_current_user(h_env):
-            houdini_paths.insert(0, Path(h_env))
+        h_env_raw = os.environ.get("HOUDINI_TEMP_DIR", "").strip()
+        h_env = os.path.expanduser(h_env_raw) if h_env_raw else ""
+        if (
+            h_env
+            and os.path.isdir(h_env)
+            and not _is_link_or_reparse(h_env)
+            and _is_owned_by_current_user(h_env)
+            and safe_rm_command(h_env, contents_only=True)
+        ):
+            houdini_paths.insert(0, Path(os.path.realpath(h_env)))
         if houdini_paths:
             hcmd = safe_rm_command(houdini_paths[0], contents_only=True)
             if hcmd:

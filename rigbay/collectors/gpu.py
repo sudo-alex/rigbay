@@ -57,7 +57,7 @@ _WB_R = r"(?:\.exe)?(?![A-Za-z0-9_-])"
 
 LLM_PATTERNS = re.compile(
     _WB_L
-    + r"(?:llama[-_]?server|llama[-_]?swap|llama\.cpp|vllm|ollama|kobold(?:cpp)?|exllama\d*|"
+    + r"(llama[-_]?server|llama[-_]?swap|llama\.cpp|vllm|ollama|kobold(?:cpp)?|exllama\d*|"
     + r"sglang|text-generation(?:-launcher)?|comfyui|tabbyapi|trellis|lmstudio|aphrodite|tgi)"
     + _WB_R,
     re.IGNORECASE,
@@ -320,6 +320,7 @@ class GpuCollector:
         self._win_reg_cache: list[tuple[str, float]] | None = None
         self._bg_lock = threading.Lock()
         self._bg_stop = threading.Event()
+        self._bg_ready = threading.Event()
         self._bg_thread: threading.Thread | None = None
         self._bg_gpus: list[GpuMetrics] = []
         self._bg_interval: float = 2.0
@@ -345,10 +346,16 @@ class GpuCollector:
         if self._bg_thread is not None and self._bg_thread.is_alive():
             return
         self._bg_stop.clear()
+        self._bg_ready.clear()
         self._bg_thread = threading.Thread(
             target=self._bg_loop, args=(mode,), name=f"rigbay-gpu-{mode}", daemon=True
         )
         self._bg_thread.start()
+
+    def wait_initial(self, timeout_s: float = 0.6) -> None:
+        """Wait briefly for initial background GPU probe (macOS ioreg / nvidia-smi) during startup."""
+        if self._bg_thread is not None and self._bg_thread.is_alive():
+            self._bg_ready.wait(timeout=max(0.0, float(timeout_s)))
 
     def set_bg_interval(self, interval_s: float) -> None:
         self._bg_interval = max(1.0, float(interval_s))
@@ -356,7 +363,10 @@ class GpuCollector:
     def _bg_loop(self, mode: str) -> None:
         backoff = 5.0
         while not self._bg_stop.is_set():
-            res = self._sample_macos_ioreg_once() if mode == "macos" else self._sample_nvidia_smi()
+            try:
+                res = self._sample_macos_ioreg_once() if mode == "macos" else self._sample_nvidia_smi()
+            except Exception:
+                res = None
             if res is not None:
                 with self._bg_lock:
                     self._bg_gpus = res
@@ -365,6 +375,7 @@ class GpuCollector:
             else:
                 wait_s = min(60.0, backoff)
                 backoff = min(60.0, backoff * 2.0)
+            self._bg_ready.set()
             self._bg_stop.wait(wait_s)
 
     def _init_nvml(self) -> None:

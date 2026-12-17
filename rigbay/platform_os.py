@@ -50,9 +50,10 @@ def open_url(url: str) -> bool:
     """Open an http/https URL safely using the native OS handler."""
     try:
         parsed = urlparse(url)
-        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        scheme = (parsed.scheme or "").lower()
+        if scheme not in ("http", "https") or not parsed.netloc:
             return False
-        clean_url = parsed.geturl()
+        clean_url = parsed._replace(scheme=scheme).geturl()
         if IS_WINDOWS:
             os.startfile(clean_url)  # type: ignore[attr-defined]
             return True
@@ -61,13 +62,15 @@ def open_url(url: str) -> bool:
             return True
         subprocess.Popen(["xdg-open", clean_url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return True
-    except OSError:
+    except (OSError, ValueError):
         return False
 
 
 def open_path(target: str) -> bool:
     """Open a verified local filesystem path in the native OS file manager."""
     try:
+        if "\x00" in target:
+            return False
         real = os.path.realpath(target)
         if not real or not os.path.exists(real):
             return False
@@ -79,7 +82,7 @@ def open_path(target: str) -> bool:
             return True
         subprocess.Popen(["xdg-open", real], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return True
-    except OSError:
+    except (OSError, ValueError):
         return False
 
 

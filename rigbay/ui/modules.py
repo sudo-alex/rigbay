@@ -1442,7 +1442,13 @@ def _retire_qthread(worker: QThread | None, wait_ms: int = 800) -> None:
         if worker not in _DETACHED_WORKERS:
             _DETACHED_WORKERS.append(worker)
 
+        cleaned = False
+
         def _cleanup(w: QThread = worker) -> None:
+            nonlocal cleaned
+            if cleaned:
+                return
+            cleaned = True
             if w in _DETACHED_WORKERS:
                 _DETACHED_WORKERS.remove(w)
             w.deleteLater()
@@ -1450,6 +1456,8 @@ def _retire_qthread(worker: QThread | None, wait_ms: int = 800) -> None:
         worker.finished.connect(_cleanup)
         if not worker.isRunning():
             _cleanup()
+    else:
+        worker.deleteLater()
 
 
 class _ScanWorker(QThread):
@@ -2054,6 +2062,9 @@ class PackagesModuleBody(QWidget):
     def reload_packages(self) -> None:
         if self._worker is not None and self._worker.isRunning():
             return
+        if self._worker is not None:
+            self._worker.deleteLater()
+            self._worker = None
         self.summary_changed.emit("INDEXING…")
         w = _PkgWorker(self)
         w.loaded.connect(self._on_loaded)

@@ -185,20 +185,21 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 def _normalize_explicit_endpoint(raw: str) -> str:
-    """Normalize an explicit http/https endpoint URL, returning '' for invalid schemes."""
+    """Normalize an explicit http/https endpoint URL, returning '' for invalid schemes or malformed URLs."""
     s = (raw or "").strip().rstrip("/")
     if not s:
         return ""
     if "://" not in s:
         s = f"http://{s}"
-    parsed = urllib.parse.urlparse(s)
-    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
-        return ""
     try:
+        parsed = urllib.parse.urlparse(s)
+        scheme = (parsed.scheme or "").lower()
+        if scheme not in ("http", "https") or not parsed.hostname:
+            return ""
         _ = parsed.port
+        return parsed._replace(scheme=scheme).geturl().rstrip("/")
     except ValueError:
         return ""
-    return s
 
 
 def _origin_tuple(url: str) -> tuple[str, str, int] | None:
@@ -583,7 +584,10 @@ class LlmCollector:
 
     def _loop(self) -> None:
         while not self._stop_ev.is_set():
-            snap = self.probe_once()
-            with self._lock:
-                self._latest = snap
+            try:
+                snap = self.probe_once()
+                with self._lock:
+                    self._latest = snap
+            except Exception:
+                pass
             self._stop_ev.wait(self._poll_interval)

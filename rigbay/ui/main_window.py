@@ -52,6 +52,8 @@ from ..collectors import (
     StorageCollector,
     SystemCollector,
 )
+from ..collectors.llm import _normalize_explicit_endpoint
+from ..collectors.system import set_hwmon_poll_interval, stop_hwmon_readers
 from ..config import BUILTIN_PROFILES, RigbayConfig
 from ..hardware import HardwareProfile, ModuleSpec, probe_hardware
 from ..platform_os import (
@@ -806,15 +808,21 @@ class RigbayWindow(QWidget):
         )
         if not ep_ok:
             return
-        ep_clean = ep.strip().rstrip("/")
-        if ep_clean and "://" not in ep_clean:
-            ep_clean = f"http://{ep_clean}"
-        if not ep_clean:
+        ep_raw = ep.strip()
+        if not ep_raw:
             self._cfg.llm_endpoint = ""
             self._cfg.llm_api_key = ""
             self._cfg.clamp()
             self._llm_col.configure(self._cfg.llm_endpoint, self._cfg.llm_api_key)
             self._cfg.save()
+            return
+        ep_clean = _normalize_explicit_endpoint(ep_raw)
+        if not ep_clean:
+            QMessageBox.warning(
+                self,
+                "Invalid LLM Endpoint",
+                "Endpoint must be a valid http:// or https:// URL (e.g. http://127.0.0.1:8080).",
+            )
             return
         key, ok = QInputDialog.getText(
             self,
@@ -840,7 +848,7 @@ class RigbayWindow(QWidget):
             "1. Download & extract LibreHardwareMonitor from GitHub Releases\n"
             "2. Run LibreHardwareMonitor and enable:\n"
             "   Options → Remote Web Server → Run  (default port 8085)\n"
-            "3. Rigbay auto-detects http://127.0.0.1:8085/data.json — no extra setup needed.\n\n"
+            "3. CPU temp appears automatically; restart Rigbay to add the Thermals & Fans bay.\n\n"
             f"Download: {LHM_RELEASES_URL}"
         )
         btn_open = box.addButton("Open LibreHardwareMonitor Releases", QMessageBox.ButtonRole.AcceptRole)
@@ -954,7 +962,18 @@ class RigbayWindow(QWidget):
         self._auto_active_workload = "IDLE"
         self._auto_pending_workload = "IDLE"
         self._auto_pending_ticks = 0
-        self._auto_saved_baseline = None
+        if not self._cfg.auto_profile and self._auto_saved_baseline is not None:
+            base = self._auto_saved_baseline
+            self._auto_saved_baseline = None
+            self._apply_profile_spec(
+                str(base.get("active_profile", "")),
+                base,
+                animate=False,
+                persist=False,
+                expanded_override=base.get("expanded"),
+            )
+        else:
+            self._auto_saved_baseline = None
         self._cfg.save()
         self._rebuild_tray_menu()
 
@@ -1185,9 +1204,7 @@ class RigbayWindow(QWidget):
         self._apply_design_and_theme()
         self._apply_transparency()
         use_anim = False if animate is None else animate
-        if "view" in spec and str(spec["view"]) in self._all_views():
-            self.apply_view(str(spec["view"]), animate=use_anim, persist=persist)
-        elif expanded_override is not None:
+        if expanded_override is not None:
             self._cfg.active_view = str(spec.get("view", self._cfg.active_view))
             self._cfg.expanded = dict(expanded_override)
             for mid, sec in self._sections.items():
@@ -1197,6 +1214,8 @@ class RigbayWindow(QWidget):
                 btn.setChecked(vname == self._cfg.active_view)
             if not use_anim and self._cfg.auto_fit:
                 self.fit_height_to_content()
+        elif "view" in spec and str(spec["view"]) in self._all_views():
+            self.apply_view(str(spec["view"]), animate=use_anim, persist=persist)
         self._apply_window_flags()
         if "dock_mode" in spec:
             want_dock = bool(spec["dock_mode"])
@@ -1217,6 +1236,8 @@ class RigbayWindow(QWidget):
                 break
         if matched is None:
             return False
+        if persist:
+            self._auto_saved_baseline = None
         pname, spec = matched
         self._apply_profile_spec(pname, spec, animate=animate, persist=persist)
         return True
@@ -1316,6 +1337,8 @@ class RigbayWindow(QWidget):
         self.update()
 
     def _probe_x11_state(self) -> None:
+        if self._quitting or self._workers_shutdown:
+            return
         if not IS_LINUX or is_wayland_platform():
             self._x11_diag = inspect_x11_window(0) if IS_LINUX else None
             self._apply_transparency()
@@ -1326,8 +1349,6 @@ class RigbayWindow(QWidget):
             wid = 0
         self._x11_diag = inspect_x11_window(wid)
         self._apply_transparency()
-        if wid and self._cfg.kwin_blur and not self._is_solid_mode():
-            set_kwin_blur(wid, True, self.width(), self.height())
 
     def _resume_kwin_action(self) -> None:
         ok, msg = resume_kwin_compositor()
@@ -1389,6 +1410,7 @@ class RigbayWindow(QWidget):
     def _flush_debounced_save(self) -> None:
         if not self._quitting:
             self._cfg.save()
+            self._rebuild_tray_menu()
 
     def set_opacity(self, val: float) -> None:
         clamped = max(0.25, min(1.0, round(val, 2)))
@@ -1463,11 +1485,14 @@ class RigbayWindow(QWidget):
 
     def toggle_animations(self) -> None:
         self._cfg.animations = not self._cfg.animations
-        if self._cfg.animations and self.isVisible():
+        if self._cfg.animations and (self.isVisible() or self._dock_bar.isVisible()):
             self._last_anim_ts = time.monotonic()
             self._anim_timer.start()
         else:
             self._anim_timer.stop()
+            for sec in self._sections.values():
+                if sec._animating:
+                    sec.set_expanded(sec.is_expanded, animate=False, emit_signal=False)
         self._cfg.save()
         self._rebuild_tray_menu()
 
@@ -1777,6 +1802,7 @@ class RigbayWindow(QWidget):
             self._proc_col.set_poll_interval(2.0)
             self._gpu_col.set_bg_interval(2.0)
             self._llm_col.set_poll_interval(1.5)
+            set_hwmon_poll_interval(2.0)
             if self._cfg.animations and not self._anim_timer.isActive():
                 self._last_anim_ts = time.monotonic()
                 self._anim_timer.start()
@@ -1791,6 +1817,7 @@ class RigbayWindow(QWidget):
             self._proc_col.set_poll_interval(6.0)
             self._gpu_col.set_bg_interval(6.0)
             self._llm_col.set_poll_interval(6.0)
+            set_hwmon_poll_interval(6.0)
 
     def hideEvent(self, event) -> None:  # noqa: N802
         super().hideEvent(event)
@@ -1851,18 +1878,9 @@ class RigbayWindow(QWidget):
 
     def toggle_kwin_blur(self) -> None:
         self._cfg.kwin_blur = not self._cfg.kwin_blur
-        if IS_LINUX and not is_wayland_platform():
-            try:
-                wid = int(self.winId())
-                set_kwin_blur(wid, self._cfg.kwin_blur and not self._is_solid_mode(), self.width(), self.height())
-            except Exception:
-                pass
-        elif IS_WINDOWS:
-            try:
-                wid = int(self.winId())
-                set_windows_dwm_blur(wid, self._cfg.kwin_blur and not self._is_solid_mode())
-            except Exception:
-                pass
+        self._x11_applied_blur = None
+        self._dwm_applied_blur = None
+        self._apply_transparency()
         self._cfg.save()
         self._rebuild_tray_menu()
 
@@ -1879,7 +1897,7 @@ class RigbayWindow(QWidget):
 
     def set_refresh_ms(self, ms: int) -> None:
         self._cfg.refresh_ms = ms
-        self._timer.setInterval(ms)
+        self._timer.setInterval(max(ms, 6000) if self._is_hidden_throttled else ms)
         self._sync_scope_intervals()
         self._update_footer()
         self._cfg.save()
@@ -2103,6 +2121,8 @@ class RigbayWindow(QWidget):
         self._proc_override = snap
 
     def tick(self) -> None:
+        if self._quitting or self._workers_shutdown:
+            return
         gpus = self._gpu_col.sample()
         sys_snap = self._sys_col.sample(gpus)
         sto_snap = self._sto_col.sample(sys_snap.nvme_temps)
@@ -2161,7 +2181,7 @@ class RigbayWindow(QWidget):
                         "design": self._cfg.design,
                         "palette": self._cfg.palette,
                         "view": self._cfg.active_view,
-                        "expanded": dict(self._cfg.expanded),
+                        "expanded": {mid: sec.is_expanded for mid, sec in self._sections.items()},
                         "opacity": self._cfg.opacity,
                         "window_mode": self._cfg.window_mode,
                         "dock_mode": self._cfg.dock_mode,
@@ -2700,9 +2720,13 @@ class RigbayWindow(QWidget):
         if self._boot_overlay.isVisible():
             self._boot_overlay.setGeometry(self.rect())
         if self.isVisible():
-            if self._cfg.kwin_blur and not is_wayland_platform() and not self._is_solid_mode():
+            if IS_LINUX and self._cfg.kwin_blur and not is_wayland_platform() and not self._is_solid_mode():
                 try:
-                    set_kwin_blur(int(self.winId()), True, self.width(), self.height())
+                    wid = int(self.winId())
+                    blur_key = (wid, True, self.width(), self.height())
+                    if blur_key != self._x11_applied_blur:
+                        set_kwin_blur(wid, True, self.width(), self.height())
+                        self._x11_applied_blur = blur_key
                 except Exception:
                     pass
 
@@ -3065,7 +3089,6 @@ class RigbayWindow(QWidget):
         if self._packages_body is not None:
             self._packages_body.shutdown()
         self._gpu_col.close()
-        from ..collectors.system import stop_hwmon_readers
         stop_hwmon_readers()
 
     def quit_app(self) -> None:

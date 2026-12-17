@@ -382,19 +382,30 @@ class TestPhase2Correctness(unittest.TestCase):
         self.assertEqual(classify_process_tag("cs2", "/home/u/.steam/steamapps/common/Counter-Strike/cs2"), "GAME")
         self.assertEqual(classify_process_tag("vllm", "python -m vllm.entrypoints"), "LLM")
 
-        # 4) _parse_human_size_kb handles US thousands commas and European decimal commas
+        # 3b) LLM_PATTERNS keeps capture group 1 intact for Python-hosted LLMs (_classify_process)
+        from rigbay.collectors.gpu import LLM_PATTERNS
+        m_vllm = LLM_PATTERNS.search("python3 -m vllm.entrypoints.openai.api_server")
+        self.assertIsNotNone(m_vllm)
+        self.assertEqual(m_vllm.group(1).lower(), "vllm")
+        m_comfy = LLM_PATTERNS.search("python.exe ComfyUI/main.py")
+        self.assertIsNotNone(m_comfy)
+        self.assertEqual(m_comfy.group(1).lower(), "comfyui")
+
+        # 4) _parse_human_size_kb handles US thousands commas, European decimal commas, and European thousands+decimal
         self.assertEqual(_parse_human_size_kb("1,234.5 MB"), int(1234.5 * 1024))
         self.assertEqual(_parse_human_size_kb("1,234 MB"), 1234 * 1024)
         self.assertEqual(_parse_human_size_kb("412,5 MB"), int(412.5 * 1024))
+        self.assertEqual(_parse_human_size_kb("1.234,5 MB"), int(1234.5 * 1024))
 
-        # 5) Old-kernel detector ignores newer installed-but-not-yet-booted kernels
+        # 5) Old-kernel detector ignores newer kernels AND doesn't skip shorter prefix versions (6.8.0-4 vs 6.8.0-45)
         dpkg_sample = (
+            "Package: linux-headers-6.8.0-4\nStatus: install ok installed\nInstalled-Size: 12000\n\n"
             "Package: linux-image-6.8.0-40-generic\nStatus: install ok installed\nInstalled-Size: 15000\n\n"
             "Package: linux-image-6.8.0-45-generic\nStatus: install ok installed\nInstalled-Size: 15000\n\n"
             "Package: linux-image-6.12.0-10-generic\nStatus: install ok installed\nInstalled-Size: 16000\n\n"
         )
         old_vers, _ = detect_old_kernels_from_dpkg_status(dpkg_sample, "6.8.0-45-generic")
-        self.assertEqual(old_vers, ["6.8.0-40-generic"])
+        self.assertEqual(old_vers, ["6.8.0-4", "6.8.0-40-generic"])
         self.assertEqual(detect_old_kernels_from_dpkg_status(dpkg_sample, ""), ([], 0))
 
         # 6) Relative --bg-image path is normalized to absolute
@@ -440,6 +451,70 @@ class TestPhase2Correctness(unittest.TestCase):
                 labels_l = [a.text() for a in smenu_l.actions()]
                 self.assertFalse(any("LibreHardwareMonitor" in lbl for lbl in labels_l))
                 menu_l.deleteLater()
+        finally:
+            win._quitting = True
+            win.close()
+            app.processEvents()
+
+    def test_prerelease_hardening_regressions(self) -> None:
+        """Verify 400-digit JSON ints, malformed IPv6 URLs, CautionBanner subset dismiss, and blur cache sync."""
+        import json
+        from pathlib import Path
+        import tempfile
+        from unittest.mock import patch
+        from rigbay.collectors.llm import _normalize_explicit_endpoint
+        from rigbay.platform_os import open_path, open_url
+        from rigbay.theme import get_theme
+        from rigbay.ui.widgets import CautionBanner
+
+        # 1) 400-digit integer + invalid IPv6 URL + uppercase scheme in config.json never crash load()/clamp()
+        with tempfile.TemporaryDirectory() as td:
+            cfg_file = Path(td) / "config.json"
+            huge_json = (
+                '{"config_version": 2, "width": ' + ("9" * 400)
+                + ', "llm_endpoint": "http://[::1", "opacity": 0.78}'
+            )
+            cfg_file.write_text(huge_json, encoding="utf-8")
+            loaded = RigbayConfig.load(cfg_file)
+            self.assertEqual(loaded.width, 1400)
+            self.assertEqual(loaded.llm_endpoint, "")
+
+        # Uppercase HTTPS scheme normalizes cleanly to lowercase https://
+        self.assertEqual(_normalize_explicit_endpoint("HTTPS://llm.internal:8443/"), "https://llm.internal:8443")
+        self.assertEqual(_normalize_explicit_endpoint("http://[::1"), "")
+        self.assertEqual(_normalize_explicit_endpoint("http://127.0.0.1:99999"), "")
+        self.assertFalse(open_url("http://[::1"))
+        self.assertFalse(open_path("bad\x00path"))
+
+        # 2) CautionBanner subset dismissal: resolving 1 of 2 dismissed alerts must NOT re-open banner
+        app = QApplication.instance() or QApplication([])
+        banner = CautionBanner(get_theme("romulus-crt"))
+        banner.set_alerts(["GPU0 84°C", "CPU 88°C"], "gpu:0", alert_keys=["gpu_temp:0", "cpu_temp"])
+        self.assertFalse(banner.isHidden())
+        banner._dismissed_keys = {"gpu_temp:0", "cpu_temp"}
+        banner.setVisible(False)
+        # CPU cools down, GPU still hot -> stays dismissed
+        banner.set_alerts(["GPU0 85°C"], "gpu:0", alert_keys=["gpu_temp:0"])
+        self.assertTrue(banner.isHidden())
+        # Brand new NVMe alert -> re-opens banner
+        banner.set_alerts(["GPU0 85°C", "NVME0 70°C"], "gpu:0", alert_keys=["gpu_temp:0", "nvme_temp:nvme0"])
+        self.assertFalse(banner.isHidden())
+        banner.deleteLater()
+
+        # 3) Toggling blur ON then switching to solid mode clears blur cleanly (no stale cache)
+        cfg = RigbayConfig(show_tray=False, kwin_blur=False, opacity_mode="glass", opacity=0.78, boot_animation=False, _ephemeral=True)
+        win = RigbayWindow(cfg)
+        try:
+            dwm_calls: list[bool] = []
+            with (
+                patch("rigbay.ui.main_window.IS_LINUX", False),
+                patch("rigbay.ui.main_window.IS_WINDOWS", True),
+                patch("rigbay.ui.main_window.set_windows_dwm_blur", side_effect=lambda _w, en: dwm_calls.append(en) or True),
+            ):
+                win._apply_transparency()
+                win.toggle_kwin_blur()
+                win.set_opacity_mode("off")
+            self.assertEqual(dwm_calls[-2:], [True, False])
         finally:
             win._quitting = True
             win.close()

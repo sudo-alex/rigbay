@@ -68,6 +68,7 @@ class TestPhase3Performance(unittest.TestCase):
             return None
 
         with (
+            patch("rigbay.collectors.gpu.sys.platform", "linux"),
             patch("rigbay.collectors.gpu.ctypes.CDLL", side_effect=OSError("no nvml")),
             patch("rigbay.collectors.gpu.shutil.which", return_value="/usr/bin/nvidia-smi"),
             patch.object(GpuCollector, "_sample_nvidia_smi", _slow_smi),
@@ -83,6 +84,7 @@ class TestPhase3Performance(unittest.TestCase):
 
         # 2) When nvidia-smi binary is absent, fallback disables cleanly (no background thread spawned)
         with (
+            patch("rigbay.collectors.gpu.sys.platform", "linux"),
             patch("rigbay.collectors.gpu.ctypes.CDLL", side_effect=OSError("no nvml")),
             patch("rigbay.collectors.gpu.shutil.which", return_value=None),
         ):
@@ -92,6 +94,26 @@ class TestPhase3Performance(unittest.TestCase):
                 self.assertIsNone(gc_none._bg_thread)
             finally:
                 gc_none.close()
+
+        # 2b) Startup wait_initial() lets macOS ioreg / nvidia-smi finish before probe_hardware() builds GPU bays
+        from rigbay.collectors.gpu import GpuMetrics
+
+        def _fast_macos(self_gc):
+            time.sleep(0.02)
+            return [GpuMetrics(index=0, name="Apple M3 Max", short_name="M3 Max", vram_total_mib=65536.0)]
+
+        with (
+            patch("rigbay.collectors.gpu.sys.platform", "darwin"),
+            patch.object(GpuCollector, "_sample_macos_ioreg_once", _fast_macos),
+        ):
+            gc_mac = GpuCollector()
+            try:
+                gc_mac.wait_initial(0.5)
+                mac_gpus = gc_mac.sample()
+                self.assertEqual(len(mac_gpus), 1)
+                self.assertEqual(mac_gpus[0].short_name, "M3 Max")
+            finally:
+                gc_mac.close()
 
         # 3) _WinLhmReader runs HTTP probe off the GUI thread (returns immediately even on 120ms slow server)
         reader = _WinLhmReader("http://127.0.0.1:1/data.json")
@@ -108,6 +130,37 @@ class TestPhase3Performance(unittest.TestCase):
                 self.assertLess(dt_ms, 20.0, f"_WinLhmReader.sample() blocked GUI thread ({dt_ms:.1f}ms)")
         finally:
             reader.stop()
+
+        # 3b) _WinLhmReader.wait_initial() populates cache for startup probe_hardware() when LHM responds
+        import io
+        import json
+
+        lhm_payload = json.dumps({
+            "Children": [
+                {
+                    "Text": "AMD Ryzen",
+                    "ImageURL": "images_icon/cpu.png",
+                    "Children": [
+                        {"Text": "Temperatures", "Children": [{"Text": "Core (Tctl/Tdie)", "Value": "54.0 °C"}]}
+                    ],
+                }
+            ]
+        }).encode("utf-8")
+
+        class _FakeResp(io.BytesIO):
+            def __enter__(self):
+                return self
+            def __exit__(self, *_a):
+                self.close()
+
+        reader_ok = _WinLhmReader("http://127.0.0.1:8085/data.json")
+        try:
+            with patch.object(reader_ok._opener, "open", return_value=_FakeResp(lhm_payload)):
+                reader_ok.wait_initial(0.5)
+                temps, _fans, _nvme = reader_ok.sample()
+                self.assertTrue(any(t.category == "cpu" and abs(t.temp_c - 54.0) < 0.5 for t in temps))
+        finally:
+            reader_ok.stop()
 
     def test_p3_hidden_main_and_dock_bar_throttle_polling_and_stop_animations(self) -> None:
         """Hiding both HUD and Edge Dock Bar stops 30 FPS animations and slows polling; showing restores full speed."""

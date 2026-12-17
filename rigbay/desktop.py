@@ -24,9 +24,10 @@ def _xdg_config_home() -> Path:
 
 def _quote_desktop_arg(arg: str) -> str:
     """Quote a path for FreeDesktop Exec= if it contains spaces or reserved chars."""
-    if not any(ch in arg for ch in ' \t\n"\'\\$`<>~|&;()*?#'):
-        return arg
-    escaped = arg.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$").replace("`", "\\`")
+    escaped = arg.replace("%", "%%")
+    if not any(ch in escaped for ch in ' \t\n"\'\\$`<>~|&;()*?#'):
+        return escaped
+    escaped = escaped.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$").replace("`", "\\`")
     return f'"{escaped}"'
 
 

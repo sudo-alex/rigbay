@@ -432,6 +432,7 @@ class _WinLhmReader:
         self._url = url
         self._lock = threading.Lock()
         self._stop_ev = threading.Event()
+        self._ready_ev = threading.Event()
         self._thread: threading.Thread | None = None
         self._poll_interval: float = 2.0
         self._cached: tuple[list[TempReading], list[FanReading], dict[str, float]] = ([], [], {})
@@ -442,11 +443,19 @@ class _WinLhmReader:
             if self._thread is not None and self._thread.is_alive():
                 return
             self._stop_ev.clear()
+            self._ready_ev.clear()
             self._thread = threading.Thread(target=self._loop, name="rigbay-lhm-probe", daemon=True)
             self._thread.start()
 
+    def wait_initial(self, timeout_s: float = 0.35) -> None:
+        """Start if needed and wait briefly for initial localhost LHM probe during startup."""
+        if self._thread is None or not self._thread.is_alive():
+            self.start()
+        self._ready_ev.wait(timeout=max(0.0, float(timeout_s)))
+
     def stop(self) -> None:
         self._stop_ev.set()
+        self._ready_ev.set()
         t = self._thread
         if t is not None and t.is_alive():
             t.join(timeout=0.4)
@@ -470,6 +479,7 @@ class _WinLhmReader:
                 with self._lock:
                     self._cached = ([], [], {})
                 wait_s = 30.0
+            self._ready_ev.set()
             self._stop_ev.wait(wait_s)
 
     def sample(self) -> tuple[list[TempReading], list[FanReading], dict[str, float]]:
@@ -477,6 +487,18 @@ class _WinLhmReader:
             self.start()
         with self._lock:
             return self._cached
+
+
+def wait_initial_hwmon(timeout_s: float = 0.35) -> None:
+    """Wait briefly for optional Windows LHM background probe during one-time hardware discovery."""
+    if sys.platform == "win32":
+        _WIN_LHM_READER.wait_initial(timeout_s)
+
+
+def set_hwmon_poll_interval(interval_s: float) -> None:
+    """Adjust optional background sensor polling cadence (used for hidden-state throttling)."""
+    if sys.platform == "win32":
+        _WIN_LHM_READER.set_poll_interval(interval_s)
 
 
 def stop_hwmon_readers() -> None:

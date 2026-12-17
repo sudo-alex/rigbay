@@ -57,6 +57,25 @@ def _safe_float(val: Any, default: float, lo: float, hi: float) -> float:
         return default
 
 
+def _values_equivalent(before: Any, after: Any) -> bool:
+    """Compare raw JSON field vs clamped field without overflowing huge integers."""
+    if before == after:
+        return True
+    if (
+        isinstance(before, (int, float))
+        and isinstance(after, (int, float))
+        and not isinstance(before, bool)
+        and not isinstance(after, bool)
+    ):
+        try:
+            bf = float(before)
+            af = float(after)
+            return math.isfinite(bf) and math.isfinite(af) and bf == af
+        except OverflowError:
+            return False
+    return False
+
+
 def _sanitize_profile_spec(raw_spec: dict[str, Any]) -> dict[str, Any]:
     """Sanitize every field of a custom composite profile so selecting it never throws in a Qt slot."""
     out: dict[str, Any] = {}
@@ -343,8 +362,7 @@ class RigbayConfig:
         if old_ver == CONFIG_SCHEMA_VERSION and not migrated_from_legacy_dir:
             after_map = {k: getattr(cfg, k) for k in filtered}
             repaired = any(
-                filtered[k] != after_map[k]
-                and not (isinstance(filtered[k], (int, float)) and isinstance(after_map[k], (int, float)) and not isinstance(filtered[k], bool) and math.isfinite(float(filtered[k])) and float(filtered[k]) == float(after_map[k]))
+                not _values_equivalent(filtered[k], after_map[k])
                 for k in filtered
             )
             if repaired:
@@ -451,10 +469,17 @@ class RigbayConfig:
         if not isinstance(self.auto_profile_llm, str) or not self.auto_profile_llm.strip():
             self.auto_profile_llm = "LLM OPS"
         if isinstance(self.llm_endpoint, str):
-            ep = self.llm_endpoint.strip()
+            ep = self.llm_endpoint.strip().rstrip("/")
             if ep:
-                parsed_ep = urlparse(ep)
-                if parsed_ep.scheme not in ("http", "https") or not parsed_ep.hostname:
+                try:
+                    parsed_ep = urlparse(ep)
+                    scheme = (parsed_ep.scheme or "").lower()
+                    _ = parsed_ep.port
+                    if scheme not in ("http", "https") or not parsed_ep.hostname:
+                        ep = ""
+                    else:
+                        ep = parsed_ep._replace(scheme=scheme).geturl().rstrip("/")
+                except ValueError:
                     ep = ""
             self.llm_endpoint = ep
         else:
@@ -490,14 +515,15 @@ class RigbayConfig:
             else:
                 fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                 try:
-                    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                        fh.write(payload)
+                    fh = os.fdopen(fd, "w", encoding="utf-8")
                 except BaseException:
                     try:
                         os.close(fd)
                     except OSError:
                         pass
                     raise
+                with fh:
+                    fh.write(payload)
             tmp.replace(target)
             tmp = None
         except OSError:

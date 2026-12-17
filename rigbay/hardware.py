@@ -11,6 +11,7 @@ import sys
 import psutil
 
 from .collectors import GpuCollector, NetworkCollector, StorageCollector, SystemCollector
+from .collectors.system import wait_initial_hwmon
 
 
 @dataclass(frozen=True)
@@ -125,6 +126,8 @@ def probe_hardware(
     nc = net_col or NetworkCollector()
 
     try:
+        gc.wait_initial(0.6)
+        wait_initial_hwmon(0.35)
         gpus = gc.sample()
         sys_snap = sc.sample(gpus)
         sto_snap = stc.sample(sys_snap.nvme_temps)

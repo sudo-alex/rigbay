@@ -45,8 +45,12 @@ def _parse_human_size_kb(raw: str) -> int:
         return 0
     num_s = m.group(1)
     if "," in num_s and "." in num_s:
-        # US thousands separator + decimal dot (e.g. "1,234.5")
-        num_s = num_s.replace(",", "")
+        if num_s.rfind(",") > num_s.rfind("."):
+            # European thousands dot + decimal comma (e.g. "1.234,5")
+            num_s = num_s.replace(".", "").replace(",", ".")
+        else:
+            # US thousands separator + decimal dot (e.g. "1,234.5")
+            num_s = num_s.replace(",", "")
     elif "," in num_s:
         parts = num_s.split(",")
         if len(parts) > 2 or (len(parts) == 2 and len(parts[1]) == 3):
@@ -83,6 +87,8 @@ def _run_cmd_cancellable(
         "stdout": subprocess.PIPE,
         "stderr": subprocess.DEVNULL,
         "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
     }
     if NO_WINDOW_FLAGS:
         kwargs["creationflags"] = NO_WINDOW_FLAGS
@@ -99,7 +105,10 @@ def _run_cmd_cancellable(
                     proc.wait(timeout=0.2)
                 except subprocess.TimeoutExpired:
                     proc.kill()
-                    proc.wait(timeout=0.2)
+                    try:
+                        proc.wait(timeout=0.2)
+                    except subprocess.TimeoutExpired:
+                        pass
                 return -1, ""
             rem = deadline - time.monotonic()
             if rem <= 0:
@@ -108,14 +117,17 @@ def _run_cmd_cancellable(
                     proc.wait(timeout=0.2)
                 except subprocess.TimeoutExpired:
                     proc.kill()
-                    proc.wait(timeout=0.2)
+                    try:
+                        proc.wait(timeout=0.2)
+                    except subprocess.TimeoutExpired:
+                        pass
                 return -1, ""
             try:
                 out, _ = proc.communicate(timeout=min(0.08, rem))
                 return int(proc.returncode or 0), out or ""
             except subprocess.TimeoutExpired:
                 continue
-    except OSError:
+    except (OSError, ValueError):
         return -1, ""
     finally:
         if proc.stdout is not None:

@@ -77,19 +77,32 @@ def _is_private_user_dir(path: Path) -> bool:
 
 
 def _ensure_private_subdir(path: Path) -> bool:
-    """Create or verify a private 0700 user-owned directory (never following symlinks)."""
+    """Create or verify a private 0700 user-owned directory without symlink-following chmod."""
     try:
-        if not os.path.lexists(path):
-            path.mkdir(parents=True, mode=0o700, exist_ok=True)
-            os.chmod(path, 0o700)
-        elif not _is_private_user_dir(path):
-            st = os.lstat(path)
-            if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode):
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        try:
+            os.mkdir(str(path), 0o700)
+        except FileExistsError:
+            pass
+        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(path), flags)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISDIR(st.st_mode):
                 return False
             if hasattr(os, "getuid") and st.st_uid != os.getuid():
                 return False
-            os.chmod(path, 0o700)
-        return _is_private_user_dir(path)
+            if (stat.S_IMODE(st.st_mode) & 0o077) != 0:
+                os.fchmod(fd, 0o700)
+                st = os.fstat(fd)
+                if (stat.S_IMODE(st.st_mode) & 0o077) != 0:
+                    return False
+        finally:
+            os.close(fd)
+        return True
     except OSError:
         return False
 
@@ -118,7 +131,7 @@ def _resolve_ipc_server_name() -> str:
         if _ensure_private_subdir(base):
             return str(sock)
 
-    return f"rigbay-ipc-{user_tag}"
+    return ""
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -209,20 +222,21 @@ def main(argv: list[str] | None = None) -> int:
             from PyQt6.QtNetwork import QLocalServer, QLocalSocket
 
             sock_name = _resolve_ipc_server_name()
-            probe = QLocalSocket()
-            probe.connectToServer(sock_name)
-            if probe.waitForConnected(150):
-                probe.write(b"SHOW\n")
-                probe.flush()
-                probe.waitForBytesWritten(150)
-                probe.disconnectFromServer()
-                return 0
-            probe.abort()
-            QLocalServer.removeServer(sock_name)
-            ipc_server = QLocalServer(app)
-            ipc_server.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
-            if not ipc_server.listen(sock_name):
-                ipc_server = None
+            if sock_name:
+                probe = QLocalSocket()
+                probe.connectToServer(sock_name)
+                if probe.waitForConnected(150):
+                    probe.write(b"SHOW\n")
+                    probe.flush()
+                    probe.waitForBytesWritten(150)
+                    probe.disconnectFromServer()
+                    return 0
+                probe.abort()
+                QLocalServer.removeServer(sock_name)
+                ipc_server = QLocalServer(app)
+                ipc_server.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
+                if not ipc_server.listen(sock_name):
+                    ipc_server = None
         except Exception:
             ipc_server = None
 
