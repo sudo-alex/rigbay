@@ -33,8 +33,11 @@ jobs:
       - name: Install Rigbay and build tools
         run: |
           python -m pip install --upgrade pip
-          python -m pip install build twine
+          python -m pip install build twine flake8
           python -m pip install -e .
+
+      - name: Run static quality gate
+        run: python scripts/check_quality.py --skip-tests
 
       - name: Run unit and headless UI tests
         env:

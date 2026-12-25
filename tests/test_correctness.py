@@ -1555,5 +1555,209 @@ class TestR2Regressions(unittest.TestCase):
                 app.processEvents()
 
 
+class TestR3R4Regressions(unittest.TestCase):
+    def test_r3_non_circular_imports_dcc_and_storage_via_fs_safety(self) -> None:
+        """rigbay.collectors.dcc and rigbay.collectors.storage import cleanly in either order via fs_safety."""
+        from pathlib import Path
+        import subprocess
+        import sys
+
+        repo_root = str(Path(__file__).resolve().parent.parent)
+        for stmt in (
+            "import rigbay.collectors.dcc, rigbay.collectors.storage, rigbay.collectors.fs_safety; "
+            "assert rigbay.collectors.dcc.safe_glob_dirs is rigbay.collectors.fs_safety.safe_glob_dirs; "
+            "assert rigbay.collectors.dcc._dir_size_fast is rigbay.collectors.fs_safety._dir_size_fast; "
+            "assert rigbay.collectors.storage.safe_rm_command is rigbay.collectors.fs_safety.safe_rm_command",
+            "import rigbay.collectors.storage, rigbay.collectors.dcc, rigbay.collectors.fs_safety; "
+            "assert rigbay.collectors.dcc.safe_glob_dirs is rigbay.collectors.fs_safety.safe_glob_dirs; "
+            "assert rigbay.collectors.dcc._dir_size_fast is rigbay.collectors.fs_safety._dir_size_fast; "
+            "assert rigbay.collectors.storage.safe_rm_command is rigbay.collectors.fs_safety.safe_rm_command",
+        ):
+            proc = subprocess.run(
+                [sys.executable, "-c", stmt],
+                cwd=repo_root,
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_r3_unified_alert_thresholds_and_propagation(self) -> None:
+        """RigbayConfig.thresholds() builds AlertThresholds and propagates to hero, dock_bar, and module bodies."""
+        from rigbay.collectors.system import CpuMetrics, MemoryMetrics, SystemSnapshot
+        from rigbay.config import AlertThresholds
+        from rigbay.theme import get_theme
+        from rigbay.ui.modules import MemoryModuleBody
+
+        app = QApplication.instance() or QApplication([])
+        cfg = RigbayConfig(
+            show_tray=False,
+            kwin_blur=False,
+            boot_animation=False,
+            warn_gpu_temp_c=71.0,
+            warn_cpu_temp_c=73.0,
+            warn_vram_pct=81.0,
+            warn_nvme_temp_c=56.0,
+            warn_ram_avail_gib=12.0,
+            _ephemeral=True,
+        )
+        thr = cfg.thresholds()
+        self.assertEqual(thr, AlertThresholds(71.0, 73.0, 81.0, 56.0, 12.0))
+
+        win = RigbayWindow(cfg)
+        try:
+            self.assertEqual(win._dock_bar._thresholds, thr)
+            self.assertEqual(win._hero._thresholds, thr)
+            if win._cpu_body is not None:
+                self.assertEqual(win._cpu_body._thresholds, thr)
+            if win._thermals_body is not None:
+                self.assertEqual(win._thermals_body._thresholds, thr)
+            if win._memory_body is not None:
+                self.assertEqual(win._memory_body._thresholds, thr)
+            if win._storage_body is not None:
+                self.assertEqual(win._storage_body._thresholds, thr)
+            for gb in win._gpu_bodies.values():
+                self.assertEqual(gb._thresholds, thr)
+        finally:
+            win._quitting = True
+            win.close()
+            app.processEvents()
+
+        # Verify custom AlertThresholds drives MemoryModuleBody alert behavior
+        pal = get_theme("romulus-crt")
+        mem_body = MemoryModuleBody(pal, thresholds=AlertThresholds(ram_avail_gib=12.0))
+        try:
+            snap = SystemSnapshot(
+                hostname="host",
+                kernel="6.12",
+                uptime_s=100.0,
+                cpu=CpuMetrics("CPU", 10.0, [10.0], 3.0, 4.0, 45.0, None, 0.1, 0.1, 0.1, 4, 8),
+                memory=MemoryMetrics(100.0, 90.0, 10.0, 8.0, 4.0, 0.5, 0.0, 0.0, 0.0),
+            )
+            _summary, alert = mem_body.update_memory(snap, animate=False)
+            self.assertEqual(alert, pal.hot)
+        finally:
+            mem_body.deleteLater()
+
+    def test_r3_unified_desktop_entry_two_pass_quoting_and_cli(self) -> None:
+        """generate_desktop_entry and python3 -m rigbay.desktop --print-desktop escape spaces and % -> %%."""
+        from pathlib import Path
+        import subprocess
+        import sys
+        from rigbay.desktop import _quote_desktop_arg, generate_desktop_entry
+
+        self.assertEqual(_quote_desktop_arg("/usr/bin/rigbay"), "/usr/bin/rigbay")
+        self.assertEqual(_quote_desktop_arg("/opt/My Rigbay/%U/rigbay"), '"/opt/My Rigbay/%%U/rigbay"')
+        entry = generate_desktop_entry(_quote_desktop_arg("/opt/My Rigbay/%f/rigbay"))
+        self.assertIn("[Desktop Entry]", entry)
+        self.assertIn('Exec="/opt/My Rigbay/%%f/rigbay"', entry)
+
+        repo_root = str(Path(__file__).resolve().parent.parent)
+        proc = subprocess.run(
+            [sys.executable, "-m", "rigbay.desktop", "--print-desktop", "/opt/My Rigbay/bin%1/rigbay"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("[Desktop Entry]", proc.stdout)
+        self.assertIn('Exec="/opt/My Rigbay/bin%%1/rigbay"', proc.stdout)
+
+    def test_r3_no_workstation_specific_hardcodes_in_rigbay(self) -> None:
+        """Zero occurrences of the 5 workstation-specific hardcodes remain in rigbay/ production code."""
+        from pathlib import Path
+
+        rigbay_dir = Path(__file__).resolve().parent.parent / "rigbay"
+        banned = ("990 PRO", "Blackwell Max-Q", "/var/lib/llm-stack", "houdini20.5", "~/repos")
+        hits: list[str] = []
+        for py_file in sorted(rigbay_dir.rglob("*.py")):
+            text = py_file.read_text(encoding="utf-8", errors="ignore")
+            for needle in banned:
+                if needle in text:
+                    hits.append(f"{py_file.relative_to(rigbay_dir)}: {needle}")
+        self.assertEqual(hits, [], f"Found workstation hardcodes in rigbay/: {hits}")
+
+    def test_r3_backwards_compatible_split_ui_reexports(self) -> None:
+        """All contracted symbols remain importable from rigbay.ui.widgets, modules, and main_window."""
+        from rigbay.ui import main_window, modules, widgets
+
+        for sym in (
+            "set_style_cached",
+            "mono_font",
+            "fmt_bytes",
+            "fmt_kb",
+            "StatusTag",
+            "TerminalCursor",
+            "HeartbeatOscilloscope",
+            "AnalogTachDial",
+            "draw_dot_matrix_text",
+            "CautionBanner",
+            "SessionPeakStrip",
+            "CommandPaletteOverlay",
+            "HelpOverlay",
+            "DesignHeroBanner",
+            "OpacityBar",
+            "_SectionHeaderBar",
+            "TerminalSection",
+            "PhosphorBar",
+            "SegmentedMemBar",
+            "PhosphorScope",
+            "SpectrumEqualizer",
+            "HtopCoreMatrix",
+        ):
+            self.assertTrue(hasattr(widgets, sym), f"Missing {sym} on rigbay.ui.widgets")
+
+        for sym in (
+            "GpuModuleBody",
+            "CpuModuleBody",
+            "ThermalsModuleBody",
+            "MemoryModuleBody",
+            "BatteryModuleBody",
+            "StorageIoModuleBody",
+            "NetworkModuleBody",
+            "_ProcRow",
+            "TopProcessesDccModuleBody",
+            "_UsageRow",
+            "_ReclaimRow",
+            "DiskBreakdownModuleBody",
+            "PackagesModuleBody",
+            "_DETACHED_WORKERS",
+            "_retire_qthread",
+        ):
+            self.assertTrue(hasattr(modules, sym), f"Missing {sym} on rigbay.ui.modules")
+
+        for sym in (
+            "RigbayWindow",
+            "LHM_RELEASES_URL",
+            "_flags_for_mode",
+            "_format_uptime",
+            "_make_tray_icon",
+            "_CrtBootOverlay",
+        ):
+            self.assertTrue(hasattr(main_window, sym), f"Missing {sym} on rigbay.ui.main_window")
+
+    def test_r4_check_quality_script_passes(self) -> None:
+        """scripts/check_quality.py --skip-tests passes with exit code 0."""
+        from pathlib import Path
+        import subprocess
+        import sys
+
+        repo_root = Path(__file__).resolve().parent.parent
+        script = repo_root / "scripts" / "check_quality.py"
+        self.assertTrue(script.is_file(), "scripts/check_quality.py must exist")
+        proc = subprocess.run(
+            [sys.executable, str(script), "--skip-tests"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"check_quality.py failed:\n{proc.stdout}\n{proc.stderr}")
+
+
 if __name__ == "__main__":
     unittest.main()
