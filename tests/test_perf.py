@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import time
-from types import SimpleNamespace
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from rigbay.collectors.dcc import ProcessDccCollector
@@ -166,6 +166,7 @@ class TestPhase3Performance(unittest.TestCase):
     def test_p3_hidden_main_and_dock_bar_throttle_polling_and_stop_animations(self) -> None:
         """Hiding both HUD and Edge Dock Bar stops 30 FPS animations and slows polling; showing restores full speed."""
         from PyQt6.QtWidgets import QApplication
+
         from rigbay.config import RigbayConfig
         from rigbay.ui.main_window import RigbayWindow
 
@@ -216,6 +217,7 @@ class TestPhase3Performance(unittest.TestCase):
     def test_p4_opacity_slider_debounces_save_skips_redundant_x11_and_tray(self) -> None:
         """Dragging set_opacity across 30 steps debounces disk writes, skips tray menu rebuilds, and caches X11 atoms."""
         from PyQt6.QtWidgets import QApplication
+
         from rigbay.config import RigbayConfig
         from rigbay.ui.main_window import RigbayWindow
 
@@ -261,7 +263,9 @@ class TestPhase3Performance(unittest.TestCase):
     def test_phase3_60_tick_offscreen_benchmark(self) -> None:
         """60 offscreen ticks with all live telemetry sections expanded stay well within GUI-thread latency bounds."""
         import statistics
+
         from PyQt6.QtWidgets import QApplication
+
         from rigbay.config import RigbayConfig
         from rigbay.ui.main_window import RigbayWindow
 

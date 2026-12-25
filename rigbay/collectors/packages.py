@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import importlib.metadata as importlib_metadata
 import json
 import logging
 import os
-from pathlib import Path
 import plistlib
 import re
 import shutil
@@ -15,6 +13,8 @@ import subprocess
 import sys
 import threading
 import time
+from dataclasses import dataclass, field
+from pathlib import Path
 
 from ..platform_os import IS_MACOS, IS_WINDOWS, NO_WINDOW_FLAGS
 from .fs_safety import _is_link_or_reparse

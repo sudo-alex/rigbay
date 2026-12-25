@@ -18,7 +18,7 @@ if __name__ == "__main__":
         raise SystemExit(_run())
     except SystemExit:
         raise
-    except BaseException:
+    except BaseException as exc:
         err_log = os.environ.get("RIGBAY_ERROR_LOG", "").strip()
         if err_log:
             try:
@@ -28,5 +28,5 @@ if __name__ == "__main__":
                 pass
         if headless:
             traceback.print_exc()
-            raise SystemExit(1)
+            raise SystemExit(1) from exc
         raise

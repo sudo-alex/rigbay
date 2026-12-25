@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+import math
 from collections import deque
 from collections.abc import Callable
-import math
 
 from PyQt6.QtCore import QPointF, QRectF, Qt
 from PyQt6.QtGui import (
@@ -23,7 +23,7 @@ from ..theme import DESIGNS, ThemePalette, UIDesignSpec, is_light_palette
 from .widget_utils import _damp, _lerp_color, mono_font
 
 
-def _paint_pbar_smooth_glow(bar: "PhosphorBar", p: QPainter, w: float, h: float, c_start: QColor, c_end: QColor) -> None:
+def _paint_pbar_smooth_glow(bar: PhosphorBar, p: QPainter, w: float, h: float, c_start: QColor, c_end: QColor) -> None:
     r = h * 0.5
     track = QColor(bar._palette.bg_track)
     track.setAlpha(155)
@@ -51,7 +51,7 @@ def _paint_pbar_smooth_glow(bar: "PhosphorBar", p: QPainter, w: float, h: float,
     p.drawEllipse(QPointF(tx, r), max(1.3, r * 0.44), max(1.3, r * 0.44))
 
 
-def _paint_pbar_lcars_pills(bar: "PhosphorBar", p: QPainter, w: float, h: float, c_start: QColor, c_end: QColor) -> None:
+def _paint_pbar_lcars_pills(bar: PhosphorBar, p: QPainter, w: float, h: float, c_start: QColor, c_end: QColor) -> None:
     segs = max(6, min(14, int(w // 12)))
     gap = 2.5
     cell_w = (w - gap * (segs - 1)) / segs
@@ -80,7 +80,7 @@ def _paint_pbar_lcars_pills(bar: "PhosphorBar", p: QPainter, w: float, h: float,
             p.drawRoundedRect(rect, rad, rad)
 
 
-def _paint_pbar_eink_hairline(bar: "PhosphorBar", p: QPainter, w: float, h: float, c_start: QColor, c_end: QColor) -> None:
+def _paint_pbar_eink_hairline(bar: PhosphorBar, p: QPainter, w: float, h: float, c_start: QColor, c_end: QColor) -> None:
     track = QColor(bar._palette.bg_track)
     track.setAlpha(210)
     p.setPen(QPen(QColor(bar._palette.border_subtle), 0.9))
@@ -103,7 +103,7 @@ def _paint_pbar_eink_hairline(bar: "PhosphorBar", p: QPainter, w: float, h: floa
         p.drawLine(QPointF(px, 0.0), QPointF(px, h))
 
 
-def _paint_pbar_nerv_slant(bar: "PhosphorBar", p: QPainter, w: float, h: float, c_start: QColor, c_end: QColor) -> None:
+def _paint_pbar_nerv_slant(bar: PhosphorBar, p: QPainter, w: float, h: float, c_start: QColor, c_end: QColor) -> None:
     segs = max(8, min(bar._segments, int(w // 7)))
     skew = min(4.0, h * 0.45)
     gap = 2.0
@@ -143,7 +143,7 @@ def _paint_pbar_nerv_slant(bar: "PhosphorBar", p: QPainter, w: float, h: float, 
             p.drawPolygon(poly)
 
 
-def _paint_pbar_dot_circles(bar: "PhosphorBar", p: QPainter, w: float, h: float, c_start: QColor, c_end: QColor) -> None:
+def _paint_pbar_dot_circles(bar: PhosphorBar, p: QPainter, w: float, h: float, c_start: QColor, c_end: QColor) -> None:
     rad = max(1.8, min(3.4, (h - 1.2) * 0.5))
     diam, gap = rad * 2.0, 2.6
     segs = max(8, min(bar._segments + 4, int((w + gap) // (diam + gap))))
@@ -178,7 +178,7 @@ def _paint_pbar_dot_circles(bar: "PhosphorBar", p: QPainter, w: float, h: float,
             p.drawEllipse(QPointF(cx, cy), rad, rad)
 
 
-def _paint_pbar_pipboy_ticks(bar: "PhosphorBar", p: QPainter, w: float, h: float, c_start: QColor, c_end: QColor) -> None:
+def _paint_pbar_pipboy_ticks(bar: PhosphorBar, p: QPainter, w: float, h: float, c_start: QColor, c_end: QColor) -> None:
     bcol = QColor(bar._palette.accent)
     bcol.setAlpha(195)
     p.setPen(QPen(bcol, 1.2))
@@ -205,7 +205,7 @@ def _paint_pbar_pipboy_ticks(bar: "PhosphorBar", p: QPainter, w: float, h: float
             p.drawPoint(QPointF(tx, h * 0.5))
 
 
-def _paint_pbar_blocks_impl(bar: "PhosphorBar", p: QPainter, w: float, h: float, c_start: QColor, c_end: QColor, rounded: bool) -> None:
+def _paint_pbar_blocks_impl(bar: PhosphorBar, p: QPainter, w: float, h: float, c_start: QColor, c_end: QColor, rounded: bool) -> None:
     rad = min(2.4, h * 0.36) if rounded else 0.0
     segs = max(8, min(bar._segments, int(w // 6)))
     gap = 2.0
@@ -248,15 +248,15 @@ def _paint_pbar_blocks_impl(bar: "PhosphorBar", p: QPainter, w: float, h: float,
             p.drawRoundedRect(rect, rad, rad)
 
 
-def _paint_pbar_blocks(bar: "PhosphorBar", p: QPainter, w: float, h: float, c_start: QColor, c_end: QColor) -> None:
+def _paint_pbar_blocks(bar: PhosphorBar, p: QPainter, w: float, h: float, c_start: QColor, c_end: QColor) -> None:
     _paint_pbar_blocks_impl(bar, p, w, h, c_start, c_end, rounded=False)
 
 
-def _paint_pbar_led_pills(bar: "PhosphorBar", p: QPainter, w: float, h: float, c_start: QColor, c_end: QColor) -> None:
+def _paint_pbar_led_pills(bar: PhosphorBar, p: QPainter, w: float, h: float, c_start: QColor, c_end: QColor) -> None:
     _paint_pbar_blocks_impl(bar, p, w, h, c_start, c_end, rounded=True)
 
 
-_PHOSPHOR_BAR_PAINTERS: dict[str, Callable[["PhosphorBar", QPainter, float, float, QColor, QColor], None]] = {
+_PHOSPHOR_BAR_PAINTERS: dict[str, Callable[[PhosphorBar, QPainter, float, float, QColor, QColor], None]] = {
     "smooth_glow": _paint_pbar_smooth_glow,
     "lcars_pills": _paint_pbar_lcars_pills,
     "eink_hairline": _paint_pbar_eink_hairline,
@@ -354,7 +354,7 @@ class PhosphorBar(QWidget):
         painter_fn(self, p, w, h, c_start, c_end)
 
 
-def _mbar_colors(bar: "SegmentedMemBar") -> tuple[QColor, QColor, QColor]:
+def _mbar_colors(bar: SegmentedMemBar) -> tuple[QColor, QColor, QColor]:
     pal = bar._palette
     hot_pct = bar._thresholds.vram_pct
     c_app1 = QColor(pal.accent)
@@ -364,7 +364,7 @@ def _mbar_colors(bar: "SegmentedMemBar") -> tuple[QColor, QColor, QColor]:
     return c_app1, c_app2, c_cache
 
 
-def _paint_mbar_smooth_glow(bar: "SegmentedMemBar", p: QPainter, w: float, h: float) -> None:
+def _paint_mbar_smooth_glow(bar: SegmentedMemBar, p: QPainter, w: float, h: float) -> None:
     r = h * 0.5
     clip = QPainterPath()
     clip.addRoundedRect(QRectF(0, 0, w, h), r, r)
@@ -384,7 +384,7 @@ def _paint_mbar_smooth_glow(bar: "SegmentedMemBar", p: QPainter, w: float, h: fl
         p.fillRect(QRectF(uw + 1.5, 0, max(0.0, cw - 1.5), h), c_cache)
 
 
-def _paint_mbar_lcars_pills(bar: "SegmentedMemBar", p: QPainter, w: float, h: float) -> None:
+def _paint_mbar_lcars_pills(bar: SegmentedMemBar, p: QPainter, w: float, h: float) -> None:
     segs = max(10, min(20, int(w // 12)))
     gap = 2.5
     cell_w = (w - gap * (segs - 1)) / segs
@@ -406,7 +406,7 @@ def _paint_mbar_lcars_pills(bar: "SegmentedMemBar", p: QPainter, w: float, h: fl
         p.drawRoundedRect(rect, rad, rad)
 
 
-def _paint_mbar_eink_hairline(bar: "SegmentedMemBar", p: QPainter, w: float, h: float) -> None:
+def _paint_mbar_eink_hairline(bar: SegmentedMemBar, p: QPainter, w: float, h: float) -> None:
     pal = bar._palette
     p.setPen(QPen(QColor(pal.border_subtle), 0.9))
     p.setBrush(QColor(pal.bg_track))
@@ -424,7 +424,7 @@ def _paint_mbar_eink_hairline(bar: "SegmentedMemBar", p: QPainter, w: float, h: 
         p.drawLine(QPointF(w * frac, 1.0), QPointF(w * frac, h - 1.0))
 
 
-def _paint_mbar_dot_circles(bar: "SegmentedMemBar", p: QPainter, w: float, h: float) -> None:
+def _paint_mbar_dot_circles(bar: SegmentedMemBar, p: QPainter, w: float, h: float) -> None:
     rad = max(2.0, min(3.8, (h - 1.2) * 0.5))
     diam, gap = rad * 2.0, 2.6
     segs = max(12, min(34, int((w + gap) // (diam + gap))))
@@ -452,7 +452,7 @@ def _paint_mbar_dot_circles(bar: "SegmentedMemBar", p: QPainter, w: float, h: fl
             p.drawEllipse(QPointF(cx, cy), rad * 0.8, rad * 0.8)
 
 
-def _paint_mbar_nerv_slant(bar: "SegmentedMemBar", p: QPainter, w: float, h: float) -> None:
+def _paint_mbar_nerv_slant(bar: SegmentedMemBar, p: QPainter, w: float, h: float) -> None:
     segs = max(12, min(28, int(w // 10)))
     skew, gap = min(4.0, h * 0.45), 2.0
     cell_w = (max(8.0, w - skew - 1.0) - gap * (segs - 1)) / segs
@@ -478,7 +478,7 @@ def _paint_mbar_nerv_slant(bar: "SegmentedMemBar", p: QPainter, w: float, h: flo
         p.drawPolygon(poly)
 
 
-def _paint_mbar_pipboy_ticks(bar: "SegmentedMemBar", p: QPainter, w: float, h: float) -> None:
+def _paint_mbar_pipboy_ticks(bar: SegmentedMemBar, p: QPainter, w: float, h: float) -> None:
     bcol = QColor(bar._palette.accent)
     bcol.setAlpha(195)
     p.setPen(QPen(bcol, 1.2))
@@ -510,7 +510,7 @@ def _paint_mbar_pipboy_ticks(bar: "SegmentedMemBar", p: QPainter, w: float, h: f
             p.drawPoint(QPointF(tx, h * 0.5))
 
 
-def _paint_mbar_blocks(bar: "SegmentedMemBar", p: QPainter, w: float, h: float) -> None:
+def _paint_mbar_blocks(bar: SegmentedMemBar, p: QPainter, w: float, h: float) -> None:
     rad = 2.2 if bar._bar_style == "led_pills" else 0.0
     segs = max(14, min(30, int(w // 9)))
     gap = 2.0
@@ -536,7 +536,7 @@ def _paint_mbar_blocks(bar: "SegmentedMemBar", p: QPainter, w: float, h: float) 
         p.drawRoundedRect(rect, rad, rad)
 
 
-_SEG_MEM_BAR_PAINTERS: dict[str, Callable[["SegmentedMemBar", QPainter, float, float], None]] = {
+_SEG_MEM_BAR_PAINTERS: dict[str, Callable[[SegmentedMemBar, QPainter, float, float], None]] = {
     "smooth_glow": _paint_mbar_smooth_glow,
     "lcars_pills": _paint_mbar_lcars_pills,
     "eink_hairline": _paint_mbar_eink_hairline,

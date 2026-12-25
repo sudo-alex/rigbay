@@ -14,14 +14,14 @@ Modes:
 from __future__ import annotations
 
 import argparse
-from dataclasses import asdict, dataclass
 import json
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import sys
 import time
+from dataclasses import asdict, dataclass
+from pathlib import Path
 
 from PyQt6.QtCore import QPoint, QRect, Qt
 from PyQt6.QtGui import QColor, QFont, QImage, QPainter, QSurfaceFormat
@@ -39,7 +39,6 @@ from ..x11_effects import (
     inspect_x11_window,
     is_wayland_platform,
 )
-
 
 # High-contrast alternating checkerboard colors for unambiguous mathematical bleed measurement
 COLOR_A = QColor(255, 0, 212)   # Magenta (high R, zero G, high B)
@@ -166,7 +165,7 @@ def _measure_checkerboard_bleed(img: QImage) -> float:
         r_vals = mv[base + x0 * 4 + r_off : base + x1 * 4 : 16]
         g_vals = mv[base + x0 * 4 + g_off : base + x1 * 4 : 16]
         ty = y // TILE_SIZE
-        for tx, r_val, g_val in zip(tile_x, r_vals, g_vals):
+        for tx, r_val, g_val in zip(tile_x, r_vals, g_vals, strict=False):
             diff = r_val - g_val
             if (tx + ty) % 2 == 0:
                 rg_a.append(diff)

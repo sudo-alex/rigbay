@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import logging
-from pathlib import Path
 import re
 import socket
 import struct
 import sys
 import time
+from dataclasses import dataclass, field
+from pathlib import Path
 
 import psutil
 

@@ -5,11 +5,11 @@ from __future__ import annotations
 import argparse
 import logging
 import os
-from pathlib import Path
 import plistlib
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 
 from .platform_os import IS_MACOS, IS_WINDOWS, NO_WINDOW_FLAGS, xdg_config_home, xdg_data_home
 

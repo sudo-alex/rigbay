@@ -12,7 +12,7 @@ from ..theme import DESIGNS, ThemePalette, UIDesignSpec, hex_rgba, is_light_pale
 from .widget_utils import _damp, mono_font, set_style_cached
 
 
-def _style_header_inverted(bar: "_SectionHeaderBar") -> None:
+def _style_header_inverted(bar: _SectionHeaderBar) -> None:
     pal = bar._palette
     bar._chev.setText("[-]" if bar._expanded else "[+]")
     if bar._expanded:
@@ -28,7 +28,7 @@ def _style_header_inverted(bar: "_SectionHeaderBar") -> None:
     set_style_cached(bar._summary, f"color: {bar._alert_color or pal.text_secondary}; background: transparent;")
 
 
-def _style_header_pipboy(bar: "_SectionHeaderBar") -> None:
+def _style_header_pipboy(bar: _SectionHeaderBar) -> None:
     pal = bar._palette
     bar._chev.setText("[-]" if bar._expanded else "[+]")
     set_style_cached(bar._chev, f"color: {pal.accent}; background: transparent;")
@@ -37,7 +37,7 @@ def _style_header_pipboy(bar: "_SectionHeaderBar") -> None:
     set_style_cached(bar._summary, f"color: {bar._alert_color or pal.text_primary}; background: transparent;")
 
 
-def _style_header_nerv(bar: "_SectionHeaderBar") -> None:
+def _style_header_nerv(bar: _SectionHeaderBar) -> None:
     pal = bar._palette
     bar._chev.setText("▼" if bar._expanded else "▶")
     set_style_cached(bar._chev, f"color: {bar._alert_color or pal.hot if bar._expanded else pal.accent}; background: transparent;")
@@ -49,7 +49,7 @@ def _style_header_nerv(bar: "_SectionHeaderBar") -> None:
     set_style_cached(bar._summary, f"color: {bar._alert_color or pal.accent2}; background: transparent;")
 
 
-def _style_header_dot(bar: "_SectionHeaderBar") -> None:
+def _style_header_dot(bar: _SectionHeaderBar) -> None:
     pal = bar._palette
     bar._chev.setText("●" if bar._expanded else "○")
     dot_col = bar._alert_color or (pal.accent2 if bar._expanded else pal.text_muted)
@@ -59,7 +59,7 @@ def _style_header_dot(bar: "_SectionHeaderBar") -> None:
     set_style_cached(bar._summary, f"color: {bar._alert_color or pal.text_secondary}; background: transparent;")
 
 
-def _style_header_lcars(bar: "_SectionHeaderBar") -> None:
+def _style_header_lcars(bar: _SectionHeaderBar) -> None:
     pal = bar._palette
     ink = pal.bg_ink
     bar._chev.setText("●" if bar._expanded else "○")
@@ -69,7 +69,7 @@ def _style_header_lcars(bar: "_SectionHeaderBar") -> None:
     set_style_cached(bar._summary, f"color: {ink if bar._expanded else (bar._alert_color or pal.accent2)}; background: transparent;")
 
 
-def _style_header_eink(bar: "_SectionHeaderBar") -> None:
+def _style_header_eink(bar: _SectionHeaderBar) -> None:
     pal = bar._palette
     bar._chev.setText("■" if bar._expanded else "□")
     set_style_cached(bar._chev, f"color: {bar._alert_color or pal.accent}; background: transparent;")
@@ -78,7 +78,7 @@ def _style_header_eink(bar: "_SectionHeaderBar") -> None:
     set_style_cached(bar._summary, f"color: {bar._alert_color or pal.text_secondary}; background: transparent;")
 
 
-def _style_header_studio(bar: "_SectionHeaderBar") -> None:
+def _style_header_studio(bar: _SectionHeaderBar) -> None:
     pal = bar._palette
     bar._chev.setText("▾" if bar._expanded else "▸")
     set_style_cached(bar._chev, f"color: {pal.text_secondary}; background: transparent;")
@@ -90,7 +90,7 @@ def _style_header_studio(bar: "_SectionHeaderBar") -> None:
     set_style_cached(bar._summary, f"color: {bar._alert_color or pal.text_secondary}; background: transparent;")
 
 
-def _style_header_glass(bar: "_SectionHeaderBar") -> None:
+def _style_header_glass(bar: _SectionHeaderBar) -> None:
     pal = bar._palette
     bar._chev.setText("●" if bar._expanded else "○")
     set_style_cached(bar._chev, f"color: {bar._alert_color or pal.accent}; background: transparent;")
@@ -99,7 +99,7 @@ def _style_header_glass(bar: "_SectionHeaderBar") -> None:
     set_style_cached(bar._summary, f"color: {bar._alert_color or pal.text_secondary}; background: transparent;")
 
 
-_HEADER_STYLE_DISPATCH: dict[str, Callable[["_SectionHeaderBar"], None]] = {
+_HEADER_STYLE_DISPATCH: dict[str, Callable[[_SectionHeaderBar], None]] = {
     "inverted": _style_header_inverted,
     "pipboy_notch": _style_header_pipboy,
     "nerv_chevron": _style_header_nerv,
@@ -111,7 +111,7 @@ _HEADER_STYLE_DISPATCH: dict[str, Callable[["_SectionHeaderBar"], None]] = {
 }
 
 
-def _paint_header_inverted(bar: "_SectionHeaderBar", p: QPainter, r: QRectF) -> None:
+def _paint_header_inverted(bar: _SectionHeaderBar, p: QPainter, r: QRectF) -> None:
     pal = bar._palette
     if bar._expanded:
         fill = QColor(bar._alert_color or pal.accent)
@@ -128,7 +128,7 @@ def _paint_header_inverted(bar: "_SectionHeaderBar", p: QPainter, r: QRectF) -> 
     p.drawRect(r)
 
 
-def _paint_header_pipboy(bar: "_SectionHeaderBar", p: QPainter, r: QRectF) -> None:
+def _paint_header_pipboy(bar: _SectionHeaderBar, p: QPainter, r: QRectF) -> None:
     pal = bar._palette
     bg = QColor(pal.bg_card_alt)
     bg.setAlpha(95 if bar._hovered else (55 if bar._expanded else 35))
@@ -146,7 +146,7 @@ def _paint_header_pipboy(bar: "_SectionHeaderBar", p: QPainter, r: QRectF) -> No
         p.drawLine(r.bottomLeft(), r.bottomRight())
 
 
-def _paint_header_nerv(bar: "_SectionHeaderBar", p: QPainter, r: QRectF) -> None:
+def _paint_header_nerv(bar: _SectionHeaderBar, p: QPainter, r: QRectF) -> None:
     pal = bar._palette
     ch = 8.0
     poly = QPolygonF([
@@ -171,7 +171,7 @@ def _paint_header_nerv(bar: "_SectionHeaderBar", p: QPainter, r: QRectF) -> None
         p.drawLine(QPointF(r.left() + 4.0, r.bottom()), QPointF(r.right() - 2.0, r.bottom()))
 
 
-def _paint_header_dot(bar: "_SectionHeaderBar", p: QPainter, r: QRectF) -> None:
+def _paint_header_dot(bar: _SectionHeaderBar, p: QPainter, r: QRectF) -> None:
     pal = bar._palette
     bg = QColor(pal.bg_card)
     bg.setAlpha(122 if bar._hovered else (92 if bar._expanded else 56))
@@ -182,7 +182,7 @@ def _paint_header_dot(bar: "_SectionHeaderBar", p: QPainter, r: QRectF) -> None:
     p.drawRoundedRect(r, float(bar._design.card_radius), float(bar._design.card_radius))
 
 
-def _paint_header_lcars(bar: "_SectionHeaderBar", p: QPainter, r: QRectF) -> None:
+def _paint_header_lcars(bar: _SectionHeaderBar, p: QPainter, r: QRectF) -> None:
     pal = bar._palette
     cap_w = max(40.0, float(bar._code.geometry().right()) + 6.0) if bar._code.width() > 0 else 44.0
     bar_col = QColor(bar._alert_color or (pal.accent if bar._expanded else pal.accent2))
@@ -205,7 +205,7 @@ def _paint_header_lcars(bar: "_SectionHeaderBar", p: QPainter, r: QRectF) -> Non
     p.fillRect(QRectF(r.left() + cap_w, r.top(), 3.5 if bar._expanded else 3.0, r.height()), QColor(pal.bg_ink))
 
 
-def _paint_header_eink(bar: "_SectionHeaderBar", p: QPainter, r: QRectF) -> None:
+def _paint_header_eink(bar: _SectionHeaderBar, p: QPainter, r: QRectF) -> None:
     pal = bar._palette
     bg = QColor(pal.bg_card_alt)
     bg.setAlpha(190 if bar._hovered else (155 if bar._expanded else 105))
@@ -218,7 +218,7 @@ def _paint_header_eink(bar: "_SectionHeaderBar", p: QPainter, r: QRectF) -> None
         p.fillRect(QRectF(r.left(), r.top(), 3.0, r.height()), QColor(bar._alert_color or pal.accent))
 
 
-def _paint_header_studio(bar: "_SectionHeaderBar", p: QPainter, r: QRectF) -> None:
+def _paint_header_studio(bar: _SectionHeaderBar, p: QPainter, r: QRectF) -> None:
     pal = bar._palette
     bg = QColor(pal.bg_card_alt)
     bg.setAlpha(135 if bar._hovered else (95 if bar._expanded else 65))
@@ -229,7 +229,7 @@ def _paint_header_studio(bar: "_SectionHeaderBar", p: QPainter, r: QRectF) -> No
     p.drawRoundedRect(r, float(bar._design.card_radius), float(bar._design.card_radius))
 
 
-def _paint_header_glass(bar: "_SectionHeaderBar", p: QPainter, r: QRectF) -> None:
+def _paint_header_glass(bar: _SectionHeaderBar, p: QPainter, r: QRectF) -> None:
     pal = bar._palette
     bg = QColor(pal.bg_card)
     bg.setAlpha(115 if bar._hovered else (80 if bar._expanded else 54))
@@ -246,7 +246,7 @@ def _paint_header_glass(bar: "_SectionHeaderBar", p: QPainter, r: QRectF) -> Non
         p.drawRoundedRect(QRectF(r.left() + 1.5, r.top() + 5.0, 2.5, r.height() - 10.0), 1.2, 1.2)
 
 
-_HEADER_PAINT_DISPATCH: dict[str, Callable[["_SectionHeaderBar", QPainter, QRectF], None]] = {
+_HEADER_PAINT_DISPATCH: dict[str, Callable[[_SectionHeaderBar, QPainter, QRectF], None]] = {
     "inverted": _paint_header_inverted,
     "pipboy_notch": _paint_header_pipboy,
     "nerv_chevron": _paint_header_nerv,
@@ -382,7 +382,7 @@ class _SectionHeaderBar(QFrame):
         _HEADER_PAINT_DISPATCH.get(self._design.header_style, _paint_header_glass)(self, p, r)
 
 
-def _paint_section_rounded(sec: "TerminalSection", p: QPainter, r: QRectF, bg: QColor) -> None:
+def _paint_section_rounded(sec: TerminalSection, p: QPainter, r: QRectF, bg: QColor) -> None:
     rad = float(sec._design.card_radius)
     r_box = r.adjusted(0.0, 2.0, 0.0, 0.0)
     p.setPen(QPen(QColor(sec._palette.border_subtle), 0.9))
@@ -390,7 +390,7 @@ def _paint_section_rounded(sec: "TerminalSection", p: QPainter, r: QRectF, bg: Q
     p.drawRoundedRect(r_box, rad, rad)
 
 
-def _paint_section_lcars(sec: "TerminalSection", p: QPainter, r: QRectF, bg: QColor) -> None:
+def _paint_section_lcars(sec: TerminalSection, p: QPainter, r: QRectF, bg: QColor) -> None:
     pal = sec._palette
     r_box = r.adjusted(0.0, 2.0, 0.0, 0.0)
     p.setPen(Qt.PenStyle.NoPen)
@@ -407,7 +407,7 @@ def _paint_section_lcars(sec: "TerminalSection", p: QPainter, r: QRectF, bg: QCo
     p.drawRoundedRect(r_box, 8.0, 8.0)
 
 
-def _paint_section_eink(sec: "TerminalSection", p: QPainter, r: QRectF, bg: QColor) -> None:
+def _paint_section_eink(sec: TerminalSection, p: QPainter, r: QRectF, bg: QColor) -> None:
     p.fillRect(r, bg)
     p.setPen(QPen(QColor(sec._palette.border_subtle), 0.9))
     p.drawLine(r.topLeft(), r.bottomLeft())
@@ -415,7 +415,7 @@ def _paint_section_eink(sec: "TerminalSection", p: QPainter, r: QRectF, bg: QCol
     p.drawLine(r.bottomRight(), r.topRight())
 
 
-def _paint_section_nerv(sec: "TerminalSection", p: QPainter, r: QRectF, bg: QColor) -> None:
+def _paint_section_nerv(sec: TerminalSection, p: QPainter, r: QRectF, bg: QColor) -> None:
     ch = 7.0
     poly = QPolygonF([
         r.topLeft(),
@@ -439,7 +439,7 @@ def _paint_section_nerv(sec: "TerminalSection", p: QPainter, r: QRectF, bg: QCol
     ]))
 
 
-def _paint_section_bracket(sec: "TerminalSection", p: QPainter, r: QRectF, bg: QColor) -> None:
+def _paint_section_bracket(sec: TerminalSection, p: QPainter, r: QRectF, bg: QColor) -> None:
     pal = sec._palette
     hs = sec._design.header_style
     p.fillRect(r, bg)
@@ -458,7 +458,7 @@ def _paint_section_bracket(sec: "TerminalSection", p: QPainter, r: QRectF, bg: Q
     p.drawLine(r.bottomRight(), QPointF(r.right() - 5, r.bottom()))
 
 
-_SECTION_PAINT_DISPATCH: dict[str, Callable[["TerminalSection", QPainter, QRectF, QColor], None]] = {
+_SECTION_PAINT_DISPATCH: dict[str, Callable[[TerminalSection, QPainter, QRectF, QColor], None]] = {
     "studio_pill": _paint_section_rounded,
     "glass_glow": _paint_section_rounded,
     "dot_pill": _paint_section_rounded,

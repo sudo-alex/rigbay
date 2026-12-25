@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import logging
 import os
-from pathlib import Path
 import platform
 import re
 import sys
 import threading
 import time
+from dataclasses import dataclass, field
+from pathlib import Path
 
 import psutil
 

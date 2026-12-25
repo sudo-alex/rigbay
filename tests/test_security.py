@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from http.server import BaseHTTPRequestHandler, HTTPServer
 import os
 import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from unittest.mock import patch
 
 from rigbay.collectors.llm import LlmCollector
@@ -105,9 +105,10 @@ class TestPhase1Security(unittest.TestCase):
 
     def test_s2_safe_rm_allowlist_and_planted_symlink_rejection(self) -> None:
         """safe_glob_dirs and safe_rm_command reject symlinks, foreign owners, and non-cache paths."""
-        from pathlib import Path
         import tempfile
+        from pathlib import Path
         from types import SimpleNamespace
+
         from rigbay.collectors.dcc import safe_glob_dirs, safe_rm_command
 
         with tempfile.TemporaryDirectory() as td:
@@ -164,11 +165,13 @@ class TestPhase1Security(unittest.TestCase):
 
     def test_s3_config_0600_atomic_create_0700_dir_and_password_key_prompt(self) -> None:
         """Config dir is created 0700, saves stay 0600 (never 0644), and API key dialog uses Password mode with empty prefill."""
-        from pathlib import Path
         import stat
         import sys
         import tempfile
+        from pathlib import Path
+
         from PyQt6.QtWidgets import QApplication, QLineEdit
+
         from rigbay.config import RigbayConfig
         from rigbay.ui.main_window import RigbayWindow
 
@@ -224,12 +227,14 @@ class TestPhase1Security(unittest.TestCase):
 
     def test_s4_single_instance_ipc_socket_private_path_and_stale_recovery(self) -> None:
         """POSIX single-instance socket uses private 0700 dir (not shared /tmp), enforces <=100B, and recovers stale files."""
-        from pathlib import Path
         import stat
         import sys
         import tempfile
+        from pathlib import Path
+
         from PyQt6.QtNetwork import QLocalServer
         from PyQt6.QtWidgets import QApplication
+
         from rigbay.__main__ import _resolve_ipc_server_name
 
         if sys.platform == "win32":
@@ -287,8 +292,8 @@ class TestPhase1Security(unittest.TestCase):
 
     def test_s5_workflows_least_privilege_and_sha_pinning(self) -> None:
         """GitHub Actions workflows enforce top-level contents: read and pin every action to a 40-char commit SHA."""
-        from pathlib import Path
         import re
+        from pathlib import Path
 
         wf_dir = Path(__file__).resolve().parent.parent / ".github" / "workflows"
         files = sorted(wf_dir.glob("*.yml"))
@@ -309,10 +314,10 @@ class TestPhase1Security(unittest.TestCase):
 
     def test_s6_https_endpoint_scheme_preserved_and_install_sh_xdg_quoting(self) -> None:
         """Explicit https:// LLM endpoint keeps https:// (never downgraded to http://) and install.sh quotes Exec= + honors XDG."""
-        from pathlib import Path
         import subprocess
         import sys
         import tempfile
+        from pathlib import Path
 
         # 1) Explicit https:// endpoint stays https:// in LlmMetrics.endpoint
         col = LlmCollector(endpoint="https://llm.internal:8443", auto_start=False)

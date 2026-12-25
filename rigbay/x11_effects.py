@@ -8,10 +8,10 @@ from __future__ import annotations
 
 import atexit
 import ctypes
-from dataclasses import dataclass
 import logging
 import os
 import threading
+from dataclasses import dataclass
 from typing import Any
 
 from PyQt6.QtGui import QImage

@@ -5,9 +5,9 @@ from __future__ import annotations
 import glob
 import logging
 import os
-from pathlib import Path
 import re
 import signal
+from pathlib import Path
 
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import (
@@ -699,7 +699,7 @@ class ThermalsModuleBody(QWidget):
             self._row_sig = sig
             self._rebuild_grid(rows)
 
-        for (lk, lv), (_k, val, col) in zip(self._cells, rows):
+        for (lk, lv), (_k, val, col) in zip(self._cells, rows, strict=True):
             set_style_cached(lk, f"color: {pal.text_muted};")
             lv.setText(val)
             set_style_cached(lv, f"color: {col};")
@@ -1149,7 +1149,7 @@ class StorageIoModuleBody(QWidget):
         nvme_hot = self._thresholds.nvme_temp_c
         nvme_warn = max(45.0, nvme_hot - 10.0)
         alert: str | None = None
-        for (l1, l2, l3), d in zip(self._disk_rows, sto.disks):
+        for (l1, l2, l3), d in zip(self._disk_rows, sto.disks, strict=False):
             l1.setText(f"{d.device} · {_shorten_disk_model(d.model)}")
             set_style_cached(l1, f"color: {pal.text_secondary};")
             l2.setText(f"{d.total_iops:5.0f} IOPS · {d.total_mb_s:4.1f}M/s")
@@ -1177,7 +1177,7 @@ class StorageIoModuleBody(QWidget):
             row.hide()
             row.setParent(None)
             row.deleteLater()
-        for row, m in zip(self._mount_rows, mounts):
+        for row, m in zip(self._mount_rows, mounts, strict=True):
             row.update_mount(m, animate=animate)
 
     def _render_storage(self, sto: StorageSnapshot, animate: bool = True) -> tuple[str, str | None]:

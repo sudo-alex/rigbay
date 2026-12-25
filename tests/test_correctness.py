@@ -140,10 +140,12 @@ class TestPhase2Correctness(unittest.TestCase):
 
     def test_c4_dir_size_fast_truncation_flag_and_lower_bound_rendering(self) -> None:
         """_dir_size_fast reports truncated=True when max_entries is exceeded, and UI displays '≥' lower-bound markers."""
-        from pathlib import Path
         import tempfile
         import threading
+        from pathlib import Path
+
         from PyQt6.QtWidgets import QLabel
+
         from rigbay.collectors.storage import DirEntryUsage, _dir_size_fast
         from rigbay.theme import get_theme
         from rigbay.ui.modules import _UsageRow
@@ -206,7 +208,9 @@ class TestPhase2Correctness(unittest.TestCase):
         import threading
         import time
         from unittest.mock import patch
+
         from PyQt6.QtCore import QThread
+
         from rigbay.collectors.packages import PackageCollector, PackageInventory
         from rigbay.theme import get_theme
         from rigbay.ui.modules import _DETACHED_WORKERS, PackagesModuleBody, _retire_qthread
@@ -260,8 +264,8 @@ class TestPhase2Correctness(unittest.TestCase):
 
     def test_c7_hostile_config_values_never_crash_and_backup_repaired(self) -> None:
         """Hostile config.json values (1e999, NaN, null profile opacity, deep nesting, 10MB) never crash startup or slots."""
-        from pathlib import Path
         import tempfile
+        from pathlib import Path
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -317,11 +321,13 @@ class TestPhase2Correctness(unittest.TestCase):
     def test_c8_negative_coords_caution_keys_regexes_sizes_kernels_and_bg_path(self) -> None:
         """Verify all 7 C8 correctness fixes: negative x/y, caution dismissal keys, anchored process tags, sizes, kernels, relative bg path."""
         import os
-        from pathlib import Path
         import tempfile
+        from pathlib import Path
         from unittest.mock import MagicMock, patch
+
         from PyQt6.QtCore import QPoint, QRect, Qt
         from PyQt6.QtTest import QTest
+
         from rigbay.collectors.gpu import classify_process_tag
         from rigbay.collectors.packages import _parse_human_size_kb
         from rigbay.collectors.storage import detect_old_kernels_from_dpkg_status
@@ -417,6 +423,7 @@ class TestPhase2Correctness(unittest.TestCase):
     def test_windows_lhm_setup_menu_and_releases_link(self) -> None:
         """Windows menu & command palette expose LibreHardwareMonitor setup link; hidden on Linux."""
         from unittest.mock import MagicMock, patch
+
         from rigbay.ui.main_window import LHM_RELEASES_URL
 
         app = QApplication.instance() or QApplication([])
@@ -458,9 +465,10 @@ class TestPhase2Correctness(unittest.TestCase):
 
     def test_prerelease_hardening_regressions(self) -> None:
         """Verify 400-digit JSON ints, malformed IPv6 URLs, CautionBanner subset dismiss, and blur cache sync."""
-        from pathlib import Path
         import tempfile
+        from pathlib import Path
         from unittest.mock import patch
+
         from rigbay.collectors.llm import _normalize_explicit_endpoint
         from rigbay.platform_os import open_path, open_url
         from rigbay.theme import get_theme
@@ -551,6 +559,7 @@ class TestR1Regressions(unittest.TestCase):
     def test_r1_command_palette_single_emit_on_click_and_activate(self) -> None:
         """CommandPaletteOverlay emits command_chosen once when both itemClicked and itemActivated fire."""
         from PyQt6.QtWidgets import QWidget
+
         from rigbay.theme import get_theme
         from rigbay.ui.widgets import CommandPaletteOverlay
 
@@ -577,6 +586,7 @@ class TestR1Regressions(unittest.TestCase):
     def test_r1_tray_menu_rebuild_no_submenu_leak(self) -> None:
         """Repeated win._tray_menu rebuilds do not accumulate leaked child QMenu objects."""
         from unittest.mock import MagicMock
+
         from PyQt6.QtWidgets import QMenu
 
         app = QApplication.instance() or QApplication([])
@@ -613,7 +623,9 @@ class TestR1Regressions(unittest.TestCase):
         """_ProcRow._confirm_kill fails closed on psutil.Error/OSError and aborts on create_time mismatch."""
         import sys
         from unittest.mock import MagicMock, patch
+
         import psutil
+
         from rigbay.collectors.dcc import TopProcessEntry
         from rigbay.theme import get_theme
         from rigbay.ui.modules import _ProcRow
@@ -672,6 +684,7 @@ class TestR1Regressions(unittest.TestCase):
     def test_r1_llm_prometheus_ignores_non_finite(self) -> None:
         """parse_prometheus_metrics and LlmCollector ignore +Inf/-Inf/NaN safely."""
         import math
+
         from rigbay.collectors.llm import LlmCollector, parse_prometheus_metrics
 
         payload = (
@@ -697,9 +710,10 @@ class TestR1Regressions(unittest.TestCase):
     def test_r1_verify_live_capture_failure_does_not_fallback(self) -> None:
         """run_verify(live=True) fails cleanly with non-zero exit when live screen capture returns None."""
         import json
-        from pathlib import Path
         import tempfile
+        from pathlib import Path
         from unittest.mock import patch
+
         from rigbay.tools import verify
         from rigbay.x11_effects import X11DiagInfo
 
@@ -726,8 +740,9 @@ class TestR1Regressions(unittest.TestCase):
         """v2 (-1,-1) migrates to (None,None), v3 (-1,-1) persists, null opacity_mode->off, and valid tilde/slash skip .repaired."""
         import json
         import os
-        from pathlib import Path
         import tempfile
+        from pathlib import Path
+
         from rigbay.config import CONFIG_SCHEMA_VERSION
 
         self.assertEqual(CONFIG_SCHEMA_VERSION, 3)
@@ -870,9 +885,10 @@ class TestR1Regressions(unittest.TestCase):
     def test_r1_cli_session_only_profile_precedence_and_unknown_profile(self) -> None:
         """CLI overrides never overwrite config.json, --profile respects explicit CLI flags, and unknown --profile fails."""
         import json
-        from pathlib import Path
         import tempfile
+        from pathlib import Path
         from unittest.mock import patch
+
         from rigbay.__main__ import main as cli_main
 
         app = QApplication.instance() or QApplication([])
@@ -937,6 +953,7 @@ class TestR2Regressions(unittest.TestCase):
         """_get_cardinal_prop rejects actual_fmt != 32; grab_x11_root_region clips negative origins cleanly."""
         import ctypes
         from unittest.mock import MagicMock, patch
+
         from rigbay import x11_effects
 
         # 1) _get_cardinal_prop format check
@@ -945,10 +962,12 @@ class TestR2Regressions(unittest.TestCase):
             fake_x11.XInternAtom.return_value = 42
             val_buf = (ctypes.c_ulong * 1)(0x12345678)
 
-            def _fake_get_prop(_dpy, _wid, _atom, _off, _len, _del, _req, _at, afmt, nitems, _ba, prop_p, _fv=fmt_val):
+            def _fake_get_prop(
+                _dpy, _wid, _atom, _off, _len, _del, _req, _at, afmt, nitems, _ba, prop_p, _fv=fmt_val, _vb=val_buf
+            ):
                 afmt._obj.value = _fv
                 nitems._obj.value = 1
-                prop_p._obj.value = ctypes.addressof(val_buf)
+                prop_p._obj.value = ctypes.addressof(_vb)
                 return 0
 
             fake_x11.XGetWindowProperty.side_effect = _fake_get_prop
@@ -985,10 +1004,11 @@ class TestR2Regressions(unittest.TestCase):
     def test_r2_dcc_links_64core_and_cache_thread_restart(self) -> None:
         """Intermediate link checks respect symlinked allowed root; 64-core single-thread games kept; cache thread restarts."""
         import os
-        from pathlib import Path
         import tempfile
+        from pathlib import Path
         from types import SimpleNamespace
         from unittest.mock import patch
+
         from rigbay.collectors.dcc import (
             ProcessDccCollector,
             _has_intermediate_link_under_root,
@@ -1065,9 +1085,10 @@ class TestR2Regressions(unittest.TestCase):
     def test_r2_system_removed_dataclasses_lhm_fahrenheit_backoff_and_non_composite_nvme(self) -> None:
         """ProcessBrief/WorkloadBadge removed; LHM converts °F and backs off; non-Composite NVMe hwmon exposed."""
         import os
-        from pathlib import Path
         import tempfile
+        from pathlib import Path
         from unittest.mock import patch
+
         from rigbay import collectors
         from rigbay.collectors.system import (
             SystemCollector,
@@ -1134,6 +1155,7 @@ class TestR2Regressions(unittest.TestCase):
     def test_r2_llm_models_backoff_llama_server_skip_and_listen_eq(self) -> None:
         """LlmCollector backs off failed /v1/models, skips llama-swap probes for llama-server, parses --listen=host:port."""
         from unittest.mock import patch
+
         from rigbay.collectors.llm import LlmCollector, _discover_llm_ports_from_proc
 
         # 1) /v1/models failure backoff
@@ -1185,9 +1207,10 @@ class TestR2Regressions(unittest.TestCase):
 
     def test_r2_gpu_nvml_partial_init_shutdown_and_amd_power1_input(self) -> None:
         """NVML partial init calls nvmlShutdown(); AMD power1_average=='0' falls back to power1_input."""
-        from pathlib import Path
         import tempfile
+        from pathlib import Path
         from unittest.mock import MagicMock, patch
+
         from rigbay.collectors.gpu import GpuCollector
 
         fake_lib = MagicMock()
@@ -1221,6 +1244,7 @@ class TestR2Regressions(unittest.TestCase):
     def test_r2_network_ipv6_and_fresh_boot_service_discovery(self) -> None:
         """Real IPv6 decoding and fresh-boot (< 4s monotonic) service discovery both work."""
         from unittest.mock import patch
+
         from rigbay.collectors.network import NetworkCollector, parse_proc_net_tcp
 
         v6 = (
@@ -1246,11 +1270,12 @@ class TestR2Regressions(unittest.TestCase):
 
     def test_r2_packages_zero_bytes_scoop_junction_and_cancellable_reap(self) -> None:
         """_parse_human_size_kb('0 B')==0; Scoop detects reparse junctions; _run_cmd_cancellable reaps on cancel."""
-        from pathlib import Path
         import subprocess
         import tempfile
         import threading
+        from pathlib import Path
         from unittest.mock import MagicMock, patch
+
         from rigbay.collectors.packages import PackageCollector, _parse_human_size_kb, _run_cmd_cancellable
 
         self.assertEqual(_parse_human_size_kb("0 B"), 0)
@@ -1290,10 +1315,11 @@ class TestR2Regressions(unittest.TestCase):
 
     def test_r2_storage_mounts_bg_dir_size_root_multi_reclaim_and_bpo_kernel(self) -> None:
         """StorageCollector closes cleanly; _dir_size_fast scans SKIP_ROOT_DIRS root; multi-path reclaim covers all; ~bpo sorts older."""
-        from pathlib import Path
         import tempfile
         import threading
+        from pathlib import Path
         from unittest.mock import patch
+
         from rigbay.collectors.storage import (
             DiskUsageScanner,
             StorageCollector,
@@ -1345,9 +1371,10 @@ class TestR2Regressions(unittest.TestCase):
 
     def test_r2_hardware_theme_and_platform_os(self) -> None:
         """nvme_count detects model name; Apple Silicon enables LLM preset; multi-battery aggregates; contrast & open_url guards."""
-        from pathlib import Path
         import tempfile
+        from pathlib import Path
         from unittest.mock import MagicMock, patch
+
         from rigbay.collectors.gpu import GpuMetrics
         from rigbay.collectors.storage import DiskIoMetrics, StorageSnapshot
         from rigbay.collectors.system import CpuMetrics, MemoryMetrics, SystemSnapshot
@@ -1412,12 +1439,14 @@ class TestR2Regressions(unittest.TestCase):
 
     def test_r2_ui_repaint_gating_lifecycle_profile_opacity_mode_and_clamping(self) -> None:
         """Idle repaint gating, quit_app geometry guard, auto_fit height preservation, profile opacity_mode, pipboy_ticks, bounds checks, and clamping."""
-        from pathlib import Path
         import tempfile
+        from pathlib import Path
         from unittest.mock import patch
+
         from PyQt6.QtCore import QPointF, Qt
         from PyQt6.QtGui import QMouseEvent
         from PyQt6.QtWidgets import QApplication, QWidget
+
         from rigbay.collectors.storage import DirEntryUsage, ReclaimItem
         from rigbay.theme import DESIGNS, get_theme
         from rigbay.ui.dock_bar import EdgeDockBar
@@ -1558,9 +1587,9 @@ class TestR2Regressions(unittest.TestCase):
 class TestR3R4Regressions(unittest.TestCase):
     def test_r3_non_circular_imports_dcc_and_storage_via_fs_safety(self) -> None:
         """rigbay.collectors.dcc and rigbay.collectors.storage import cleanly in either order via fs_safety."""
-        from pathlib import Path
         import subprocess
         import sys
+        from pathlib import Path
 
         repo_root = str(Path(__file__).resolve().parent.parent)
         for stmt in (
@@ -1642,9 +1671,10 @@ class TestR3R4Regressions(unittest.TestCase):
 
     def test_r3_unified_desktop_entry_two_pass_quoting_and_cli(self) -> None:
         """generate_desktop_entry and python3 -m rigbay.desktop --print-desktop escape spaces and % -> %%."""
-        from pathlib import Path
         import subprocess
         import sys
+        from pathlib import Path
+
         from rigbay.desktop import _quote_desktop_arg, generate_desktop_entry
 
         self.assertEqual(_quote_desktop_arg("/usr/bin/rigbay"), "/usr/bin/rigbay")
@@ -1743,10 +1773,10 @@ class TestR3R4Regressions(unittest.TestCase):
         """Verify backup 0600 mode, CLI --view height/mid-session preservation, in-place label restyling, and collector fixes."""
         import json
         import os
-        from pathlib import Path
         import stat
         import sys
         import tempfile
+        from pathlib import Path
         from unittest.mock import patch
 
         from PyQt6.QtWidgets import QApplication
@@ -1871,9 +1901,9 @@ class TestR3R4Regressions(unittest.TestCase):
 
     def test_r4_check_quality_script_passes(self) -> None:
         """scripts/check_quality.py --skip-tests passes with exit code 0."""
-        from pathlib import Path
         import subprocess
         import sys
+        from pathlib import Path
 
         repo_root = Path(__file__).resolve().parent.parent
         script = repo_root / "scripts" / "check_quality.py"

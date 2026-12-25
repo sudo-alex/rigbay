@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import glob
 import http.client
 import json
 import logging
 import os
-from pathlib import Path
 import platform
 import re
 import socket
@@ -18,6 +16,8 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from dataclasses import dataclass, field
+from pathlib import Path
 
 import psutil
 
@@ -732,7 +732,7 @@ class SystemCollector:
             return None
         totals: list[float] = []
         splits: list[tuple[float, float, float]] = []
-        for (pu, ps, piw, _pidle, pt), (cu, cs, ciw, _cidle, ct) in zip(self._prev_core_stat, cur):
+        for (pu, ps, piw, _pidle, pt), (cu, cs, ciw, _cidle, ct) in zip(self._prev_core_stat, cur, strict=True):
             dt = ct - pt
             if dt <= 0:
                 totals.append(0.0)

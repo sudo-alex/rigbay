@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 import math
+from collections.abc import Callable
 
 from PyQt6.QtCore import QPointF, QRectF, Qt
 from PyQt6.QtGui import QColor, QPainter, QPainterPath, QPen, QPolygonF
@@ -250,7 +250,7 @@ _HERO_HEIGHTS: dict[str, int] = {
 }
 
 
-def _paint_hero_corp(hero: "DesignHeroBanner", p: QPainter, r: QRectF) -> None:
+def _paint_hero_corp(hero: DesignHeroBanner, p: QPainter, r: QRectF) -> None:
     pal = hero._palette
     bg = QColor(pal.bg_card_alt)
     bg.setAlpha(95)
@@ -276,7 +276,7 @@ def _paint_hero_corp(hero: "DesignHeroBanner", p: QPainter, r: QRectF) -> None:
     p.drawText(plate, Qt.AlignmentFlag.AlignCenter, pal.unit_code)
 
 
-def _paint_hero_pipboy(hero: "DesignHeroBanner", p: QPainter, r: QRectF) -> None:
+def _paint_hero_pipboy(hero: DesignHeroBanner, p: QPainter, r: QRectF) -> None:
     pal = hero._palette
     mid_y = r.center().y()
     p.setPen(QPen(QColor(pal.accent), 1.5))
@@ -289,7 +289,7 @@ def _paint_hero_pipboy(hero: "DesignHeroBanner", p: QPainter, r: QRectF) -> None
     p.drawText(r, Qt.AlignmentFlag.AlignCenter, f"╡ {pal.corp_banner} · {pal.unit_code} ╞")
 
 
-def _paint_hero_magi(hero: "DesignHeroBanner", p: QPainter, r: QRectF) -> None:
+def _paint_hero_magi(hero: DesignHeroBanner, p: QPainter, r: QRectF) -> None:
     pal = hero._palette
     bg = QColor(pal.bg_card)
     bg.setAlpha(125)
@@ -322,7 +322,7 @@ def _paint_hero_magi(hero: "DesignHeroBanner", p: QPainter, r: QRectF) -> None:
     _paint_magi_nodes(hero, p, r)
 
 
-def _paint_magi_nodes(hero: "DesignHeroBanner", p: QPainter, r: QRectF) -> None:
+def _paint_magi_nodes(hero: DesignHeroBanner, p: QPainter, r: QRectF) -> None:
     pal = hero._palette
     thr = hero._thresholds
     pwr_hot = hero._pwr_lim > 0 and (hero._pwr_w / hero._pwr_lim) > 0.85
@@ -353,7 +353,7 @@ def _paint_magi_nodes(hero: "DesignHeroBanner", p: QPainter, r: QRectF) -> None:
         p.drawText(nr, Qt.AlignmentFlag.AlignCenter, label)
 
 
-def _dot_hero_gpu_cols(hero: "DesignHeroBanner") -> list[tuple[str, str, str, bool]]:
+def _dot_hero_gpu_cols(hero: DesignHeroBanner) -> list[tuple[str, str, str, bool]]:
     thr = hero._thresholds
     vram_hot = hero._vram_tot > 0 and (hero._vram_used / hero._vram_tot) * 100.0 >= thr.vram_pct
     cpu_hot = hero._cpu_pct > 85.0 or (hero._cpu_temp is not None and hero._cpu_temp >= thr.cpu_temp_c)
@@ -369,7 +369,7 @@ def _dot_hero_gpu_cols(hero: "DesignHeroBanner") -> list[tuple[str, str, str, bo
     ]
 
 
-def _dot_hero_ram_cols(hero: "DesignHeroBanner") -> list[tuple[str, str, str, bool]]:
+def _dot_hero_ram_cols(hero: DesignHeroBanner) -> list[tuple[str, str, str, bool]]:
     thr = hero._thresholds
     ram_free = max(0.0, hero._ram_tot - hero._ram_used)
     ram_hot = hero._ram_tot > 0 and (hero._ram_used / hero._ram_tot) * 100.0 >= thr.vram_pct
@@ -385,13 +385,13 @@ def _dot_hero_ram_cols(hero: "DesignHeroBanner") -> list[tuple[str, str, str, bo
     ]
 
 
-def _dot_hero_columns(hero: "DesignHeroBanner") -> list[tuple[str, str, str, bool]]:
+def _dot_hero_columns(hero: DesignHeroBanner) -> list[tuple[str, str, str, bool]]:
     if hero._vram_tot > 0 or hero._pwr_lim > 0:
         return _dot_hero_gpu_cols(hero)
     return _dot_hero_ram_cols(hero)
 
 
-def _paint_hero_dot(hero: "DesignHeroBanner", p: QPainter, r: QRectF) -> None:
+def _paint_hero_dot(hero: DesignHeroBanner, p: QPainter, r: QRectF) -> None:
     pal = hero._palette
     bg = QColor(pal.bg_card)
     bg.setAlpha(84)
@@ -430,7 +430,7 @@ def _paint_hero_dot(hero: "DesignHeroBanner", p: QPainter, r: QRectF) -> None:
         p.drawText(QRectF(cx, r.bottom() - 13.0, col_w, 11.0), Qt.AlignmentFlag.AlignCenter, sub_txt)
 
 
-def _paint_hero_lcars(hero: "DesignHeroBanner", p: QPainter, r: QRectF) -> None:
+def _paint_hero_lcars(hero: DesignHeroBanner, p: QPainter, r: QRectF) -> None:
     pal = hero._palette
     ink = QColor(pal.bg_ink)
     elbow = QPainterPath()
@@ -476,7 +476,7 @@ def _paint_hero_lcars(hero: "DesignHeroBanner", p: QPainter, r: QRectF) -> None:
     )
 
 
-def _hero_summary_strings(hero: "DesignHeroBanner", compact: bool = False) -> tuple[str, str]:
+def _hero_summary_strings(hero: DesignHeroBanner, compact: bool = False) -> tuple[str, str]:
     has_gpu = hero._vram_tot > 0 or hero._pwr_lim > 0
     if has_gpu:
         if compact:
@@ -496,7 +496,7 @@ def _hero_summary_strings(hero: "DesignHeroBanner", compact: bool = False) -> tu
     return pwr_s, vram_s
 
 
-def _paint_hero_eink(hero: "DesignHeroBanner", p: QPainter, r: QRectF) -> None:
+def _paint_hero_eink(hero: DesignHeroBanner, p: QPainter, r: QRectF) -> None:
     pal = hero._palette
     bg = QColor(pal.bg_card)
     bg.setAlpha(170)
@@ -527,7 +527,7 @@ def _paint_hero_eink(hero: "DesignHeroBanner", p: QPainter, r: QRectF) -> None:
     p.drawText(QRectF(r.left() + 6.0, r.top() + 22.0, r.width() - 12.0, r.height() - 25.0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, f"{pwr_s}   |   {vram_s}   |   {cpu_s}")
 
 
-def _paint_hero_analog(hero: "DesignHeroBanner", p: QPainter, r: QRectF) -> None:
+def _paint_hero_analog(hero: DesignHeroBanner, p: QPainter, r: QRectF) -> None:
     bg = QColor(hero._palette.bg_card)
     bg.setAlpha(68)
     p.setPen(QPen(QColor(hero._palette.border_subtle), 1.0))
@@ -535,7 +535,7 @@ def _paint_hero_analog(hero: "DesignHeroBanner", p: QPainter, r: QRectF) -> None
     p.drawRoundedRect(r, 8.0, 8.0)
 
 
-def _paint_hero_cyber(hero: "DesignHeroBanner", p: QPainter, r: QRectF) -> None:
+def _paint_hero_cyber(hero: DesignHeroBanner, p: QPainter, r: QRectF) -> None:
     bg = QColor(hero._palette.bg_card)
     bg.setAlpha(68)
     rim = QColor(hero._palette.accent)
@@ -545,7 +545,7 @@ def _paint_hero_cyber(hero: "DesignHeroBanner", p: QPainter, r: QRectF) -> None:
     p.drawRoundedRect(r, 9.0, 9.0)
 
 
-_HERO_PAINTERS: dict[str, Callable[["DesignHeroBanner", QPainter, QRectF], None]] = {
+_HERO_PAINTERS: dict[str, Callable[[DesignHeroBanner, QPainter, QRectF], None]] = {
     "corp_banner": _paint_hero_corp,
     "pipboy_banner": _paint_hero_pipboy,
     "magi_banner": _paint_hero_magi,

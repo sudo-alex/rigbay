@@ -5,13 +5,13 @@ from __future__ import annotations
 import argparse
 import logging
 import os
-from pathlib import Path
 import shutil
 import signal
 import stat
 import sys
 import tempfile
 import time
+from pathlib import Path
 from typing import Any
 
 from . import __version__
@@ -273,8 +273,8 @@ def _apply_post_profile_overrides(win: Any, cfg: RigbayConfig, args: argparse.Na
 def _ensure_runtime_deps() -> bool:
     """Verify required runtime dependencies with OS-specific install hints."""
     try:
-        import PyQt6  # noqa: F401
         import psutil  # noqa: F401
+        import PyQt6  # noqa: F401
         return True
     except ImportError as exc:
         print(f"Rigbay requires Python 3.10+, PyQt6, and psutil ({exc}).", file=sys.stderr)
@@ -326,7 +326,7 @@ def _acquire_single_instance_server(app: Any, sock_name: str) -> tuple[Any | Non
         ipc_server = QLocalServer(app)
         ipc_server.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
         if ipc_server.listen(sock_name):
-            setattr(app, "_rigbay_ipc_lock", ipc_lock)
+            app._rigbay_ipc_lock = ipc_lock
             app.aboutToQuit.connect(ipc_lock.unlock)
             return ipc_server, False
         ipc_lock.unlock()

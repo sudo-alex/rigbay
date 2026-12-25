@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import os
-from pathlib import Path
 import sys
 import tempfile
 import threading
 import time
 import unittest
+from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -308,6 +308,7 @@ class TestHeadlessModularUI(unittest.TestCase):
         from PyQt6.QtCore import QPoint, Qt
         from PyQt6.QtTest import QTest
         from PyQt6.QtWidgets import QApplication
+
         from rigbay.ui.main_window import RigbayWindow
 
         app = QApplication.instance() or QApplication([])
@@ -523,6 +524,7 @@ class TestHeadlessModularUI(unittest.TestCase):
 
             # 5) Verify single-letter shortcuts do NOT steal typing when QLineEdit has focus
             from unittest.mock import patch
+
             from PyQt6.QtGui import QShortcut
             win.set_design("romulus")
             win.activateWindow()
@@ -561,6 +563,7 @@ class TestHeadlessModularUI(unittest.TestCase):
 
     def test_wayland_x11_isolation_and_diagnostics(self) -> None:
         from unittest.mock import patch
+
         from rigbay import x11_effects
 
         # Simulate native Wayland with XWayland ALSO exporting DISPLAY=:0
@@ -579,9 +582,10 @@ class TestHeadlessModularUI(unittest.TestCase):
                 self.assertIn("Wayland", msg)
 
     def test_ubuntu_lts_kernels_fonts_system_and_config_hardening(self) -> None:
-        from rigbay.theme import pick_mono_font_family
         import subprocess
         import tempfile
+
+        from rigbay.theme import pick_mono_font_family
 
         # Ubuntu 24.04 / 26.04 LTS kernel package naming (-generic / -hwe)
         ubuntu_dpkg = (
@@ -633,6 +637,7 @@ class TestHeadlessModularUI(unittest.TestCase):
 
         # pipx/uv desktop integration helper installs & uninstalls cleanly
         from unittest.mock import patch
+
         from rigbay.desktop import bundled_icon_path, install_desktop_integration, uninstall_desktop_integration
 
         self.assertTrue(bundled_icon_path().exists())
@@ -663,6 +668,7 @@ class TestHeadlessModularUI(unittest.TestCase):
 
     def test_tray_cli_flags_tooltip_and_middle_click_dock(self) -> None:
         from PyQt6.QtWidgets import QApplication, QSystemTrayIcon
+
         from rigbay.__main__ import parse_args
         from rigbay.collectors.gpu import GpuMetrics
         from rigbay.ui.main_window import RigbayWindow
@@ -706,8 +712,10 @@ class TestHeadlessModularUI(unittest.TestCase):
         import stat
         import tempfile
         from unittest.mock import patch
+
         from PyQt6.QtGui import QColor, QImage
         from PyQt6.QtWidgets import QApplication
+
         from rigbay.__main__ import parse_args
         from rigbay.collectors.dcc import safe_rm_command
         from rigbay.collectors.llm import LlmCollector
@@ -796,6 +804,7 @@ class TestHeadlessModularUI(unittest.TestCase):
 
     def test_verify_bleed_detector_distinguishes_opaque_vs_transparent(self) -> None:
         from PyQt6.QtGui import QColor, QImage, QPainter
+
         from rigbay.tools.verify import _measure_checkerboard_bleed, _paint_checkerboard
 
         # Pure opaque dark window must measure 0.0% bleed
@@ -823,6 +832,7 @@ class TestHeadlessModularUI(unittest.TestCase):
         from PyQt6.QtCore import QPoint, Qt
         from PyQt6.QtTest import QTest
         from PyQt6.QtWidgets import QApplication
+
         from rigbay.__main__ import parse_args
         from rigbay.config import VALID_OPACITY_MODES
         from rigbay.tools.verify import _measure_internal_bg_alpha
@@ -899,8 +909,10 @@ class TestHeadlessModularUI(unittest.TestCase):
 
     def test_v010_ghost_mode_close_event_and_persistent_tray_menu(self) -> None:
         from unittest.mock import MagicMock, patch
+
         from PyQt6.QtCore import QPoint
         from PyQt6.QtWidgets import QApplication, QMenu
+
         from rigbay.ui.main_window import RigbayWindow
 
         app = QApplication.instance() or QApplication([])
@@ -979,6 +991,7 @@ class TestHeadlessModularUI(unittest.TestCase):
         import json
         import stat
         import tempfile
+
         from rigbay.config import CONFIG_SCHEMA_VERSION
 
         with tempfile.TemporaryDirectory() as td:
@@ -1078,7 +1091,9 @@ class TestHeadlessModularUI(unittest.TestCase):
 
     def test_v010_security_guards_ssrf_url_pid_reuse_desktop_ipv6(self) -> None:
         from unittest.mock import MagicMock, patch
+
         from PyQt6.QtWidgets import QApplication
+
         from rigbay.collectors.dcc import TopProcessEntry
         from rigbay.collectors.llm import LlmCollector
         from rigbay.collectors.network import parse_proc_net_tcp
@@ -1167,6 +1182,7 @@ class TestHeadlessModularUI(unittest.TestCase):
 
     def test_v010_exhaustive_palette_commands_designs_palettes_and_profiles(self) -> None:
         from PyQt6.QtWidgets import QApplication
+
         from rigbay.config import BUILTIN_PROFILES
         from rigbay.theme import PALETTE_ORDER
         from rigbay.ui.main_window import RigbayWindow
@@ -1226,7 +1242,9 @@ class TestHeadlessModularUI(unittest.TestCase):
 
     def test_v011_cross_platform_windows_and_macos_support(self) -> None:
         from unittest.mock import patch
+
         from PyQt6.QtWidgets import QApplication
+
         from rigbay.collectors import parse_librehardwaremonitor_json, parse_macos_ioreg_gpu
         from rigbay.config import config_dir
         from rigbay.platform_os import current_user_tag, open_url
@@ -1378,7 +1396,9 @@ class TestHeadlessModularUI(unittest.TestCase):
         """Verify security hardening (no-redirect SSRF guard, config caps, safe rm) & zero per-tick QSS churn."""
         import tempfile
         import urllib.request
+
         from PyQt6.QtWidgets import QApplication, QWidget
+
         from rigbay.collectors.dcc import safe_rm_command
         from rigbay.collectors.llm import LlmCollector, _NoRedirectHandler
         from rigbay.config import MAX_CONFIG_BYTES

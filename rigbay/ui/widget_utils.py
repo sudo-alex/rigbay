@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 import math
+from collections.abc import Callable
 
 from PyQt6.QtCore import QObject, QRectF, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QFont, QPainter, QPen
@@ -16,7 +16,7 @@ def set_style_cached(widget: QWidget, css: str) -> None:
     """Apply a widget stylesheet only when the CSS string actually changes."""
     if getattr(widget, "_rigbay_cached_css", None) == css:
         return
-    setattr(widget, "_rigbay_cached_css", css)
+    widget._rigbay_cached_css = css
     widget.setStyleSheet(css)
 
 

@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import glob
 import os
-from pathlib import Path
 import shlex
 import stat
 import tempfile
 import threading
+from pathlib import Path
 
 from ..platform_os import IS_MACOS, IS_WINDOWS
 

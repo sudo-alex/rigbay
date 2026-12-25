@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import logging
 import os
-from pathlib import Path
 import threading
 import time
+from dataclasses import dataclass, field
+from pathlib import Path
 
 import psutil
 
@@ -20,8 +20,8 @@ from .fs_safety import (
     _is_owned_by_current_user,
     _strip_trailing_sep,
     safe_glob_dirs,
-    safe_rm_command as _fs_safe_rm_command,
 )
+from .fs_safety import safe_rm_command as _fs_safe_rm_command
 from .gpu import GpuMetrics
 from .llm import LlmMetrics
 from .proc_classify import classify_dcc_app, classify_process_tag

@@ -2,21 +2,20 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field, fields, replace
 import json
 import logging
 import math
 import os
-from pathlib import Path
 import re
 import secrets
 import sys
 import time
+from dataclasses import asdict, dataclass, field, fields, replace
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
 from .platform_os import xdg_config_home
-
 
 CONFIG_SCHEMA_VERSION = 3
 MAX_CONFIG_BYTES = 2 * 1024 * 1024
@@ -455,7 +454,7 @@ class RigbayConfig:
         return False
 
     @classmethod
-    def load(cls, path: Path | None = None) -> "RigbayConfig":
+    def load(cls, path: Path | None = None) -> RigbayConfig:
         target, migrated_dir = cls._resolve_load_target(path)
         if target is None:
             return cls()

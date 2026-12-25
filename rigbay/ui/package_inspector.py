@@ -49,6 +49,9 @@ def _pkg_tooltip(entry: PackageEntry) -> str:
     return "\n".join(lines)
 
 
+_EMPTY_MODEL_INDEX = QModelIndex()
+
+
 class _PkgModel(QAbstractTableModel):
     COLUMNS = ("PACKAGE", "VERSION", "SIZE")
 
@@ -69,10 +72,10 @@ class _PkgModel(QAbstractTableModel):
         if self._rows:
             self.dataChanged.emit(self.index(0, 0), self.index(len(self._rows) - 1, 2))
 
-    def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:  # noqa: N802
+    def rowCount(self, parent: QModelIndex = _EMPTY_MODEL_INDEX) -> int:  # noqa: N802
         return 0 if parent.isValid() else len(self._rows)
 
-    def columnCount(self, parent: QModelIndex = QModelIndex()) -> int:  # noqa: N802
+    def columnCount(self, parent: QModelIndex = _EMPTY_MODEL_INDEX) -> int:  # noqa: N802
         return 3
 
     def headerData(  # noqa: N802

@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import colorsys
-from dataclasses import dataclass
 import logging
-from pathlib import Path
 import re
+from dataclasses import dataclass
+from pathlib import Path
 
 from .platform_os import IS_MACOS, IS_WINDOWS, read_windows_accent_hex, xdg_config_home
 
@@ -515,11 +515,10 @@ def _hex_to_rgb(h: str) -> tuple[int, int, int]:
 
 
 def _rgb_to_hex(r: float, g: float, b: float) -> str:
-    return "#{:02x}{:02x}{:02x}".format(
-        max(0, min(255, int(round(r)))),
-        max(0, min(255, int(round(g)))),
-        max(0, min(255, int(round(b)))),
-    )
+    ri = max(0, min(255, int(round(r))))
+    gi = max(0, min(255, int(round(g))))
+    bi = max(0, min(255, int(round(b))))
+    return f"#{ri:02x}{gi:02x}{bi:02x}"
 
 
 def hex_rgba(hex_color: str, alpha: float) -> str:

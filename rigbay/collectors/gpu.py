@@ -3,17 +3,17 @@
 from __future__ import annotations
 
 import ctypes
-from dataclasses import dataclass, field
 import glob
 import logging
 import os
-from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
 import threading
 import time
+from dataclasses import dataclass, field
+from pathlib import Path
 
 from ..platform_os import NO_WINDOW_FLAGS
 from .proc_classify import (
@@ -432,7 +432,7 @@ class GpuCollector:
         return None
 
     def _collect_nvml_handles(self, lib: ctypes.CDLL, count: int) -> list[tuple[int, ctypes.c_void_p, str, str]]:
-        get_handle = getattr(lib, "nvmlDeviceGetHandleByIndex_v2", None) or getattr(lib, "nvmlDeviceGetHandleByIndex")
+        get_handle = getattr(lib, "nvmlDeviceGetHandleByIndex_v2", None) or lib.nvmlDeviceGetHandleByIndex
         get_handle.argtypes = [ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p)]
         get_handle.restype = ctypes.c_int
         get_name = getattr(lib, "nvmlDeviceGetName", None)
@@ -459,7 +459,7 @@ class GpuCollector:
             logger.debug("NVML cleanup shutdown failed: %s", shut_exc)
 
     def _bind_nvml_lib(self, lib: ctypes.CDLL) -> bool:
-        init_fn = getattr(lib, "nvmlInit_v2", None) or getattr(lib, "nvmlInit")
+        init_fn = getattr(lib, "nvmlInit_v2", None) or lib.nvmlInit
         init_fn.argtypes = []
         init_fn.restype = ctypes.c_int
         if init_fn() != self.NVML_SUCCESS:
@@ -472,7 +472,7 @@ class GpuCollector:
 
         try:
             count = ctypes.c_uint(0)
-            get_count = getattr(lib, "nvmlDeviceGetCount_v2", None) or getattr(lib, "nvmlDeviceGetCount")
+            get_count = getattr(lib, "nvmlDeviceGetCount_v2", None) or lib.nvmlDeviceGetCount
             get_count.argtypes = [ctypes.POINTER(ctypes.c_uint)]
             get_count.restype = ctypes.c_int
             if get_count(ctypes.byref(count)) != self.NVML_SUCCESS:

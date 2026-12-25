@@ -10,11 +10,11 @@ import ctypes
 import getpass
 import logging
 import os
-from pathlib import Path
 import re
 import subprocess
 import sys
 import threading
+from pathlib import Path
 from urllib.parse import urlparse
 
 logger = logging.getLogger(__name__)
