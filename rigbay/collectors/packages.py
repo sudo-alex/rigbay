@@ -5,18 +5,20 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import importlib.metadata as importlib_metadata
 import json
+import logging
 import os
 from pathlib import Path
 import plistlib
 import re
 import shutil
 import subprocess
-import sys
 import threading
 import time
 
-from ..platform_os import NO_WINDOW_FLAGS
-from .dcc import _is_link_or_reparse
+from ..platform_os import IS_MACOS, IS_WINDOWS, NO_WINDOW_FLAGS
+from .fs_safety import _is_link_or_reparse
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -46,20 +48,11 @@ def _parse_human_size_kb(raw: str) -> int:
         return 0
     num_s = m.group(1)
     if "," in num_s and "." in num_s:
-        if num_s.rfind(",") > num_s.rfind("."):
-            # European thousands dot + decimal comma (e.g. "1.234,5")
-            num_s = num_s.replace(".", "").replace(",", ".")
-        else:
-            # US thousands separator + decimal dot (e.g. "1,234.5")
-            num_s = num_s.replace(",", "")
+        num_s = num_s.replace(".", "").replace(",", ".") if num_s.rfind(",") > num_s.rfind(".") else num_s.replace(",", "")
     elif "," in num_s:
         parts = num_s.split(",")
-        if len(parts) > 2 or (len(parts) == 2 and len(parts[1]) == 3):
-            # Thousands separators (e.g. "1,234" or "1,234,567")
-            num_s = num_s.replace(",", "")
-        else:
-            # European decimal comma (e.g. "412,5")
-            num_s = num_s.replace(",", ".")
+        is_thousands = len(parts) > 2 or (len(parts) == 2 and len(parts[1]) == 3)
+        num_s = num_s.replace(",", "") if is_thousands else num_s.replace(",", ".")
     try:
         val = float(num_s)
     except ValueError:
@@ -84,21 +77,15 @@ def _reap_proc(proc: subprocess.Popen[str]) -> None:
         return
     try:
         proc.terminate()
-    except OSError:
-        pass
-    try:
         proc.wait(timeout=0.2)
         return
-    except (subprocess.TimeoutExpired, OSError):
+    except (OSError, subprocess.TimeoutExpired):
         pass
     if proc.poll() is None:
         try:
             proc.kill()
-        except OSError:
-            pass
-        try:
             proc.wait(timeout=0.2)
-        except (subprocess.TimeoutExpired, OSError):
+        except (OSError, subprocess.TimeoutExpired):
             pass
 
 
@@ -127,11 +114,9 @@ def _run_cmd_cancellable(
     try:
         while True:
             if cancel is not None and cancel.is_set():
-                _reap_proc(proc)
                 return -1, ""
             rem = deadline - time.monotonic()
             if rem <= 0:
-                _reap_proc(proc)
                 return -1, ""
             try:
                 out, _ = proc.communicate(timeout=min(0.08, rem))
@@ -147,6 +132,116 @@ def _run_cmd_cancellable(
             except OSError:
                 pass
         _reap_proc(proc)
+
+
+def _read_winreg_uninstall_entry(winreg, appk, seen: set[str]) -> PackageEntry | None:
+    try:
+        disp, _ = winreg.QueryValueEx(appk, "DisplayName")
+    except OSError:
+        return None
+    name = str(disp).strip()
+    if not name or name.lower() in seen:
+        return None
+    seen.add(name.lower())
+    ver = ""
+    pub = ""
+    size_kb = 0
+    try:
+        ver = str(winreg.QueryValueEx(appk, "DisplayVersion")[0]).strip()
+    except OSError:
+        pass
+    try:
+        pub = str(winreg.QueryValueEx(appk, "Publisher")[0]).strip()
+    except OSError:
+        pass
+    try:
+        sz = winreg.QueryValueEx(appk, "EstimatedSize")[0]
+        if isinstance(sz, int) and sz > 0:
+            size_kb = sz
+    except OSError:
+        pass
+    return PackageEntry(
+        name=name[:48],
+        version=ver[:24],
+        source="win",
+        size_kb=size_kb,
+        section="windows",
+        summary=pub[:80],
+    )
+
+
+def _read_winreg_subkey_entry(winreg, root, cname: str, seen: set[str]) -> PackageEntry | None:
+    try:
+        with winreg.OpenKey(root, cname) as appk:
+            return _read_winreg_uninstall_entry(winreg, appk, seen)
+    except OSError:
+        return None
+
+
+def _collect_winreg_hive(winreg, hive, subkey: str, seen: set[str]) -> list[PackageEntry]:
+    entries: list[PackageEntry] = []
+    try:
+        root = winreg.OpenKey(hive, subkey)
+    except OSError:
+        return entries
+    with root:
+        for i in range(winreg.QueryInfoKey(root)[0]):
+            try:
+                cname = winreg.EnumKey(root, i)
+            except OSError:
+                continue
+            ent = _read_winreg_subkey_entry(winreg, root, cname, seen)
+            if ent is not None:
+                entries.append(ent)
+    return entries
+
+
+def _read_macos_plist(info_plist: Path) -> tuple[str, str]:
+    if not info_plist.is_file():
+        return "", ""
+    try:
+        with info_plist.open("rb") as fh:
+            meta = plistlib.load(fh)
+        ver = str(meta.get("CFBundleShortVersionString") or meta.get("CFBundleVersion") or "")
+        bid = str(meta.get("CFBundleIdentifier") or "")
+        return ver, bid
+    except (OSError, plistlib.InvalidFileException, ValueError, TypeError, KeyError) as exc:
+        logger.debug("Reading Info.plist %s failed: %s", info_plist, exc)
+        return "", ""
+
+
+def _collect_cargo_crates_json(crates_json: Path, cargo_bin: Path) -> list[PackageEntry] | None:
+    if not crates_json.exists():
+        return None
+    try:
+        data = json.loads(crates_json.read_text(encoding="utf-8"))
+        installs = data.get("installs") or {}
+        entries: list[PackageEntry] = []
+        for spec, info in installs.items():
+            parts = spec.split()
+            name = parts[0]
+            ver = parts[1] if len(parts) > 1 else ""
+            bins = info.get("bins") or []
+            size_b = 0
+            for b in bins:
+                try:
+                    size_b += (cargo_bin / b).stat().st_size
+                except OSError:
+                    pass
+            entries.append(
+                PackageEntry(
+                    name=name,
+                    version=ver,
+                    source="cargo",
+                    size_kb=size_b // 1024,
+                    section="rust",
+                    summary=", ".join(bins),
+                )
+            )
+        return entries
+    except (OSError, json.JSONDecodeError, ValueError, TypeError, AttributeError) as exc:
+        logger.debug("Parsing cargo .crates2.json failed: %s", exc)
+        return None
 
 
 class PackageCollector:
@@ -174,15 +269,10 @@ class PackageCollector:
 
         for line in out.splitlines():
             parts = line.split("\t")
-            if len(parts) < 7:
+            if len(parts) < 7 or not parts[0].startswith("ii"):
                 continue
-            status, name, arch, version, size_s, section, summary = parts[:7]
-            if not status.startswith("ii"):
-                continue
-            try:
-                size_kb = int(size_s) if size_s.strip().isdigit() else 0
-            except ValueError:
-                size_kb = 0
+            _, name, arch, version, size_s, section, summary = parts[:7]
+            size_kb = int(size_s) if size_s.strip().isdigit() else 0
             src = "apt-manual" if (name in manual or f"{name}:{arch}" in manual) else "apt"
             display_name = name if arch in ("amd64", "all", "") else f"{name}:{arch}"
             entries.append(
@@ -207,13 +297,11 @@ class PackageCollector:
         )
         if rc != 0:
             return entries
-
         for line in out.splitlines():
             parts = line.split("\t")
             if len(parts) < 2:
                 continue
-            name = parts[0].strip()
-            app_id = parts[1].strip()
+            name, app_id = parts[0].strip(), parts[1].strip()
             ver = parts[2].strip() if len(parts) > 2 else ""
             sz_s = parts[3].strip() if len(parts) > 3 else ""
             origin = parts[4].strip() if len(parts) > 4 else ""
@@ -235,109 +323,77 @@ class PackageCollector:
         seen: set[str] = set()
         try:
             dists = list(importlib_metadata.distributions())
-        except Exception:
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            logger.debug("Enumerating pip distributions failed: %s", exc)
             return entries
 
         for dist in dists:
             meta = dist.metadata
             name = (meta.get("Name") or "").strip()
-            if not name:
+            if not name or name.lower() in seen:
                 continue
-            key = name.lower()
-            if key in seen:
-                continue
-            seen.add(key)
-            version = (dist.version or "").strip()
-            summary = (meta.get("Summary") or "").strip()
+            seen.add(name.lower())
             entries.append(
                 PackageEntry(
                     name=name,
-                    version=version,
+                    version=(dist.version or "").strip(),
                     source="pip",
                     size_kb=0,
                     section="python",
-                    summary=summary[:120],
+                    summary=(meta.get("Summary") or "").strip()[:120],
                 )
             )
         return entries
 
     @staticmethod
     def _collect_cargo() -> list[PackageEntry]:
+        cargo_dir = Path.home() / ".cargo"
+        cargo_bin = cargo_dir / "bin"
+        parsed = _collect_cargo_crates_json(cargo_dir / ".crates2.json", cargo_bin)
+        if parsed is not None:
+            return parsed
+
         entries: list[PackageEntry] = []
-        crates_json = Path.home() / ".cargo" / ".crates2.json"
-        if crates_json.exists():
-            try:
-                data = json.loads(crates_json.read_text(encoding="utf-8"))
-                installs = data.get("installs") or {}
-                cargo_bin = Path.home() / ".cargo" / "bin"
-                for spec, info in installs.items():
-                    parts = spec.split()
-                    name = parts[0]
-                    ver = parts[1] if len(parts) > 1 else ""
-                    bins = info.get("bins") or []
-                    size_b = 0
-                    for b in bins:
-                        bp = cargo_bin / b
-                        try:
-                            size_b += bp.stat().st_size
-                        except OSError:
-                            pass
+        if not cargo_bin.exists():
+            return entries
+        try:
+            for p in sorted(cargo_bin.iterdir()):
+                if p.is_file() and os.access(p, os.X_OK):
                     entries.append(
                         PackageEntry(
-                            name=name,
-                            version=ver,
+                            name=p.name,
+                            version="",
                             source="cargo",
-                            size_kb=size_b // 1024,
+                            size_kb=p.stat().st_size // 1024,
                             section="rust",
-                            summary=", ".join(bins),
+                            summary="~/.cargo/bin",
                         )
                     )
-                return entries
-            except Exception:
-                pass
-
-        # Fallback: inspect ~/.cargo/bin executables directly
-        cargo_bin = Path.home() / ".cargo" / "bin"
-        if cargo_bin.exists():
-            try:
-                for p in sorted(cargo_bin.iterdir()):
-                    if p.is_file() and os.access(p, os.X_OK):
-                        entries.append(
-                            PackageEntry(
-                                name=p.name,
-                                version="",
-                                source="cargo",
-                                size_kb=p.stat().st_size // 1024,
-                                section="rust",
-                                summary="~/.cargo/bin",
-                            )
-                        )
-            except OSError:
-                pass
+        except OSError as exc:
+            logger.debug("Scanning ~/.cargo/bin failed: %s", exc)
         return entries
 
     @staticmethod
     def _collect_snap(cancel: threading.Event | None = None) -> list[PackageEntry]:
         """Collect installed Snap packages (Ubuntu 24.04 / 26.04 LTS)."""
-        entries: list[PackageEntry] = []
         if not shutil.which("snap"):
-            return entries
+            return []
         rc, out = _run_cmd_cancellable(["snap", "list"], timeout=6, cancel=cancel)
         if rc != 0:
-            return entries
+            return []
+        entries: list[PackageEntry] = []
         for line in out.splitlines()[1:]:
             cols = line.split()
             if len(cols) < 4:
                 continue
-            name, ver, tracking = cols[0], cols[1], cols[3]
             pub = cols[4] if len(cols) > 4 else ""
             entries.append(
                 PackageEntry(
-                    name=name,
-                    version=ver,
+                    name=cols[0],
+                    version=cols[1],
                     source="snap",
                     size_kb=0,
-                    section=tracking,
+                    section=cols[3],
                     summary=f"snap · {pub}".strip(" ·"),
                 )
             )
@@ -346,28 +402,27 @@ class PackageCollector:
     @staticmethod
     def _collect_rpm(cancel: threading.Event | None = None) -> list[PackageEntry]:
         """Collect installed RPM packages (Fedora KDE / openSUSE)."""
-        entries: list[PackageEntry] = []
         if not shutil.which("rpm"):
-            return entries
+            return []
         rc, out = _run_cmd_cancellable(
             ["rpm", "-qa", "--qf", "%{NAME}\t%{VERSION}-%{RELEASE}\t%{SIZE}\t%{GROUP}\t%{SUMMARY}\n"],
             timeout=10,
             cancel=cancel,
         )
         if rc != 0:
-            return entries
+            return []
+        entries: list[PackageEntry] = []
         for line in out.splitlines():
             parts = line.split("\t")
             if len(parts) < 5:
                 continue
             name, ver, sz_s, grp, summary = parts[:5]
-            size_kb = (int(sz_s) // 1024) if sz_s.isdigit() else 0
             entries.append(
                 PackageEntry(
                     name=name,
                     version=ver,
                     source="rpm",
-                    size_kb=size_kb,
+                    size_kb=(int(sz_s) // 1024) if sz_s.isdigit() else 0,
                     section=grp,
                     summary=summary[:120],
                 )
@@ -377,114 +432,57 @@ class PackageCollector:
     @staticmethod
     def _collect_pacman(cancel: threading.Event | None = None) -> list[PackageEntry]:
         """Collect explicitly installed Pacman packages (Arch / CachyOS / SteamOS)."""
-        entries: list[PackageEntry] = []
         if not shutil.which("pacman"):
-            return entries
+            return []
         rc, out = _run_cmd_cancellable(["pacman", "-Qe"], timeout=8, cancel=cancel)
         if rc != 0:
-            return entries
-        for line in out.splitlines():
-            cols = line.split()
-            if len(cols) >= 2:
-                entries.append(
-                    PackageEntry(
-                        name=cols[0],
-                        version=cols[1],
-                        source="pacman",
-                        size_kb=0,
-                        section="pacman",
-                        summary="Explicitly installed",
-                    )
-                )
-        return entries
+            return []
+        return [
+            PackageEntry(
+                name=cols[0],
+                version=cols[1],
+                source="pacman",
+                size_kb=0,
+                section="pacman",
+                summary="Explicitly installed",
+            )
+            for line in out.splitlines()
+            if len(cols := line.split()) >= 2
+        ]
 
     @staticmethod
     def _collect_windows_apps() -> list[PackageEntry]:
         """Zero-subprocess Windows installed apps scan via HKLM & HKCU Uninstall registry."""
-        if sys.platform != "win32":
+        if not IS_WINDOWS:
             return []
-        entries: list[PackageEntry] = []
-        seen: set[str] = set()
         try:
             import winreg  # type: ignore[import-not-found]
         except ImportError:
-            return entries
-
-        hives = [
+            return []
+        hives = (
             (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
             (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
             (winreg.HKEY_CURRENT_USER, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
-        ]
+        )
+        entries: list[PackageEntry] = []
+        seen: set[str] = set()
         for hive, subkey in hives:
-            try:
-                root = winreg.OpenKey(hive, subkey)
-            except OSError:
-                continue
-            with root:
-                count = winreg.QueryInfoKey(root)[0]
-                for i in range(count):
-                    try:
-                        cname = winreg.EnumKey(root, i)
-                        with winreg.OpenKey(root, cname) as appk:
-                            try:
-                                disp, _ = winreg.QueryValueEx(appk, "DisplayName")
-                            except OSError:
-                                continue
-                            name = str(disp).strip()
-                            if not name:
-                                continue
-                            key = name.lower()
-                            if key in seen:
-                                continue
-                            seen.add(key)
-                            ver = ""
-                            pub = ""
-                            size_kb = 0
-                            try:
-                                v, _ = winreg.QueryValueEx(appk, "DisplayVersion")
-                                ver = str(v).strip()
-                            except OSError:
-                                pass
-                            try:
-                                p, _ = winreg.QueryValueEx(appk, "Publisher")
-                                pub = str(p).strip()
-                            except OSError:
-                                pass
-                            try:
-                                sz, _ = winreg.QueryValueEx(appk, "EstimatedSize")
-                                if isinstance(sz, int) and sz > 0:
-                                    size_kb = sz
-                            except OSError:
-                                pass
-                            entries.append(
-                                PackageEntry(
-                                    name=name[:48],
-                                    version=ver[:24],
-                                    source="win",
-                                    size_kb=size_kb,
-                                    section="windows",
-                                    summary=pub[:80],
-                                )
-                            )
-                    except OSError:
-                        continue
+            entries.extend(_collect_winreg_hive(winreg, hive, subkey, seen))
         return entries
 
     @staticmethod
     def _collect_scoop() -> list[PackageEntry]:
         """Zero-subprocess Windows Scoop package scan (~/scoop/apps)."""
-        entries: list[PackageEntry] = []
         scoop_dir = Path.home() / "scoop" / "apps"
         if not scoop_dir.is_dir():
-            return entries
+            return []
+        entries: list[PackageEntry] = []
         try:
             for app_dir in sorted(scoop_dir.iterdir()):
                 if not app_dir.is_dir() or app_dir.name == "scoop":
                     continue
                 cur = app_dir / "current"
-                ver = ""
-                if cur.is_symlink() or _is_link_or_reparse(cur):
-                    ver = os.path.basename(os.path.realpath(cur))
+                ver = os.path.basename(os.path.realpath(cur)) if (cur.is_symlink() or _is_link_or_reparse(cur)) else ""
                 entries.append(
                     PackageEntry(
                         name=app_dir.name,
@@ -495,29 +493,25 @@ class PackageCollector:
                         summary="Scoop package",
                     )
                 )
-        except OSError:
-            pass
+        except OSError as exc:
+            logger.debug("Scanning Scoop apps failed: %s", exc)
         return entries
 
     @staticmethod
     def _collect_homebrew(cancel: threading.Event | None = None) -> list[PackageEntry]:
         """Collect Homebrew formulae & casks on macOS/Linuxbrew."""
-        entries: list[PackageEntry] = []
         if not shutil.which("brew"):
-            return entries
+            return []
+        entries: list[PackageEntry] = []
         for extra_flag, kind in (([], "formula"), (["--cask"], "cask")):
             if cancel is not None and cancel.is_set():
                 return entries
-            rc, out = _run_cmd_cancellable(
-                ["brew", "list", "--versions", *extra_flag],
-                timeout=10,
-                cancel=cancel,
-            )
+            rc, out = _run_cmd_cancellable(["brew", "list", "--versions", *extra_flag], timeout=10, cancel=cancel)
             if rc != 0:
                 continue
             for line in out.splitlines():
                 cols = line.split()
-                if len(cols) >= 1:
+                if cols:
                     entries.append(
                         PackageEntry(
                             name=cols[0],
@@ -533,7 +527,7 @@ class PackageCollector:
     @staticmethod
     def _collect_macos_apps() -> list[PackageEntry]:
         """Zero-subprocess scan of /Applications and ~/Applications .app bundles on macOS."""
-        if sys.platform != "darwin":
+        if not IS_MACOS:
             return []
         entries: list[PackageEntry] = []
         seen: set[str] = set()
@@ -542,27 +536,13 @@ class PackageCollector:
                 continue
             try:
                 for p in sorted(app_root.iterdir()):
-                    if p.suffix != ".app" or not p.is_dir():
+                    if p.suffix != ".app" or not p.is_dir() or p.stem.lower() in seen:
                         continue
-                    name = p.stem
-                    key = name.lower()
-                    if key in seen:
-                        continue
-                    seen.add(key)
-                    ver = ""
-                    bid = ""
-                    info_plist = p / "Contents" / "Info.plist"
-                    if info_plist.is_file():
-                        try:
-                            with info_plist.open("rb") as fh:
-                                meta = plistlib.load(fh)
-                            ver = str(meta.get("CFBundleShortVersionString") or meta.get("CFBundleVersion") or "")
-                            bid = str(meta.get("CFBundleIdentifier") or "")
-                        except Exception:
-                            pass
+                    seen.add(p.stem.lower())
+                    ver, bid = _read_macos_plist(p / "Contents" / "Info.plist")
                     entries.append(
                         PackageEntry(
-                            name=name[:48],
+                            name=p.stem[:48],
                             version=ver[:24],
                             source="app",
                             size_kb=0,
@@ -570,61 +550,73 @@ class PackageCollector:
                             summary=bid[:80],
                         )
                     )
-            except OSError:
-                continue
+            except OSError as exc:
+                logger.debug("Scanning macOS apps in %s failed: %s", app_root, exc)
         return entries
 
     @classmethod
-    def collect_all(cls, cancel: threading.Event | None = None) -> PackageInventory:
+    def _collect_win_inventory(cls, cancel: threading.Event | None) -> PackageInventory:
         def _cancelled() -> bool:
             return cancel is not None and cancel.is_set()
 
-        if _cancelled():
-            return PackageInventory()
-
-        if sys.platform == "win32":
-            win_entries = cls._collect_windows_apps()
-            scoop_entries = [] if _cancelled() else cls._collect_scoop()
-            pip_entries = [] if _cancelled() else cls._collect_pip()
-            cargo_entries = [] if _cancelled() else cls._collect_cargo()
-            all_entries = win_entries + scoop_entries + pip_entries + cargo_entries
-            all_entries.sort(key=lambda e: (-e.size_kb, e.name.lower()))
-            counts = {
+        win_entries = cls._collect_windows_apps()
+        scoop_entries = [] if _cancelled() else cls._collect_scoop()
+        pip_entries = [] if _cancelled() else cls._collect_pip()
+        cargo_entries = [] if _cancelled() else cls._collect_cargo()
+        all_entries = sorted(
+            win_entries + scoop_entries + pip_entries + cargo_entries,
+            key=lambda e: (-e.size_kb, e.name.lower()),
+        )
+        return PackageInventory(
+            entries=all_entries,
+            counts={
                 "win": len(win_entries),
                 "scoop": len(scoop_entries),
                 "pip": len(pip_entries),
                 "cargo": len(cargo_entries),
-            }
-            sizes = {
+            },
+            total_size_kb={
                 "win": sum(e.size_kb for e in win_entries),
                 "scoop": 0,
                 "pip": 0,
                 "cargo": sum(e.size_kb for e in cargo_entries),
-            }
-            return PackageInventory(entries=all_entries, counts=counts, total_size_kb=sizes)
+            },
+        )
 
-        if sys.platform == "darwin":
-            brew_entries = cls._collect_homebrew(cancel=cancel)
-            app_entries = [] if _cancelled() else cls._collect_macos_apps()
-            pip_entries = [] if _cancelled() else cls._collect_pip()
-            cargo_entries = [] if _cancelled() else cls._collect_cargo()
-            all_entries = brew_entries + app_entries + pip_entries + cargo_entries
-            all_entries.sort(key=lambda e: (-e.size_kb, e.name.lower()))
-            counts = {
+    @classmethod
+    def _collect_macos_inventory(cls, cancel: threading.Event | None) -> PackageInventory:
+        def _cancelled() -> bool:
+            return cancel is not None and cancel.is_set()
+
+        brew_entries = cls._collect_homebrew(cancel=cancel)
+        app_entries = [] if _cancelled() else cls._collect_macos_apps()
+        pip_entries = [] if _cancelled() else cls._collect_pip()
+        cargo_entries = [] if _cancelled() else cls._collect_cargo()
+        all_entries = sorted(
+            brew_entries + app_entries + pip_entries + cargo_entries,
+            key=lambda e: (-e.size_kb, e.name.lower()),
+        )
+        return PackageInventory(
+            entries=all_entries,
+            counts={
                 "brew": len(brew_entries),
                 "app": len(app_entries),
                 "pip": len(pip_entries),
                 "cargo": len(cargo_entries),
-            }
-            sizes = {
+            },
+            total_size_kb={
                 "brew": 0,
                 "app": 0,
                 "pip": 0,
                 "cargo": sum(e.size_kb for e in cargo_entries),
-            }
-            return PackageInventory(entries=all_entries, counts=counts, total_size_kb=sizes)
+            },
+        )
 
-        # Linux paths (with cooperative cancellation between managers)
+    @classmethod
+    def _collect_linux_inventory(cls, cancel: threading.Event | None) -> PackageInventory:
+        def _cancelled() -> bool:
+            return cancel is not None and cancel.is_set()
+
         apt_entries, _ = cls._collect_apt(cancel=cancel)
         snap_entries = [] if _cancelled() else cls._collect_snap(cancel=cancel)
         flatpak_entries = [] if _cancelled() else cls._collect_flatpak(cancel=cancel)
@@ -633,48 +625,41 @@ class PackageCollector:
         pip_entries = [] if _cancelled() else cls._collect_pip()
         cargo_entries = [] if _cancelled() else cls._collect_cargo()
 
-        all_entries = (
-            apt_entries
-            + snap_entries
-            + flatpak_entries
-            + rpm_entries
-            + pacman_entries
-            + pip_entries
-            + cargo_entries
+        all_entries = sorted(
+            apt_entries + snap_entries + flatpak_entries + rpm_entries + pacman_entries + pip_entries + cargo_entries,
+            key=lambda e: (-e.size_kb, e.name.lower()),
         )
-        all_entries.sort(key=lambda e: (-e.size_kb, e.name.lower()))
+        apt_manual = [e for e in apt_entries if e.source == "apt-manual"]
+        return PackageInventory(
+            entries=all_entries,
+            counts={
+                "apt-manual": len(apt_manual),
+                "apt-all": len(apt_entries),
+                "snap": len(snap_entries),
+                "flatpak": len(flatpak_entries),
+                "rpm": len(rpm_entries),
+                "pacman": len(pacman_entries),
+                "pip": len(pip_entries),
+                "cargo": len(cargo_entries),
+            },
+            total_size_kb={
+                "apt-manual": sum(e.size_kb for e in apt_manual),
+                "apt-all": sum(e.size_kb for e in apt_entries),
+                "snap": 0,
+                "flatpak": sum(e.size_kb for e in flatpak_entries),
+                "rpm": sum(e.size_kb for e in rpm_entries),
+                "pacman": 0,
+                "pip": 0,
+                "cargo": sum(e.size_kb for e in cargo_entries),
+            },
+        )
 
-        counts: dict[str, int] = {
-            "apt-manual": 0,
-            "apt-all": 0,
-            "snap": len(snap_entries),
-            "flatpak": len(flatpak_entries),
-            "rpm": len(rpm_entries),
-            "pacman": len(pacman_entries),
-            "pip": len(pip_entries),
-            "cargo": len(cargo_entries),
-        }
-        sizes: dict[str, int] = {
-            "apt-manual": 0,
-            "apt-all": 0,
-            "snap": 0,
-            "flatpak": 0,
-            "rpm": 0,
-            "pacman": 0,
-            "pip": 0,
-            "cargo": 0,
-        }
-        for e in apt_entries:
-            counts["apt-all"] += 1
-            sizes["apt-all"] += e.size_kb
-            if e.source == "apt-manual":
-                counts["apt-manual"] += 1
-                sizes["apt-manual"] += e.size_kb
-        for e in flatpak_entries:
-            sizes["flatpak"] += e.size_kb
-        for e in rpm_entries:
-            sizes["rpm"] += e.size_kb
-        for e in cargo_entries:
-            sizes["cargo"] += e.size_kb
-
-        return PackageInventory(entries=all_entries, counts=counts, total_size_kb=sizes)
+    @classmethod
+    def collect_all(cls, cancel: threading.Event | None = None) -> PackageInventory:
+        if cancel is not None and cancel.is_set():
+            return PackageInventory()
+        if IS_WINDOWS:
+            return cls._collect_win_inventory(cancel)
+        if IS_MACOS:
+            return cls._collect_macos_inventory(cancel)
+        return cls._collect_linux_inventory(cancel)

@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 import ctypes
 from dataclasses import dataclass, field
 import glob
+import logging
 import os
 from pathlib import Path
 import re
@@ -16,6 +16,33 @@ import threading
 import time
 
 from ..platform_os import NO_WINDOW_FLAGS
+from .proc_classify import (
+    DCC_PATTERNS,
+    GAME_PATTERNS,
+    LLM_PATTERNS,
+    ProcessTargets,
+    classify_pid,
+    classify_process_tag,
+    extract_process_targets,
+    is_known_interpreter,
+)
+
+logger = logging.getLogger(__name__)
+
+__all__ = [
+    "DCC_PATTERNS",
+    "GAME_PATTERNS",
+    "GpuCollector",
+    "GpuMetrics",
+    "GpuProcess",
+    "LLM_PATTERNS",
+    "ProcessTargets",
+    "classify_process_tag",
+    "extract_process_targets",
+    "is_known_interpreter",
+    "parse_macos_ioreg_gpu",
+    "shorten_gpu_name",
+]
 
 
 @dataclass
@@ -53,209 +80,6 @@ class GpuMetrics:
         return (self.vram_used_mib / self.vram_total_mib) * 100.0
 
 
-_WB_L = r"(?<![A-Za-z0-9_-])"
-_WB_R = r"(?:\.exe)?(?![A-Za-z0-9_-])"
-
-LLM_PATTERNS = re.compile(
-    _WB_L
-    + r"(llama[-_]?server|llama[-_]?swap|llama\.cpp|vllm|ollama|kobold(?:cpp)?|exllama\d*|"
-    + r"sglang|text-generation(?:-launcher)?|comfyui|tabbyapi|trellis|lmstudio|aphrodite|tgi)"
-    + _WB_R,
-    re.IGNORECASE,
-)
-
-DCC_PATTERNS = re.compile(
-    _WB_L
-    + r"(?:nuke\d*(?:\.\d+)?|nukex|nukestudio|houdini(?:fx|core)?|hindie|hython|hbatch|"
-    + r"karma|mantra|husk|pdg|unrealeditor|shadercompilewo(?:rker)?|unreallightmass|"
-    + r"blender|maya\.bin|mayabatch|maya|kick|resolve|substance(?:[_\s-]?3d)?|"
-    + r"mari(?:\d+(?:\.\d+)*)?|katana|natron|zbrush|cinema4d|octane|redshift)"
-    + _WB_R,
-    re.IGNORECASE,
-)
-
-GAME_PATTERNS = re.compile(
-    _WB_L
-    + r"(?:gamescope|proton|wine64(?:-preloader)?|wineserver|lutris|heroic|retroarch|"
-    + r"mangohud|cyberpunk\d*|eldenring|baldurs\w*|hl2_linux|cs2|dota2|factorio|"
-    + r"minecraft|starfield|witcher\d*|valheim|helldivers\d*)"
-    + _WB_R
-    + r"|steamapps[/\\]common[/\\]",
-    re.IGNORECASE,
-)
-
-_IDLE_GAME_CLIENTS = frozenset({
-    "steam",
-    "steamwebhelper",
-    "steamservice",
-    "steamerrorreporter",
-    "steam-runtime-launcher-service",
-})
-
-_INTERPRETER_RE = re.compile(
-    r"^(?:python(?:\d+(?:\.\d+)*)?|node|nodejs|ruby|perl|bash|sh|env|wine|wine64)$",
-    re.IGNORECASE,
-)
-_WIN_EXE_CMD_RE = re.compile(
-    r'^([A-Za-z]:[\\/][^\n"]*?\.exe|\\\\[^\n"]*?\.exe)(?=\s|$)(.*)$',
-    re.IGNORECASE,
-)
-_STEAM_GAME_PATH_RE = re.compile(r"steamapps[/\\]common[/\\]", re.IGNORECASE)
-_PYTHON_SKIP_ARG_FLAGS = frozenset({"-W", "-X", "--check-hash-based-pycs"})
-_INTERP_STOP_FLAGS = frozenset({"-c", "-e"})
-_FRIENDLY_PROCESS_LABELS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"^vllm(?:\b|::|$)", re.IGNORECASE), "vLLM Engine"),
-    (re.compile(r"unrealeditor", re.IGNORECASE), "Unreal Editor"),
-    (re.compile(r"shadercompilewo", re.IGNORECASE), "ShaderCompiler"),
-    (re.compile(r"^houdinifx$", re.IGNORECASE), "Houdini FX"),
-    (re.compile(r"^(?:houdinicore|houdini)$", re.IGNORECASE), "Houdini"),
-    (re.compile(r"^hindie$", re.IGNORECASE), "Houdini Indie"),
-    (re.compile(r"^hython$", re.IGNORECASE), "Hython"),
-    (re.compile(r"^karma$", re.IGNORECASE), "Karma XPU"),
-    (re.compile(r"^husk$", re.IGNORECASE), "Husk USD"),
-    (re.compile(r"^nuke\d*(?:\.\d+)?$|^nukex$|^nukestudio$", re.IGNORECASE), "Nuke"),
-    (re.compile(r"^resolve$", re.IGNORECASE), "DaVinci Resolve"),
-    (re.compile(r"^blender$", re.IGNORECASE), "Blender"),
-    (re.compile(r"^maya(?:\.bin|batch)?$", re.IGNORECASE), "Maya"),
-)
-
-
-@dataclass(frozen=True)
-class ProcessTargets:
-    comm_base: str
-    argv0: str
-    argv0_base: str
-    interp_target: str
-    interp_base: str
-    args: tuple[str, ...]
-    exec_hay: str
-
-
-def _basename_no_ext(tok: str) -> str:
-    s = (tok or "").strip().strip("\"'")
-    if not s:
-        return ""
-    base = s.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
-    if base.lower().endswith(".exe"):
-        base = base[:-4]
-    return base
-
-
-def _split_cmdline(cmdline: str | Sequence[str]) -> list[str]:
-    if not cmdline:
-        return []
-    if not isinstance(cmdline, str):
-        return [str(a) for a in cmdline if a]
-    s = cmdline.strip()
-    if not s:
-        return []
-    if s[0] in ('"', "'"):
-        end = s.find(s[0], 1)
-        if end > 0:
-            return [s[1:end], *s[end + 1 :].split()]
-    m = _WIN_EXE_CMD_RE.match(s)
-    if m:
-        return [m.group(1), *m.group(2).split()]
-    return s.split()
-
-
-def is_known_interpreter(name: str) -> bool:
-    return bool(name and _INTERPRETER_RE.match(name))
-
-
-def _extract_interp_target(args: list[str]) -> tuple[str, str]:
-    """Extract target module/script when argv[0] is a known interpreter."""
-    if not args:
-        return "", ""
-    idx = 0
-    interp = _basename_no_ext(args[0]).lower()
-    if not is_known_interpreter(interp):
-        return "", ""
-    if interp == "env":
-        idx = 1
-        while idx < len(args):
-            tok = args[idx]
-            if tok == "--":
-                idx += 1
-                break
-            if tok.startswith("-") or ("=" in tok and not tok.startswith(("/", "\\"))):
-                idx += 1
-                continue
-            break
-        if idx >= len(args):
-            return "", ""
-        cmd_tok = args[idx]
-        cmd_base = _basename_no_ext(cmd_tok)
-        if not is_known_interpreter(cmd_base):
-            return cmd_tok, cmd_base
-        interp = cmd_base.lower()
-        idx += 1
-    else:
-        idx = 1
-
-    is_py = interp.startswith("python")
-    j = idx
-    while j < len(args):
-        tok = args[j]
-        if tok == "--":
-            if j + 1 < len(args):
-                return args[j + 1], _basename_no_ext(args[j + 1])
-            return "", ""
-        if is_py and tok == "-m" and j + 1 < len(args):
-            return args[j + 1], _basename_no_ext(args[j + 1])
-        if is_py and tok in _PYTHON_SKIP_ARG_FLAGS:
-            j += 2
-            continue
-        if tok in _INTERP_STOP_FLAGS:
-            return "", ""
-        if tok.startswith("-"):
-            j += 1
-            continue
-        return tok, _basename_no_ext(tok)
-    return "", ""
-
-
-def extract_process_targets(comm: str, cmdline: str | Sequence[str] = "") -> ProcessTargets:
-    """Extract executable basenames and interpreter-only target from process comm + cmdline."""
-    comm_base = _basename_no_ext(comm)
-    args = _split_cmdline(cmdline)
-    argv0 = args[0] if args else ""
-    argv0_base = _basename_no_ext(argv0)
-    interp_target, interp_base = _extract_interp_target(args)
-    parts: list[str] = []
-    for p in (comm_base, argv0_base, interp_target, interp_base):
-        if p and p not in parts:
-            parts.append(p)
-    return ProcessTargets(
-        comm_base=comm_base,
-        argv0=argv0,
-        argv0_base=argv0_base,
-        interp_target=interp_target,
-        interp_base=interp_base,
-        args=tuple(args),
-        exec_hay=" ".join(parts),
-    )
-
-
-def classify_process_tag(comm: str, cmdline: str | Sequence[str] = "") -> str:
-    """Classify a process as 'LLM', 'DCC', 'GAME', or '' without matching arbitrary args or idle Steam."""
-    targets = extract_process_targets(comm, cmdline)
-    hay = targets.exec_hay
-    if not hay:
-        return ""
-    if LLM_PATTERNS.search(hay):
-        return "LLM"
-    if DCC_PATTERNS.search(hay):
-        return "DCC"
-    if targets.comm_base.lower() in _IDLE_GAME_CLIENTS or targets.argv0_base.lower() in _IDLE_GAME_CLIENTS:
-        return ""
-    if GAME_PATTERNS.search(hay):
-        return "GAME"
-    if _STEAM_GAME_PATH_RE.search(targets.argv0) or _STEAM_GAME_PATH_RE.search(targets.interp_target):
-        return "GAME"
-    return ""
-
-
 def shorten_gpu_name(name: str) -> str:
     s = name.strip()
     s = re.sub(r"^NVIDIA\s+", "", s, flags=re.IGNORECASE)
@@ -266,73 +90,9 @@ def shorten_gpu_name(name: str) -> str:
     return s
 
 
-_PROC_CLASS_CACHE: dict[int, tuple[str, str, float]] = {}
-_PROC_CLASS_LOCK = threading.Lock()
-
-
-def _friendly_process_label(targets: ProcessTargets, tag: str, pid: int) -> str:
-    """Map classified executable basename / interpreter target to a clean HUD display label."""
-    base = targets.comm_base or targets.argv0_base or f"pid:{pid}"
-    if tag in ("LLM", "DCC"):
-        for cand in (targets.comm_base, targets.argv0_base, targets.interp_base):
-            if not cand:
-                continue
-            for rx, friendly in _FRIENDLY_PROCESS_LABELS:
-                if rx.search(cand):
-                    return friendly
-        if tag == "LLM" and targets.interp_target:
-            m = LLM_PATTERNS.search(targets.interp_target)
-            if m:
-                return "vLLM Engine" if m.group(1).lower() == "vllm" else m.group(1)
-    if is_known_interpreter(base) and targets.interp_target:
-        return (_basename_no_ext(targets.interp_target) or targets.interp_target)[:24]
-    return base
-
-
 def _classify_process(pid: int) -> tuple[str, str]:
-    """Read process name and cmdline cleanly across Linux (/proc), Windows, and macOS (psutil), cached 5s per PID."""
-    now = time.monotonic()
-    with _PROC_CLASS_LOCK:
-        hit = _PROC_CLASS_CACHE.get(pid)
-        if hit is not None and hit[2] > now:
-            return hit[0], hit[1]
-        if len(_PROC_CLASS_CACHE) > 128:
-            expired = [k for k, v in _PROC_CLASS_CACHE.items() if v[2] <= now]
-            for k in expired:
-                del _PROC_CLASS_CACHE[k]
-            if len(_PROC_CLASS_CACHE) > 512:
-                _PROC_CLASS_CACHE.clear()
-    comm = ""
-    cmdline_args: list[str] = []
-    if sys.platform.startswith("linux"):
-        try:
-            comm = Path(f"/proc/{pid}/comm").read_text(encoding="utf-8", errors="ignore").strip()
-        except OSError:
-            pass
-        try:
-            raw = Path(f"/proc/{pid}/cmdline").read_bytes()
-            cmdline_args = [a for a in raw.decode("utf-8", errors="ignore").split("\x00") if a]
-        except OSError:
-            pass
-    else:
-        try:
-            import psutil
-
-            p = psutil.Process(pid)
-            comm = (p.name() or "").strip()
-            try:
-                cmdline_args = [str(a) for a in (p.cmdline() or []) if a]
-            except Exception:
-                cmdline_args = [comm] if comm else []
-        except Exception:
-            pass
-
-    targets = extract_process_targets(comm, cmdline_args)
-    tag = classify_process_tag(comm, cmdline_args)
-    label = _friendly_process_label(targets, tag, pid)
-    with _PROC_CLASS_LOCK:
-        _PROC_CLASS_CACHE[pid] = (label, tag, now + 5.0)
-    return label, tag
+    """Read process name and cmdline cleanly, preserving gpu.sys.platform test seam."""
+    return classify_pid(pid, is_linux=sys.platform.startswith("linux"))
 
 
 class _NvmlMemory(ctypes.Structure):
@@ -366,56 +126,206 @@ class _NvmlProcessInfoV1(ctypes.Structure):
     ]
 
 
+def _parse_ioreg_gpu_block(blk: str, idx: int) -> GpuMetrics | None:
+    if "PerformanceStatistics" not in blk and "model" not in blk:
+        return None
+    m_model = re.search(r'"model"\s*=\s*"([^"]+)"', blk) or re.search(r'"IOClass"\s*=\s*"([^"]+)"', blk)
+    if not m_model:
+        return None
+    name = m_model.group(1).strip()
+    if not name:
+        return None
+    m_util = re.search(r'"Device Utilization %"\s*=\s*(\d+)', blk)
+    util_gpu = float(m_util.group(1)) if m_util else 0.0
+    m_used = re.search(r'"In use system memory"\s*=\s*(\d+)', blk) or re.search(r'"vramUsedBytes"\s*=\s*(\d+)', blk)
+    vram_used_mib = (int(m_used.group(1)) / (1024.0 * 1024.0)) if m_used else 0.0
+
+    vram_tot_mib = 0.0
+    m_tot = re.search(r'"Alloc system memory"\s*=\s*(\d+)', blk)
+    if m_tot:
+        vram_tot_mib = int(m_tot.group(1)) / (1024.0 * 1024.0)
+    else:
+        m_vram = re.search(r'"VRAM,totalMB"\s*=\s*(\d+)', blk)
+        if m_vram:
+            vram_tot_mib = float(m_vram.group(1))
+    if vram_tot_mib < vram_used_mib:
+        vram_tot_mib = max(vram_used_mib, 1024.0)
+
+    short = shorten_gpu_name(re.sub(r"^Apple\s+", "Apple ", name))[:24]
+    return GpuMetrics(
+        index=idx,
+        name=name,
+        short_name=short,
+        util_gpu_pct=min(100.0, max(0.0, util_gpu)),
+        vram_used_mib=vram_used_mib,
+        vram_total_mib=vram_tot_mib,
+        vram_free_mib=max(0.0, vram_tot_mib - vram_used_mib),
+    )
+
+
 def parse_macos_ioreg_gpu(text: str, start_index: int = 0) -> list[GpuMetrics]:
     """Parse `ioreg -r -d 1 -w 0 -c IOAccelerator` output for Apple Silicon / Metal GPUs."""
     out: list[GpuMetrics] = []
     idx = start_index
-    blocks = re.split(r"(?=^\+-o\s+)", text, flags=re.MULTILINE)
-    for blk in blocks:
-        if "PerformanceStatistics" not in blk and "model" not in blk:
-            continue
-        m_model = re.search(r'"model"\s*=\s*"([^"]+)"', blk)
-        if not m_model:
-            m_model = re.search(r'"IOClass"\s*=\s*"([^"]+)"', blk)
-        if not m_model:
-            continue
-        name = m_model.group(1).strip()
-        if not name:
-            continue
-        util_gpu = 0.0
-        m_util = re.search(r'"Device Utilization %"\s*=\s*(\d+)', blk)
-        if m_util:
-            util_gpu = float(m_util.group(1))
-        vram_used_mib = 0.0
-        m_used = re.search(r'"In use system memory"\s*=\s*(\d+)', blk)
-        if not m_used:
-            m_used = re.search(r'"vramUsedBytes"\s*=\s*(\d+)', blk)
-        if m_used:
-            vram_used_mib = int(m_used.group(1)) / (1024.0 * 1024.0)
-        vram_tot_mib = 0.0
-        m_tot = re.search(r'"Alloc system memory"\s*=\s*(\d+)', blk)
-        if not m_tot:
-            m_tot = re.search(r'"VRAM,totalMB"\s*=\s*(\d+)', blk)
-            if m_tot:
-                vram_tot_mib = float(m_tot.group(1))
-        else:
-            vram_tot_mib = int(m_tot.group(1)) / (1024.0 * 1024.0)
-        if vram_tot_mib < vram_used_mib:
-            vram_tot_mib = max(vram_used_mib, 1024.0)
-        short = shorten_gpu_name(re.sub(r"^Apple\s+", "Apple ", name))[:24]
-        out.append(
-            GpuMetrics(
-                index=idx,
-                name=name,
-                short_name=short,
-                util_gpu_pct=min(100.0, max(0.0, util_gpu)),
-                vram_used_mib=vram_used_mib,
-                vram_total_mib=vram_tot_mib,
-                vram_free_mib=max(0.0, vram_tot_mib - vram_used_mib),
-            )
-        )
-        idx += 1
+    for blk in re.split(r"(?=^\+-o\s+)", text, flags=re.MULTILINE):
+        gpu = _parse_ioreg_gpu_block(blk, idx)
+        if gpu is not None:
+            out.append(gpu)
+            idx += 1
     return out
+
+
+def _read_sys_str(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8", errors="ignore").strip()
+    except OSError:
+        return ""
+
+
+def _read_amd_hwmon(dev: Path) -> tuple[float | None, float | None, float | None, int | None]:
+    temp_c: float | None = None
+    power_w: float | None = None
+    power_lim_w: float | None = None
+    fan_pct: int | None = None
+    for hw in sorted(glob.glob(str(dev / "hwmon" / "hwmon*"))):
+        hwp = Path(hw)
+        t_raw = _read_sys_str(hwp / "temp1_input")
+        if t_raw.lstrip("-").isdigit() and 1.0 < (tc := int(t_raw) / 1000.0) < 120.0:
+            temp_c = tc
+        p_avg = _read_sys_str(hwp / "power1_average")
+        p_raw = p_avg if (p_avg.isdigit() and int(p_avg) > 0) else _read_sys_str(hwp / "power1_input")
+        if p_raw.isdigit():
+            power_w = int(p_raw) / 1_000_000.0
+        pl_raw = _read_sys_str(hwp / "power1_cap")
+        if pl_raw.isdigit() and int(pl_raw) > 0:
+            power_lim_w = int(pl_raw) / 1_000_000.0
+        pwm_raw = _read_sys_str(hwp / "pwm1")
+        pwm_max = _read_sys_str(hwp / "pwm1_max") or "255"
+        if pwm_raw.isdigit() and pwm_max.isdigit() and int(pwm_max) > 0:
+            fan_pct = int(round((int(pwm_raw) / int(pwm_max)) * 100.0))
+        break
+    return temp_c, power_w, power_lim_w, fan_pct
+
+
+def _read_amd_sclk(dev: Path) -> int | None:
+    for ln in _read_sys_str(dev / "pp_dpm_sclk").splitlines():
+        if "*" not in ln:
+            continue
+        m = re.search(r"(\d+)\s*Mhz", ln, re.I)
+        if m:
+            return int(m.group(1))
+    return None
+
+
+def _read_amd_card(card_dir: str, idx: int, skip_tiny_igpu: bool) -> GpuMetrics | None:
+    base = os.path.basename(card_dir)
+    if "-" in base:
+        return None
+    dev = Path(card_dir) / "device"
+    if _read_sys_str(dev / "vendor").lower() != "0x1002":
+        return None
+    vram_tot_s = _read_sys_str(dev / "mem_info_vram_total")
+    if not vram_tot_s.isdigit():
+        return None
+    vram_tot_mib = int(vram_tot_s) / (1024.0 * 1024.0)
+    if skip_tiny_igpu and vram_tot_mib < 1536.0:
+        return None
+
+    vram_used_s = _read_sys_str(dev / "mem_info_vram_used")
+    vram_used_mib = (int(vram_used_s) / (1024.0 * 1024.0)) if vram_used_s.isdigit() else 0.0
+    busy_s = _read_sys_str(dev / "gpu_busy_percent")
+    mem_busy_s = _read_sys_str(dev / "mem_busy_percent")
+    temp_c, power_w, power_lim_w, fan_pct = _read_amd_hwmon(dev)
+    prod = _read_sys_str(dev / "product_name") or f"AMD Radeon ({base})"
+
+    return GpuMetrics(
+        index=idx,
+        name=prod,
+        short_name=re.sub(r"^AMD\s+", "", prod, flags=re.I)[:24],
+        temp_c=temp_c,
+        util_gpu_pct=float(busy_s) if busy_s.isdigit() else 0.0,
+        util_mem_pct=float(mem_busy_s) if mem_busy_s.isdigit() else 0.0,
+        vram_used_mib=vram_used_mib,
+        vram_total_mib=vram_tot_mib,
+        vram_free_mib=max(0.0, vram_tot_mib - vram_used_mib),
+        power_w=power_w,
+        power_limit_w=power_lim_w,
+        fan_pct=fan_pct,
+        clock_graphics_mhz=_read_amd_sclk(dev),
+    )
+
+
+def _read_pci_inst_driver(winreg, dev_key, inst_name: str, class_prefix: str) -> str | None:
+    try:
+        with winreg.OpenKey(dev_key, inst_name) as ikey:
+            drv_s = str(winreg.QueryValueEx(ikey, "Driver")[0]).strip().lower()
+            if not drv_s.startswith(class_prefix):
+                return None
+            try:
+                cfg_flags, _ = winreg.QueryValueEx(ikey, "ConfigFlags")
+                if isinstance(cfg_flags, int) and (cfg_flags & 0x1):
+                    return None
+            except OSError:
+                pass
+            return drv_s
+    except OSError:
+        return None
+
+
+def _read_pci_dev_drivers(winreg, pci_root, dev_name: str, class_prefix: str) -> list[str]:
+    found: list[str] = []
+    try:
+        with winreg.OpenKey(pci_root, dev_name) as dev_key:
+            for j in range(winreg.QueryInfoKey(dev_key)[0]):
+                try:
+                    inst_name = winreg.EnumKey(dev_key, j)
+                except OSError:
+                    continue
+                drv_s = _read_pci_inst_driver(winreg, dev_key, inst_name, class_prefix)
+                if drv_s:
+                    found.append(drv_s)
+    except OSError:
+        pass
+    return found
+
+
+def _read_winreg_gpu_entry(winreg, sub) -> tuple[str, float] | None:
+    try:
+        name = str(winreg.QueryValueEx(sub, "DriverDesc")[0]).strip()
+    except OSError:
+        return None
+    if not name or "microsoft basic" in name.lower():
+        return None
+    try:
+        match_id = str(winreg.QueryValueEx(sub, "MatchingDeviceId")[0]).strip()
+        drv_ver = str(winreg.QueryValueEx(sub, "DriverVersion")[0]).strip()
+        if not match_id or not drv_ver:
+            return None
+    except OSError:
+        return None
+    vram_bytes = 0
+    for vkey in ("HardwareInformation.qwMemorySize", "HardwareInformation.MemorySize"):
+        try:
+            raw_v, _ = winreg.QueryValueEx(sub, vkey)
+            if isinstance(raw_v, int) and raw_v > 0:
+                vram_bytes = raw_v
+                break
+            if isinstance(raw_v, bytes) and len(raw_v) >= 4:
+                vram_bytes = int.from_bytes(raw_v[:8], "little", signed=False)
+                break
+        except OSError:
+            continue
+    return name, vram_bytes / (1024.0 * 1024.0)
+
+
+def _smi_float(tok: str) -> float | None:
+    s = tok.strip()
+    if not s or s in ("[N/A]", "N/A", "[Not Supported]"):
+        return None
+    try:
+        return float(s)
+    except ValueError:
+        return None
 
 
 class GpuCollector:
@@ -439,13 +349,11 @@ class GpuCollector:
         self._bg_thread: threading.Thread | None = None
         self._bg_gpus: list[GpuMetrics] = []
         self._bg_interval: float = 2.0
-        # Cached NVML function pointers & slow-changing hardware values (fan 3s, power limit 10s)
         self._fn_pwr_lim = None
         self._fn_comp_procs: tuple | None = None
         self._fn_gfx_procs: tuple | None = None
         self._fan_cache: dict[int, tuple[int | None, float]] = {}
         self._plim_cache: dict[int, tuple[float | None, float]] = {}
-        # Cached Linux AMD sysfs card list (re-discovered every 60s -> 0 syscalls on NVIDIA-only rigs)
         self._amd_cards_ts: float = 0.0
         self._amd_cards: list[str] = []
         self._init_nvml()
@@ -462,9 +370,7 @@ class GpuCollector:
             return
         self._bg_stop.clear()
         self._bg_ready.clear()
-        self._bg_thread = threading.Thread(
-            target=self._bg_loop, args=(mode,), name=f"rigbay-gpu-{mode}", daemon=True
-        )
+        self._bg_thread = threading.Thread(target=self._bg_loop, args=(mode,), name=f"rigbay-gpu-{mode}", daemon=True)
         self._bg_thread.start()
 
     def wait_initial(self, timeout_s: float = 0.6) -> None:
@@ -480,7 +386,8 @@ class GpuCollector:
         while not self._bg_stop.is_set():
             try:
                 res = self._sample_macos_ioreg_once() if mode == "macos" else self._sample_nvidia_smi()
-            except Exception:
+            except (OSError, subprocess.SubprocessError, ValueError, RuntimeError) as exc:
+                logger.debug("Background GPU sampler (%s) failed: %s", mode, exc)
                 res = None
             if res is not None:
                 with self._bg_lock:
@@ -493,109 +400,118 @@ class GpuCollector:
             self._bg_ready.set()
             self._bg_stop.wait(wait_s)
 
-    def _init_nvml(self) -> None:
-        if sys.platform == "darwin":
-            return
+    @staticmethod
+    def _nvml_candidate_libs() -> tuple[list[str], object]:
         if sys.platform == "win32":
             sysroot = os.environ.get("SystemRoot", r"C:\Windows")
             progfiles = os.environ.get("ProgramFiles", r"C:\Program Files")
-            candidates: list[str] = [
+            cands = [
                 "nvml.dll",
                 os.path.join(sysroot, "System32", "nvml.dll"),
                 os.path.join(progfiles, "NVIDIA Corporation", "NVSMI", "nvml.dll"),
             ]
-            loader = getattr(ctypes, "WinDLL", ctypes.CDLL)
-        else:
-            candidates = ["libnvidia-ml.so.1", "libnvidia-ml.so"]
-            loader = ctypes.CDLL
+            return cands, getattr(ctypes, "WinDLL", ctypes.CDLL)
+        return ["libnvidia-ml.so.1", "libnvidia-ml.so"], ctypes.CDLL
 
-        for libname in candidates:
-            try:
-                lib = loader(libname)
-            except OSError:
-                continue
-            nvml_inited = False
-            try:
-                init_fn = getattr(lib, "nvmlInit_v2", None) or getattr(lib, "nvmlInit")
-                init_fn.argtypes = []
-                init_fn.restype = ctypes.c_int
-                if init_fn() != self.NVML_SUCCESS:
-                    continue
-                nvml_inited = True
+    @staticmethod
+    def _bind_proc_fn(lib: ctypes.CDLL, candidates: tuple[tuple[str, type], ...]) -> tuple | None:
+        for fn_name, cls in candidates:
+            fn = getattr(lib, fn_name, None)
+            if fn is not None:
+                fn.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint), ctypes.POINTER(cls)]
+                fn.restype = ctypes.c_int
+                return (fn, cls)
+        return None
 
-                shutdown_fn = getattr(lib, "nvmlShutdown", None)
+    def _collect_nvml_handles(self, lib: ctypes.CDLL, count: int) -> list[tuple[int, ctypes.c_void_p, str, str]]:
+        get_handle = getattr(lib, "nvmlDeviceGetHandleByIndex_v2", None) or getattr(lib, "nvmlDeviceGetHandleByIndex")
+        get_handle.argtypes = [ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p)]
+        get_handle.restype = ctypes.c_int
+        get_name = getattr(lib, "nvmlDeviceGetName", None)
+        if get_name is not None:
+            get_name.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint]
+            get_name.restype = ctypes.c_int
+        handles = []
+        for idx in range(count):
+            h = ctypes.c_void_p()
+            if get_handle(idx, ctypes.byref(h)) == self.NVML_SUCCESS:
+                buf = ctypes.create_string_buffer(128)
+                lib.nvmlDeviceGetName(h, buf, 128)
+                full_name = buf.value.decode("utf-8", errors="replace").strip()
+                handles.append((idx, h, full_name, shorten_gpu_name(full_name)))
+        return handles
+
+    def _bind_nvml_lib(self, lib: ctypes.CDLL) -> bool:
+        init_fn = getattr(lib, "nvmlInit_v2", None) or getattr(lib, "nvmlInit")
+        init_fn.argtypes = []
+        init_fn.restype = ctypes.c_int
+        if init_fn() != self.NVML_SUCCESS:
+            return False
+
+        shutdown_fn = getattr(lib, "nvmlShutdown", None)
+        if shutdown_fn is not None:
+            shutdown_fn.argtypes = []
+            shutdown_fn.restype = ctypes.c_int
+
+        try:
+            count = ctypes.c_uint(0)
+            get_count = getattr(lib, "nvmlDeviceGetCount_v2", None) or getattr(lib, "nvmlDeviceGetCount")
+            get_count.argtypes = [ctypes.POINTER(ctypes.c_uint)]
+            get_count.restype = ctypes.c_int
+            if get_count(ctypes.byref(count)) != self.NVML_SUCCESS:
                 if shutdown_fn is not None:
-                    shutdown_fn.argtypes = []
-                    shutdown_fn.restype = ctypes.c_int
+                    shutdown_fn()
+                return False
 
-                count = ctypes.c_uint(0)
-                get_count = getattr(lib, "nvmlDeviceGetCount_v2", None) or getattr(
-                    lib, "nvmlDeviceGetCount"
-                )
-                get_count.argtypes = [ctypes.POINTER(ctypes.c_uint)]
-                get_count.restype = ctypes.c_int
-                if get_count(ctypes.byref(count)) != self.NVML_SUCCESS:
-                    if shutdown_fn is not None:
-                        shutdown_fn()
-                    continue
-
-                get_handle = getattr(lib, "nvmlDeviceGetHandleByIndex_v2", None) or getattr(
-                    lib, "nvmlDeviceGetHandleByIndex"
-                )
-                get_handle.argtypes = [ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p)]
-                get_handle.restype = ctypes.c_int
-
-                get_name = getattr(lib, "nvmlDeviceGetName", None)
-                if get_name is not None:
-                    get_name.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint]
-                    get_name.restype = ctypes.c_int
-
-                handles = []
-                for idx in range(count.value):
-                    h = ctypes.c_void_p()
-                    if get_handle(idx, ctypes.byref(h)) == self.NVML_SUCCESS:
-                        buf = ctypes.create_string_buffer(128)
-                        lib.nvmlDeviceGetName(h, buf, 128)
-                        full_name = buf.value.decode("utf-8", errors="replace").strip()
-                        handles.append((idx, h, full_name, shorten_gpu_name(full_name)))
-                self._configure_nvml_signatures(lib)
-                self._nvml = lib
-                self._handles = handles
-                self._fn_pwr_lim = getattr(lib, "nvmlDeviceGetEnforcedPowerLimit", None) or getattr(
-                    lib, "nvmlDeviceGetPowerManagementLimit", None
-                )
-                if self._fn_pwr_lim is not None:
-                    self._fn_pwr_lim.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint)]
-                    self._fn_pwr_lim.restype = ctypes.c_int
-                for fn_name, cls in (
+            self._handles = self._collect_nvml_handles(lib, count.value)
+            self._configure_nvml_signatures(lib)
+            self._nvml = lib
+            self._fn_pwr_lim = getattr(lib, "nvmlDeviceGetEnforcedPowerLimit", None) or getattr(
+                lib, "nvmlDeviceGetPowerManagementLimit", None
+            )
+            if self._fn_pwr_lim is not None:
+                self._fn_pwr_lim.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint)]
+                self._fn_pwr_lim.restype = ctypes.c_int
+            self._fn_comp_procs = self._bind_proc_fn(
+                lib,
+                (
                     ("nvmlDeviceGetComputeRunningProcesses_v3", _NvmlProcessInfoV2),
                     ("nvmlDeviceGetComputeRunningProcesses_v2", _NvmlProcessInfoV2),
                     ("nvmlDeviceGetComputeRunningProcesses", _NvmlProcessInfoV1),
-                ):
-                    f = getattr(lib, fn_name, None)
-                    if f is not None:
-                        f.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint), ctypes.POINTER(cls)]
-                        f.restype = ctypes.c_int
-                        self._fn_comp_procs = (f, cls)
-                        break
-                for fn_name, cls in (
+                ),
+            )
+            self._fn_gfx_procs = self._bind_proc_fn(
+                lib,
+                (
                     ("nvmlDeviceGetGraphicsRunningProcesses_v3", _NvmlProcessInfoV2),
                     ("nvmlDeviceGetGraphicsRunningProcesses_v2", _NvmlProcessInfoV2),
                     ("nvmlDeviceGetGraphicsRunningProcesses", _NvmlProcessInfoV1),
-                ):
-                    f = getattr(lib, fn_name, None)
-                    if f is not None:
-                        f.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint), ctypes.POINTER(cls)]
-                        f.restype = ctypes.c_int
-                        self._fn_gfx_procs = (f, cls)
-                        break
-                return
-            except Exception:
-                if nvml_inited:
-                    try:
-                        lib.nvmlShutdown()
-                    except Exception:
-                        pass
+                ),
+            )
+            return True
+        except (OSError, AttributeError, ValueError, TypeError, ctypes.ArgumentError) as exc:
+            logger.debug("NVML binding failed: %s", exc)
+            if shutdown_fn is not None:
+                try:
+                    shutdown_fn()
+                except (OSError, AttributeError, ctypes.ArgumentError) as shut_exc:
+                    logger.debug("NVML cleanup shutdown failed: %s", shut_exc)
+            return False
+
+    def _init_nvml(self) -> None:
+        if sys.platform == "darwin":
+            return
+        candidates, loader = self._nvml_candidate_libs()
+        for libname in candidates:
+            try:
+                lib = loader(libname)  # type: ignore[operator]
+            except OSError:
+                continue
+            try:
+                if self._bind_nvml_lib(lib):
+                    return
+            except (OSError, AttributeError, ValueError, TypeError, ctypes.ArgumentError) as exc:
+                logger.debug("NVML init candidate %s failed: %s", libname, exc)
                 continue
         self._use_smi_fallback = True
 
@@ -624,8 +540,8 @@ class GpuCollector:
         if self._nvml is not None:
             try:
                 self._nvml.nvmlShutdown()
-            except Exception:
-                pass
+            except (OSError, AttributeError, ctypes.ArgumentError) as exc:
+                logger.debug("nvmlShutdown failed on close: %s", exc)
             self._nvml = None
             self._handles = []
 
@@ -641,12 +557,10 @@ class GpuCollector:
         if rc not in (self.NVML_SUCCESS, self.NVML_ERROR_INSUFFICIENT_SIZE) or count.value == 0:
             return []
 
-        # Allocate slight headroom in case a process spawns between the two calls
         cap = count.value + 4
         arr = (struct_cls * cap)()
         c_cap = ctypes.c_uint(cap)
-        rc = fn(handle, ctypes.byref(c_cap), arr)
-        if rc != self.NVML_SUCCESS:
+        if fn(handle, ctypes.byref(c_cap), arr) != self.NVML_SUCCESS:
             return []
 
         results: list[GpuProcess] = []
@@ -654,15 +568,7 @@ class GpuCollector:
             raw_mem = entry.usedGpuMemory
             vram_mib = 0.0 if raw_mem >= self.NVML_VALUE_NOT_AVAILABLE else raw_mem / (1024 * 1024)
             name, tag = _classify_process(int(entry.pid))
-            results.append(
-                GpuProcess(
-                    pid=int(entry.pid),
-                    name=name,
-                    vram_mib=vram_mib,
-                    kind=kind,
-                    tag=tag,
-                )
-            )
+            results.append(GpuProcess(pid=int(entry.pid), name=name, vram_mib=vram_mib, kind=kind, tag=tag))
         return results
 
     def sample(self) -> list[GpuMetrics]:
@@ -683,26 +589,19 @@ class GpuCollector:
                 self._amd_cards = [
                     c for c in sorted(glob.glob("/sys/class/drm/card[0-9]*"))
                     if "-" not in os.path.basename(c)
-                    and self._read_sys_str(Path(c) / "device" / "vendor").lower() == "0x1002"
+                    and _read_sys_str(Path(c) / "device" / "vendor").lower() == "0x1002"
                 ]
                 self._amd_cards_ts = now
             if not self._amd_cards:
                 return nv_gpus
-            amd_gpus = self._sample_amd_sysfs(
-                start_index=len(nv_gpus),
-                skip_tiny_igpu=bool(nv_gpus),
-                card_dirs=self._amd_cards,
+            return nv_gpus + self._sample_amd_sysfs(
+                start_index=len(nv_gpus), skip_tiny_igpu=bool(nv_gpus), card_dirs=self._amd_cards
             )
-            return nv_gpus + amd_gpus
 
         if sys.platform == "win32":
-            extra = self._sample_windows_registry_gpus(
-                start_index=len(nv_gpus),
-                skip_nvidia=bool(nv_gpus),
-                skip_tiny_igpu=bool(nv_gpus),
+            return nv_gpus + self._sample_windows_registry_gpus(
+                start_index=len(nv_gpus), skip_nvidia=bool(nv_gpus), skip_tiny_igpu=bool(nv_gpus)
             )
-            return nv_gpus + extra
-
         return nv_gpus
 
     @staticmethod
@@ -716,30 +615,46 @@ class GpuCollector:
                 for i in range(dev_count):
                     try:
                         dev_name = winreg.EnumKey(pci_root, i)
-                        with winreg.OpenKey(pci_root, dev_name) as dev_key:
-                            inst_count = winreg.QueryInfoKey(dev_key)[0]
-                            for j in range(inst_count):
-                                try:
-                                    inst_name = winreg.EnumKey(dev_key, j)
-                                    with winreg.OpenKey(dev_key, inst_name) as ikey:
-                                        drv_val, _ = winreg.QueryValueEx(ikey, "Driver")
-                                        drv_s = str(drv_val).strip().lower()
-                                        if not drv_s.startswith(class_prefix):
-                                            continue
-                                        try:
-                                            cfg_flags, _ = winreg.QueryValueEx(ikey, "ConfigFlags")
-                                            if isinstance(cfg_flags, int) and (cfg_flags & 0x1):
-                                                continue
-                                        except OSError:
-                                            pass
-                                        active.add(drv_s)
-                                except OSError:
-                                    continue
                     except OSError:
                         continue
+                    active.update(_read_pci_dev_drivers(winreg, pci_root, dev_name, class_prefix))
         except OSError:
             return None
         return active or None
+
+    @staticmethod
+    def _read_winreg_subkey(winreg, root, subname: str) -> tuple[str, float] | None:
+        try:
+            with winreg.OpenKey(root, subname) as sub:
+                return _read_winreg_gpu_entry(winreg, sub)
+        except OSError:
+            return None
+
+    @classmethod
+    def _discover_winreg_gpus(cls) -> list[tuple[str, float]]:
+        found: list[tuple[str, float]] = []
+        try:
+            import winreg  # type: ignore[import-not-found]
+
+            class_guid = "{4d36e968-e325-11ce-bfc1-08002be10318}"
+            base_key = rf"SYSTEM\CurrentControlSet\Control\Class\{class_guid}"
+            active_drivers = cls._winreg_active_display_drivers(winreg)
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, base_key) as root:
+                for i in range(winreg.QueryInfoKey(root)[0]):
+                    try:
+                        subname = winreg.EnumKey(root, i)
+                    except OSError:
+                        break
+                    if not subname.isdigit():
+                        continue
+                    if active_drivers is not None and f"{class_guid}\\{subname}".lower() not in active_drivers:
+                        continue
+                    ent = cls._read_winreg_subkey(winreg, root, subname)
+                    if ent is not None:
+                        found.append(ent)
+        except (ImportError, OSError, ValueError, TypeError) as exc:
+            logger.debug("Windows registry GPU discovery failed: %s", exc)
+        return found
 
     def _sample_windows_registry_gpus(
         self,
@@ -749,61 +664,12 @@ class GpuCollector:
     ) -> list[GpuMetrics]:
         """Zero-subprocess Windows display adapter discovery via HKLM registry (AMD/Intel fallback)."""
         if self._win_reg_cache is None:
-            found: list[tuple[str, float]] = []
-            try:
-                import winreg  # type: ignore[import-not-found]
-
-                class_guid = "{4d36e968-e325-11ce-bfc1-08002be10318}"
-                base_key = rf"SYSTEM\CurrentControlSet\Control\Class\{class_guid}"
-                active_drivers = self._winreg_active_display_drivers(winreg)
-                with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, base_key) as root:
-                    sub_count = winreg.QueryInfoKey(root)[0]
-                    for i in range(sub_count):
-                        try:
-                            subname = winreg.EnumKey(root, i)
-                        except OSError:
-                            break
-                        if not subname.isdigit():
-                            continue
-                        if active_drivers is not None and f"{class_guid}\\{subname}".lower() not in active_drivers:
-                            continue
-                        try:
-                            with winreg.OpenKey(root, subname) as sub:
-                                desc, _ = winreg.QueryValueEx(sub, "DriverDesc")
-                                name = str(desc).strip()
-                                if not name or "microsoft basic" in name.lower():
-                                    continue
-                                try:
-                                    match_id, _ = winreg.QueryValueEx(sub, "MatchingDeviceId")
-                                    drv_ver, _ = winreg.QueryValueEx(sub, "DriverVersion")
-                                    if not str(match_id).strip() or not str(drv_ver).strip():
-                                        continue
-                                except OSError:
-                                    continue
-                                vram_bytes = 0
-                                for vkey in ("HardwareInformation.qwMemorySize", "HardwareInformation.MemorySize"):
-                                    try:
-                                        raw_v, _ = winreg.QueryValueEx(sub, vkey)
-                                        if isinstance(raw_v, int) and raw_v > 0:
-                                            vram_bytes = raw_v
-                                            break
-                                        if isinstance(raw_v, bytes) and len(raw_v) >= 4:
-                                            vram_bytes = int.from_bytes(raw_v[:8], "little", signed=False)
-                                            break
-                                    except OSError:
-                                        continue
-                                found.append((name, vram_bytes / (1024.0 * 1024.0)))
-                        except OSError:
-                            continue
-            except Exception:
-                pass
-            self._win_reg_cache = found
+            self._win_reg_cache = self._discover_winreg_gpus()
 
         out: list[GpuMetrics] = []
         idx = start_index
         for name, vram_mib in self._win_reg_cache:
-            low = name.lower()
-            if skip_nvidia and "nvidia" in low:
+            if skip_nvidia and "nvidia" in name.lower():
                 continue
             if skip_tiny_igpu and vram_mib < 1536.0:
                 continue
@@ -838,10 +704,7 @@ class GpuCollector:
 
     @staticmethod
     def _read_sys_str(path: Path) -> str:
-        try:
-            return path.read_text(encoding="utf-8", errors="ignore").strip()
-        except OSError:
-            return ""
+        return _read_sys_str(path)
 
     @classmethod
     def _sample_amd_sysfs(
@@ -855,155 +718,90 @@ class GpuCollector:
         idx = start_index
         scan_dirs = card_dirs if card_dirs is not None else sorted(glob.glob("/sys/class/drm/card[0-9]*"))
         for card_dir in scan_dirs:
-            base = os.path.basename(card_dir)
-            if "-" in base:  # skip connector entries like card0-DP-1
-                continue
-            dev = Path(card_dir) / "device"
-            vendor = cls._read_sys_str(dev / "vendor").lower()
-            if vendor != "0x1002":  # AMD
-                continue
-            vram_tot_s = cls._read_sys_str(dev / "mem_info_vram_total")
-            vram_used_s = cls._read_sys_str(dev / "mem_info_vram_used")
-            if not vram_tot_s.isdigit():
-                continue
-            vram_tot_mib = int(vram_tot_s) / (1024.0 * 1024.0)
-            vram_used_mib = (int(vram_used_s) / (1024.0 * 1024.0)) if vram_used_s.isdigit() else 0.0
-            # On hybrid rigs with discrete NVIDIA GPUs, skip tiny <1.5 GiB Ryzen integrated Radeon graphics
-            if skip_tiny_igpu and vram_tot_mib < 1536.0:
-                continue
-
-            busy_s = cls._read_sys_str(dev / "gpu_busy_percent")
-            util_gpu = float(busy_s) if busy_s.isdigit() else 0.0
-            mem_busy_s = cls._read_sys_str(dev / "mem_busy_percent")
-            util_mem = float(mem_busy_s) if mem_busy_s.isdigit() else 0.0
-
-            temp_c: float | None = None
-            power_w: float | None = None
-            power_lim_w: float | None = None
-            fan_pct: int | None = None
-            for hw in sorted(glob.glob(str(dev / "hwmon" / "hwmon*"))):
-                hwp = Path(hw)
-                t_raw = cls._read_sys_str(hwp / "temp1_input")
-                if t_raw.lstrip("-").isdigit():
-                    tc = int(t_raw) / 1000.0
-                    if 1.0 < tc < 120.0:
-                        temp_c = tc
-                p_avg = cls._read_sys_str(hwp / "power1_average")
-                p_raw = p_avg if (p_avg.isdigit() and int(p_avg) > 0) else cls._read_sys_str(hwp / "power1_input")
-                if p_raw.isdigit():
-                    power_w = int(p_raw) / 1_000_000.0
-                pl_raw = cls._read_sys_str(hwp / "power1_cap")
-                if pl_raw.isdigit() and int(pl_raw) > 0:
-                    power_lim_w = int(pl_raw) / 1_000_000.0
-                pwm_raw = cls._read_sys_str(hwp / "pwm1")
-                pwm_max = cls._read_sys_str(hwp / "pwm1_max") or "255"
-                if pwm_raw.isdigit() and pwm_max.isdigit() and int(pwm_max) > 0:
-                    fan_pct = int(round((int(pwm_raw) / int(pwm_max)) * 100.0))
-                break
-
-            clk_mhz: int | None = None
-            sclk_raw = cls._read_sys_str(dev / "pp_dpm_sclk")
-            for ln in sclk_raw.splitlines():
-                if "*" in ln:
-                    m = re.search(r"(\d+)\s*Mhz", ln, re.I)
-                    if m:
-                        clk_mhz = int(m.group(1))
-                        break
-
-            prod = cls._read_sys_str(dev / "product_name") or f"AMD Radeon ({base})"
-            short = re.sub(r"^AMD\s+", "", prod, flags=re.I)[:24]
-            out.append(
-                GpuMetrics(
-                    index=idx,
-                    name=prod,
-                    short_name=short,
-                    temp_c=temp_c,
-                    util_gpu_pct=util_gpu,
-                    util_mem_pct=util_mem,
-                    vram_used_mib=vram_used_mib,
-                    vram_total_mib=vram_tot_mib,
-                    vram_free_mib=max(0.0, vram_tot_mib - vram_used_mib),
-                    power_w=power_w,
-                    power_limit_w=power_lim_w,
-                    fan_pct=fan_pct,
-                    clock_graphics_mhz=clk_mhz,
-                )
-            )
-            idx += 1
+            gpu = _read_amd_card(card_dir, idx, skip_tiny_igpu)
+            if gpu is not None:
+                out.append(gpu)
+                idx += 1
         return out
+
+    def _sample_nvml_slow_fields(self, lib: ctypes.CDLL, idx: int, handle: ctypes.c_void_p, m: GpuMetrics, now: float) -> None:
+        pl_hit = self._plim_cache.get(idx)
+        if pl_hit is not None and pl_hit[1] > now:
+            m.power_limit_w = pl_hit[0]
+        else:
+            lim = ctypes.c_uint(0)
+            ok_lim = bool(self._fn_pwr_lim and self._fn_pwr_lim(handle, ctypes.byref(lim)) == 0)
+            m.power_limit_w = (lim.value / 1000.0) if ok_lim else None
+            self._plim_cache[idx] = (m.power_limit_w, now + 10.0)
+
+        fan_hit = self._fan_cache.get(idx)
+        if fan_hit is not None and fan_hit[1] > now:
+            m.fan_pct = fan_hit[0]
+        else:
+            fan = ctypes.c_uint(0)
+            m.fan_pct = int(fan.value) if lib.nvmlDeviceGetFanSpeed(handle, ctypes.byref(fan)) == 0 else None
+            self._fan_cache[idx] = (m.fan_pct, now + 3.0)
+
+    def _sample_nvml_clocks(self, lib: ctypes.CDLL, handle: ctypes.c_void_p, m: GpuMetrics) -> None:
+        clk = ctypes.c_uint(0)
+        if lib.nvmlDeviceGetClockInfo(handle, self.NVML_CLOCK_GRAPHICS, ctypes.byref(clk)) == 0:
+            m.clock_graphics_mhz = int(clk.value)
+        mclk = ctypes.c_uint(0)
+        if lib.nvmlDeviceGetClockInfo(handle, self.NVML_CLOCK_MEM, ctypes.byref(mclk)) == 0:
+            m.clock_mem_mhz = int(mclk.value)
+        ps = ctypes.c_uint(0)
+        if lib.nvmlDeviceGetPerformanceState(handle, ctypes.byref(ps)) == 0 and ps.value <= 15:
+            m.pstate = f"P{ps.value}"
+
+    def _sample_nvml_gpu(
+        self,
+        lib: ctypes.CDLL,
+        idx: int,
+        handle: ctypes.c_void_p,
+        full_name: str,
+        short_name: str,
+        now: float,
+    ) -> GpuMetrics:
+        m = GpuMetrics(index=idx, name=full_name, short_name=short_name)
+
+        temp = ctypes.c_uint(0)
+        if lib.nvmlDeviceGetTemperature(handle, self.NVML_TEMPERATURE_GPU, ctypes.byref(temp)) == 0:
+            m.temp_c = float(temp.value)
+
+        util = _NvmlUtilization()
+        if lib.nvmlDeviceGetUtilizationRates(handle, ctypes.byref(util)) == 0:
+            m.util_gpu_pct = float(util.gpu)
+            m.util_mem_pct = float(util.memory)
+
+        mem = _NvmlMemory()
+        if lib.nvmlDeviceGetMemoryInfo(handle, ctypes.byref(mem)) == 0:
+            m.vram_total_mib = mem.total / (1024 * 1024)
+            m.vram_used_mib = mem.used / (1024 * 1024)
+            m.vram_free_mib = mem.free / (1024 * 1024)
+
+        pwr = ctypes.c_uint(0)
+        if lib.nvmlDeviceGetPowerUsage(handle, ctypes.byref(pwr)) == 0:
+            m.power_w = pwr.value / 1000.0
+
+        self._sample_nvml_slow_fields(lib, idx, handle, m, now)
+        self._sample_nvml_clocks(lib, handle, m)
+
+        seen: dict[int, GpuProcess] = {}
+        for proc in self._query_processes(handle, "compute") + self._query_processes(handle, "graphics"):
+            prev = seen.get(proc.pid)
+            if prev is None or proc.vram_mib > prev.vram_mib:
+                seen[proc.pid] = proc
+        m.processes = sorted(seen.values(), key=lambda p: p.vram_mib, reverse=True)
+        return m
 
     def _sample_nvml(self) -> list[GpuMetrics]:
         assert self._nvml is not None
         lib = self._nvml
-        out: list[GpuMetrics] = []
-
         now = time.monotonic()
-        for idx, handle, full_name, short_name in self._handles:
-            m = GpuMetrics(index=idx, name=full_name, short_name=short_name)
-
-            temp = ctypes.c_uint(0)
-            if lib.nvmlDeviceGetTemperature(handle, self.NVML_TEMPERATURE_GPU, ctypes.byref(temp)) == 0:
-                m.temp_c = float(temp.value)
-
-            util = _NvmlUtilization()
-            if lib.nvmlDeviceGetUtilizationRates(handle, ctypes.byref(util)) == 0:
-                m.util_gpu_pct = float(util.gpu)
-                m.util_mem_pct = float(util.memory)
-
-            mem = _NvmlMemory()
-            if lib.nvmlDeviceGetMemoryInfo(handle, ctypes.byref(mem)) == 0:
-                m.vram_total_mib = mem.total / (1024 * 1024)
-                m.vram_used_mib = mem.used / (1024 * 1024)
-                m.vram_free_mib = mem.free / (1024 * 1024)
-
-            pwr = ctypes.c_uint(0)
-            if lib.nvmlDeviceGetPowerUsage(handle, ctypes.byref(pwr)) == 0:
-                m.power_w = pwr.value / 1000.0
-
-            # Power limit is nearly static; poll every 10s
-            pl_hit = self._plim_cache.get(idx)
-            if pl_hit is not None and pl_hit[1] > now:
-                m.power_limit_w = pl_hit[0]
-            else:
-                lim = ctypes.c_uint(0)
-                val_lim = (lim.value / 1000.0) if (self._fn_pwr_lim and self._fn_pwr_lim(handle, ctypes.byref(lim)) == 0) else None
-                self._plim_cache[idx] = (val_lim, now + 10.0)
-                m.power_limit_w = val_lim
-
-            # Fan tachometer has multi-second thermal inertia and costs ~0.5-1ms/GPU; poll every 3s
-            fan_hit = self._fan_cache.get(idx)
-            if fan_hit is not None and fan_hit[1] > now:
-                m.fan_pct = fan_hit[0]
-            else:
-                fan = ctypes.c_uint(0)
-                val_fan = int(fan.value) if lib.nvmlDeviceGetFanSpeed(handle, ctypes.byref(fan)) == 0 else None
-                self._fan_cache[idx] = (val_fan, now + 3.0)
-                m.fan_pct = val_fan
-
-            clk = ctypes.c_uint(0)
-            if lib.nvmlDeviceGetClockInfo(handle, self.NVML_CLOCK_GRAPHICS, ctypes.byref(clk)) == 0:
-                m.clock_graphics_mhz = int(clk.value)
-
-            mclk = ctypes.c_uint(0)
-            if lib.nvmlDeviceGetClockInfo(handle, self.NVML_CLOCK_MEM, ctypes.byref(mclk)) == 0:
-                m.clock_mem_mhz = int(mclk.value)
-
-            ps = ctypes.c_uint(0)
-            if lib.nvmlDeviceGetPerformanceState(handle, ctypes.byref(ps)) == 0 and ps.value <= 15:
-                m.pstate = f"P{ps.value}"
-
-            # Combine compute + graphics processes, deduplicating by PID
-            seen: dict[int, GpuProcess] = {}
-            for proc in self._query_processes(handle, "compute") + self._query_processes(
-                handle, "graphics"
-            ):
-                prev = seen.get(proc.pid)
-                if prev is None or proc.vram_mib > prev.vram_mib:
-                    seen[proc.pid] = proc
-            m.processes = sorted(seen.values(), key=lambda p: p.vram_mib, reverse=True)
-            out.append(m)
-
-        return out
+        return [
+            self._sample_nvml_gpu(lib, idx, handle, full_name, short_name, now)
+            for idx, handle, full_name, short_name in self._handles
+        ]
 
     def _sample_nvidia_smi(self) -> list[GpuMetrics] | None:
         try:
@@ -1026,37 +824,26 @@ class GpuCollector:
         if proc.returncode != 0:
             return None
 
-        def _f(tok: str) -> float | None:
-            tok = tok.strip()
-            if not tok or tok in ("[N/A]", "N/A", "[Not Supported]"):
-                return None
-            try:
-                return float(tok)
-            except ValueError:
-                return None
-
         out: list[GpuMetrics] = []
         for line in proc.stdout.splitlines():
             parts = [p.strip() for p in line.split(",")]
             if len(parts) < 13:
                 continue
-            idx = int(_f(parts[0]) or 0)
-            name = parts[1]
-            fan_v = _f(parts[10])
-            clk_v = _f(parts[11])
+            fan_v = _smi_float(parts[10])
+            clk_v = _smi_float(parts[11])
             out.append(
                 GpuMetrics(
-                    index=idx,
-                    name=name,
-                    short_name=shorten_gpu_name(name),
-                    temp_c=_f(parts[2]),
-                    util_gpu_pct=_f(parts[3]) or 0.0,
-                    util_mem_pct=_f(parts[4]) or 0.0,
-                    vram_used_mib=_f(parts[5]) or 0.0,
-                    vram_total_mib=_f(parts[6]) or 0.0,
-                    vram_free_mib=_f(parts[7]) or 0.0,
-                    power_w=_f(parts[8]),
-                    power_limit_w=_f(parts[9]),
+                    index=int(_smi_float(parts[0]) or 0),
+                    name=parts[1],
+                    short_name=shorten_gpu_name(parts[1]),
+                    temp_c=_smi_float(parts[2]),
+                    util_gpu_pct=_smi_float(parts[3]) or 0.0,
+                    util_mem_pct=_smi_float(parts[4]) or 0.0,
+                    vram_used_mib=_smi_float(parts[5]) or 0.0,
+                    vram_total_mib=_smi_float(parts[6]) or 0.0,
+                    vram_free_mib=_smi_float(parts[7]) or 0.0,
+                    power_w=_smi_float(parts[8]),
+                    power_limit_w=_smi_float(parts[9]),
                     fan_pct=int(fan_v) if fan_v is not None else None,
                     clock_graphics_mhz=int(clk_v) if clk_v is not None else None,
                     pstate=parts[12],

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import logging
 from pathlib import Path
 import re
 import socket
@@ -12,6 +13,7 @@ import time
 
 import psutil
 
+logger = logging.getLogger(__name__)
 
 SKIP_IFACE_PREFIXES = (
     "docker",
@@ -84,6 +86,7 @@ class NetworkSnapshot:
 
 
 _LO_NUM_RE = re.compile(r"^lo\d+$")
+_SVC_CAT_RANK = {"LLM": 0, "DEV": 1, "WEB": 2, "DB": 3, "SYS": 4}
 
 
 def _is_skipped_iface(name: str) -> bool:
@@ -107,9 +110,7 @@ def parse_proc_net_dev(text: str) -> dict[str, tuple[int, int]]:
         if len(cols) < 10:
             continue
         try:
-            rx_bytes = int(cols[0])
-            tx_bytes = int(cols[8])
-            out[iface] = (rx_bytes, tx_bytes)
+            out[iface] = (int(cols[0]), int(cols[8]))
         except ValueError:
             continue
     return out
@@ -139,15 +140,9 @@ def parse_proc_net_tcp(text: str, ipv6: bool = False) -> list[tuple[int, str]]:
     out: list[tuple[int, str]] = []
     for line in text.splitlines()[1:]:
         cols = line.split()
-        if len(cols) < 4:
+        if len(cols) < 4 or cols[3].upper() != "0A" or ":" not in cols[1]:
             continue
-        state = cols[3].upper()
-        if state != "0A":  # TCP_LISTEN
-            continue
-        local = cols[1]
-        if ":" not in local:
-            continue
-        ip_hex, port_hex = local.rsplit(":", 1)
+        ip_hex, port_hex = cols[1].rsplit(":", 1)
         try:
             port = int(port_hex, 16)
         except ValueError:
@@ -162,6 +157,28 @@ def _read_sys_str(path: str) -> str:
         return Path(path).read_text(encoding="utf-8", errors="ignore").strip()
     except OSError:
         return ""
+
+
+def _read_linux_sockets() -> list[tuple[int, str]]:
+    sockets: list[tuple[int, str]] = []
+    for path, is_v6 in (("/proc/net/tcp", False), ("/proc/net/tcp6", True)):
+        try:
+            txt = Path(path).read_text(encoding="utf-8", errors="ignore")
+            sockets.extend(parse_proc_net_tcp(txt, ipv6=is_v6))
+        except OSError:
+            continue
+    return sockets
+
+
+def _read_psutil_sockets() -> list[tuple[int, str]]:
+    sockets: list[tuple[int, str]] = []
+    try:
+        for conn in psutil.net_connections(kind="tcp"):
+            if conn.status == psutil.CONN_LISTEN and conn.laddr:
+                sockets.append((int(conn.laddr.port), str(conn.laddr.ip or "0.0.0.0")))
+    except (psutil.Error, OSError, ValueError, TypeError) as exc:
+        logger.debug("psutil.net_connections failed: %s", exc)
+    return sockets
 
 
 class NetworkCollector:
@@ -190,11 +207,10 @@ class NetworkCollector:
         try:
             counters = psutil.net_io_counters(pernic=True) or {}
             for name, c in counters.items():
-                if not name or _is_skipped_iface(name):
-                    continue
-                out[name] = (int(c.bytes_recv), int(c.bytes_sent))
-        except Exception:
-            pass
+                if name and not _is_skipped_iface(name):
+                    out[name] = (int(c.bytes_recv), int(c.bytes_sent))
+        except (psutil.Error, OSError, ValueError, TypeError) as exc:
+            logger.debug("psutil.net_io_counters failed: %s", exc)
         return out
 
     def _sample_services(self) -> list[ListeningService]:
@@ -204,94 +220,69 @@ class NetworkCollector:
         self._last_svc_ts = now
         self._svc_sampled = True
 
-        sockets: list[tuple[int, str]] = []
-        if sys.platform.startswith("linux"):
-            for path, is_v6 in (("/proc/net/tcp", False), ("/proc/net/tcp6", True)):
-                try:
-                    txt = Path(path).read_text(encoding="utf-8", errors="ignore")
-                    sockets.extend(parse_proc_net_tcp(txt, ipv6=is_v6))
-                except OSError:
-                    continue
-        else:
-            try:
-                for conn in psutil.net_connections(kind="tcp"):
-                    if conn.status == psutil.CONN_LISTEN and conn.laddr:
-                        sockets.append((int(conn.laddr.port), str(conn.laddr.ip or "0.0.0.0")))
-            except Exception:
-                pass
-
+        sockets = _read_linux_sockets() if sys.platform.startswith("linux") else _read_psutil_sockets()
         by_port: dict[int, ListeningService] = {}
         for port, addr in sockets:
-            if port in KNOWN_LOCAL_SERVICES:
-                lbl, cat = KNOWN_LOCAL_SERVICES[port]
-                # Prefer IPv4 address string if already seen
-                if port not in by_port or by_port[port].addr.startswith(":"):
-                    by_port[port] = ListeningService(port=port, label=lbl, addr=addr, category=cat)
+            if port not in KNOWN_LOCAL_SERVICES:
+                continue
+            lbl, cat = KNOWN_LOCAL_SERVICES[port]
+            if port not in by_port or by_port[port].addr.startswith(":"):
+                by_port[port] = ListeningService(port=port, label=lbl, addr=addr, category=cat)
 
-        cat_rank = {"LLM": 0, "DEV": 1, "WEB": 2, "DB": 3, "SYS": 4}
-        svcs = sorted(by_port.values(), key=lambda s: (cat_rank.get(s.category, 9), s.port))
+        svcs = sorted(by_port.values(), key=lambda s: (_SVC_CAT_RANK.get(s.category, 9), s.port))
         self._cached_svcs = svcs
         return svcs
+
+    def _refresh_link_states(self, cur: dict[str, tuple[int, int]], now: float) -> None:
+        if self._links_sampled and (now - self._last_link_ts) < 4.0:
+            return
+        links: dict[str, tuple[bool, int | None]] = {}
+        if sys.platform.startswith("linux"):
+            for name in cur:
+                oper = _read_sys_str(f"/sys/class/net/{name}/operstate").lower()
+                spd_s = _read_sys_str(f"/sys/class/net/{name}/speed")
+                link_mbps = int(spd_s) if (spd_s.isdigit() and 0 < int(spd_s) < 1_000_000) else None
+                links[name] = (oper in ("up", "unknown", ""), link_mbps)
+        else:
+            try:
+                for name, st in (psutil.net_if_stats() or {}).items():
+                    sp = int(st.speed)
+                    links[name] = (bool(st.isup), sp if 0 < sp < 1_000_000 else None)
+            except (psutil.Error, OSError, ValueError, TypeError) as exc:
+                logger.debug("psutil.net_if_stats failed: %s", exc)
+        self._cached_links = links
+        self._last_link_ts = now
+        self._links_sampled = True
+
+    def _build_interface_metric(self, name: str, rx_b: int, tx_b: int, dt: float) -> InterfaceMetrics:
+        prev = self._prev.get(name)
+        rx_bs = tx_bs = 0.0
+        if prev is not None and self._prev_ts > 0:
+            rx_bs = max(0, rx_b - prev[0]) / dt
+            tx_bs = max(0, tx_b - prev[1]) / dt
+        is_up, link_mbps = self._cached_links.get(name, (True, None))
+        return InterfaceMetrics(
+            name=name,
+            rx_mbps=(rx_bs * 8.0) / 1_000_000.0,
+            tx_mbps=(tx_bs * 8.0) / 1_000_000.0,
+            rx_bytes_s=rx_bs,
+            tx_bytes_s=tx_bs,
+            link_mbps=link_mbps,
+            is_up=is_up,
+        )
 
     def sample(self) -> NetworkSnapshot:
         now = time.monotonic()
         dt = max(0.05, now - self._prev_ts)
         cur = self._read_dev()
+        self._refresh_link_states(cur, now)
 
-        ifaces: list[InterfaceMetrics] = []
-        tot_rx = 0.0
-        tot_tx = 0.0
-
-        if not self._links_sampled or (now - self._last_link_ts) >= 4.0:
-            links: dict[str, tuple[bool, int | None]] = {}
-            if sys.platform.startswith("linux"):
-                for name in cur:
-                    oper = _read_sys_str(f"/sys/class/net/{name}/operstate").lower()
-                    is_up = oper in ("up", "unknown", "")
-                    spd_s = _read_sys_str(f"/sys/class/net/{name}/speed")
-                    link_mbps = int(spd_s) if (spd_s.isdigit() and 0 < int(spd_s) < 1_000_000) else None
-                    links[name] = (is_up, link_mbps)
-            else:
-                try:
-                    for name, st in (psutil.net_if_stats() or {}).items():
-                        sp = int(st.speed)
-                        links[name] = (bool(st.isup), sp if 0 < sp < 1_000_000 else None)
-                except Exception:
-                    pass
-            self._cached_links = links
-            self._last_link_ts = now
-            self._links_sampled = True
-
-        for name in sorted(cur.keys()):
-            rx_b, tx_b = cur[name]
-            prev = self._prev.get(name)
-            rx_bs = tx_bs = 0.0
-            if prev is not None and self._prev_ts > 0:
-                rx_bs = max(0, rx_b - prev[0]) / dt
-                tx_bs = max(0, tx_b - prev[1]) / dt
-            rx_mbps = (rx_bs * 8.0) / 1_000_000.0
-            tx_mbps = (tx_bs * 8.0) / 1_000_000.0
-
-            is_up, link_mbps = self._cached_links.get(name, (True, None))
-
-            ifaces.append(
-                InterfaceMetrics(
-                    name=name,
-                    rx_mbps=rx_mbps,
-                    tx_mbps=tx_mbps,
-                    rx_bytes_s=rx_bs,
-                    tx_bytes_s=tx_bs,
-                    link_mbps=link_mbps,
-                    is_up=is_up,
-                )
-            )
-            tot_rx += rx_mbps
-            tot_tx += tx_mbps
-
+        ifaces = [self._build_interface_metric(name, *cur[name], dt) for name in sorted(cur.keys())]
+        tot_rx = sum(m.rx_mbps for m in ifaces)
+        tot_tx = sum(m.tx_mbps for m in ifaces)
         self._prev = cur
         self._prev_ts = now
 
-        # Sort UP interfaces with link/traffic first
         ifaces.sort(
             key=lambda x: (
                 0 if x.is_up else 1,
@@ -300,11 +291,9 @@ class NetworkCollector:
                 x.name,
             )
         )
-        primary = ifaces[0].name if ifaces else ""
-
         return NetworkSnapshot(
             interfaces=ifaces,
-            primary_iface=primary,
+            primary_iface=ifaces[0].name if ifaces else "",
             total_rx_mbps=tot_rx,
             total_tx_mbps=tot_tx,
             services=self._sample_services(),

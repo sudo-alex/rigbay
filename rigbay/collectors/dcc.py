@@ -2,24 +2,48 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 from dataclasses import dataclass, field
-import glob
+import logging
 import os
 from pathlib import Path
-import re
-import shlex
-import stat
-import sys
-import tempfile
 import threading
 import time
 
 import psutil
 
-from .gpu import GpuMetrics, classify_process_tag, extract_process_targets
+from ..platform_os import IS_MACOS, IS_WINDOWS
+from .fs_safety import (
+    _allowed_cache_roots,
+    _dir_size_fast,
+    _has_intermediate_link_under_root,
+    _is_link_or_reparse,
+    _is_owned_by_current_user,
+    _strip_trailing_sep,
+    safe_glob_dirs,
+    safe_rm_command as _fs_safe_rm_command,
+)
+from .gpu import GpuMetrics
 from .llm import LlmMetrics
-from .storage import _dir_size_fast
+from .proc_classify import classify_dcc_app, classify_process_tag
+
+logger = logging.getLogger(__name__)
+
+__all__ = [
+    "DccAppStatus",
+    "DccCacheStatus",
+    "ProcessDccCollector",
+    "ProcessDccSnapshot",
+    "TopProcessEntry",
+    "_allowed_cache_roots",
+    "_has_intermediate_link_under_root",
+    "_is_link_or_reparse",
+    "_is_owned_by_current_user",
+    "_strip_trailing_sep",
+    "classify_dcc_app",
+    "discover_dcc_cache_paths",
+    "safe_glob_dirs",
+    "safe_rm_command",
+]
 
 
 @dataclass
@@ -66,252 +90,83 @@ class ProcessDccSnapshot:
     workload_mode: str = "IDLE"  # "DCC" | "GAME" | "LLM" | "IDLE"
 
 
-_DCC_RULES: list[tuple[re.Pattern[str], str, str]] = [
-    (re.compile(r"(?:^|[/\\])(?:nukestudio|nukex|nuke\d*\.?\d*)(?:\.exe)?(?:\b|$)", re.I), "Nuke", "COMP"),
-    (re.compile(r"(?:^|[/\\])houdinifx(?:\.exe)?\b", re.I), "Houdini FX", "SIM/COOK"),
-    (re.compile(r"(?:^|[/\\])hindie(?:\.exe)?\b", re.I), "Houdini Indie", "SIM/COOK"),
-    (re.compile(r"(?:^|[/\\])(?:houdinicore|houdini)(?:\.exe)?\b", re.I), "Houdini", "SIM/COOK"),
-    (re.compile(r"(?:^|[/\\])(?:hython|hbatch|pdg)(?:\.exe)?\b", re.I), "Hython / PDG", "SIM/COOK"),
-    (re.compile(r"(?:^|[/\\])karma(?:\.exe)?\b", re.I), "Karma XPU", "RENDER"),
-    (re.compile(r"(?:^|[/\\])husk(?:\.exe)?\b", re.I), "Husk USD", "RENDER"),
-    (re.compile(r"(?:^|[/\\])mantra(?:\.exe)?\b", re.I), "Mantra", "RENDER"),
-    (re.compile(r"shadercompilewo", re.I), "Unreal Shaders", "SHADER"),
-    (re.compile(r"unrealbuildtool|ubt\b|unreallightmass", re.I), "Unreal Build", "BUILD"),
-    (re.compile(r"unrealeditor", re.I), "Unreal Editor", "DCC"),
-    (re.compile(r"(?:^|[/\\])blender(?:\.exe)?\b", re.I), "Blender", "3D"),
-    (re.compile(r"(?:^|[/\\])(?:maya\.bin|mayabatch|maya)(?:\.exe)?\b", re.I), "Maya", "3D"),
-    (re.compile(r"(?:^|[/\\])kick(?:\.exe)?\b.*(?:arnold|\.ass)", re.I), "Arnold", "RENDER"),
-    (re.compile(r"(?:^|[/\\])resolve(?:\.exe)?\b", re.I), "DaVinci Resolve", "COLOR"),
-    (re.compile(r"substance.*(?:painter|designer|sampler)", re.I), "Substance 3D", "TEX"),
-    (re.compile(r"(?:^|[/\\])mari(?:\.exe)?\b", re.I), "Mari", "TEX"),
-    (re.compile(r"(?:^|[/\\])katana(?:\.exe)?\b", re.I), "Katana", "LOOKDEV"),
-    (re.compile(r"(?:^|[/\\])natron(?:\.exe)?\b", re.I), "Natron", "COMP"),
-    (re.compile(r"(?:^|[/\\])redshift", re.I), "Redshift", "RENDER"),
-]
-
-
-_ARNOLD_KICK_RE = re.compile(r"^kick$", re.IGNORECASE)
-_ARNOLD_HINT_RE = re.compile(r"arnold|\.ass(?:\b|$)", re.IGNORECASE)
-
-
-def classify_dcc_app(comm: str, cmdline: str | Sequence[str] = "") -> tuple[str, str]:
-    """Identify VFX/3D DCC app and pipeline role from executable basename + interpreter target."""
-    targets = extract_process_targets(comm, cmdline)
-    candidates = [c for c in (targets.comm_base, targets.argv0_base, targets.interp_base, targets.interp_target) if c]
-    if not candidates:
-        return "", ""
-    cmdline_str = cmdline if isinstance(cmdline, str) else " ".join(str(a) for a in cmdline)
-    for rx, app_name, role in _DCC_RULES:
-        if app_name == "Arnold":
-            if any(_ARNOLD_KICK_RE.match(c) for c in (targets.comm_base, targets.argv0_base, targets.interp_base)) and (
-                _ARNOLD_HINT_RE.search(targets.argv0) or _ARNOLD_HINT_RE.search(cmdline_str)
-            ):
-                return app_name, role
-            continue
-        if any(rx.search(c) for c in candidates):
-            return app_name, role
-    return "", ""
-
-
-_UNSAFE_RM_TARGETS = frozenset({
-    "/", "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/opt", "/proc", "/root",
-    "/run", "/sbin", "/sys", "/tmp", "/usr", "/var", "/var/tmp",
-    "/applications", "/library", "/system", "/users",
-    "/private", "/private/etc", "/private/tmp", "/private/var", "/private/var/tmp",
-})
-
-
-def _strip_trailing_sep(path: str | Path) -> str:
-    """Strip trailing path separators without stripping filesystem root ('/' or 'C:\\')."""
-    s = str(path)
-    if sys.platform == "win32":
-        stripped = s.rstrip("\\/")
-        if len(stripped) == 2 and stripped[1] == ":":
-            return stripped + "\\"
-        return stripped or s
-    stripped = s.rstrip("/")
-    return stripped or ("/" if s.startswith("/") else s)
-
-
-def _is_link_or_reparse(path: str | Path) -> bool:
-    """Return True if path is a symlink or Windows NTFS junction/reparse point."""
-    try:
-        lst = os.lstat(_strip_trailing_sep(path))
-    except OSError:
-        return False
-    if stat.S_ISLNK(lst.st_mode):
-        return True
-    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
-    return bool(getattr(lst, "st_file_attributes", 0) & reparse_flag)
-
-
-def _is_owned_by_current_user(path: str | Path) -> bool:
-    """On POSIX, verify path is owned by the current uid; always True on Windows."""
-    if not hasattr(os, "getuid"):
-        return True
-    try:
-        return os.lstat(_strip_trailing_sep(path)).st_uid == os.getuid()
-    except OSError:
-        return False
-
-
-def _has_intermediate_link_under_root(raw_path: str | Path, allowed_roots: list[Path]) -> bool:
-    """Reject symlinks/junctions anywhere from an allow-listed root down to the target."""
-    p = Path(_strip_trailing_sep(os.path.abspath(str(raw_path))))
-    cur = p
-    for _ in range(64):
-        try:
-            cur_real = Path(os.path.realpath(str(cur)))
-        except OSError:
-            return True
-        if any(cur_real == r for r in allowed_roots):
-            return False
-        if _is_link_or_reparse(cur):
-            return True
-        parent = cur.parent
-        if parent == cur:
-            break
-        cur = parent
-    return False
-
-
-def _allowed_cache_roots() -> list[Path]:
-    """Return resolved allow-listed parent directories for safe read-only cleanup commands."""
-    home = Path.home()
-    candidates: list[str | Path] = [tempfile.gettempdir()]
-    if sys.platform == "win32":
-        local_app = Path(os.environ.get("LOCALAPPDATA") or (home / "AppData" / "Local"))
-        temp_env = os.environ.get("TEMP") or os.environ.get("TMP") or str(local_app / "Temp")
-        candidates.extend([
-            temp_env,
-            local_app / "Temp",
-            local_app / "NVIDIA",
-            local_app / "UnrealEngine",
-            local_app / "pip",
-            local_app / "uv",
-            home / ".nuke",
-        ])
-    else:
-        candidates.extend([
-            "/tmp",
-            "/var/tmp",
-            home / ".cache",
-            home / ".nuke",
-            home / ".config" / "Epic",
-            home / ".local" / "share" / "Trash",
-            home / ".npm",
-        ])
-        if sys.platform == "darwin":
-            candidates.append(home / "Library" / "Caches")
-
-    roots: list[Path] = []
-    seen: set[str] = set()
-    for c in candidates:
-        try:
-            rp = Path(os.path.realpath(os.path.expanduser(str(c))))
-        except OSError:
-            continue
-        key = str(rp).lower() if sys.platform == "win32" else str(rp)
-        if key not in seen:
-            seen.add(key)
-            roots.append(rp)
-    return roots
-
-
-def safe_glob_dirs(root: str | Path, pattern: str) -> list[str]:
-    """Glob subdirectories directly under root, rejecting symlinks, foreign owners, and escapes."""
-    root_s = os.path.expanduser(str(root))
-    if not root_s or not os.path.isdir(root_s):
-        return []
-    try:
-        root_real = Path(os.path.realpath(root_s))
-    except OSError:
-        return []
-
-    hits: list[str] = []
-    for hit in sorted(glob.glob(os.path.join(root_s, pattern))):
-        if _is_link_or_reparse(hit):
-            continue
-        try:
-            lst = os.lstat(hit)
-        except OSError:
-            continue
-        if not stat.S_ISDIR(lst.st_mode):
-            continue
-        if hasattr(os, "getuid") and lst.st_uid != os.getuid():
-            continue
-        try:
-            hit_real = Path(os.path.realpath(hit))
-        except OSError:
-            continue
-        if hit_real == root_real or not hit_real.is_relative_to(root_real):
-            continue
-        hits.append(str(hit_real))
-    return hits
-
-
 def safe_rm_command(
     path: str | Path,
     contents_only: bool = True,
     allowed_roots: list[Path] | None = None,
 ) -> str | None:
-    """Build a safe read-only cleanup command allow-listed to known cache/temp roots."""
-    raw_in = str(path)
-    if any(ch in raw_in for ch in ("\x00", "\n", "\r")):
-        return None
-    raw = _strip_trailing_sep(os.path.expanduser(raw_in).strip())
-    if not raw:
-        return None
-    if os.path.lexists(raw):
-        if _is_link_or_reparse(raw) or not _is_owned_by_current_user(raw):
-            return None
-
-    real = os.path.realpath(raw)
-    real_p = Path(real)
-    home_real = os.path.realpath(str(Path.home()))
+    """Build a safe read-only cleanup command (respects dcc._allowed_cache_roots patch seam)."""
     roots = allowed_roots if allowed_roots is not None else _allowed_cache_roots()
-    if _has_intermediate_link_under_root(raw, roots):
-        return None
+    return _fs_safe_rm_command(path, contents_only=contents_only, allowed_roots=roots)
 
-    if sys.platform == "win32":
-        norm = real.rstrip("\\/").lower()
-        home_norm = home_real.rstrip("\\/").lower()
-        win_sys = os.environ.get("SystemRoot", r"C:\Windows").rstrip("\\/").lower()
-        parts = real_p.parts
-        if (
-            not norm
-            or len(parts) < 3
-            or norm == home_norm
-            or norm == win_sys
-            or norm.endswith(":\\users")
-            or norm.endswith(":\\program files")
-            or norm.endswith(":\\program files (x86)")
-        ):
-            return None
-        win_temp_norm = os.path.realpath(os.environ.get("TEMP") or tempfile.gettempdir()).rstrip("\\/").lower()
-        in_allowed = any(
-            (real_p != r and real_p.is_relative_to(r))
-            or (contents_only and norm == win_temp_norm and real_p == r)
-            for r in roots
-        )
-        if not in_allowed:
-            return None
-        ps_escaped = real.replace("'", "''")
-        return (
-            f"Get-ChildItem -LiteralPath '{ps_escaped}' -Force | Remove-Item -Recurse -Force"
-            if contents_only
-            else f"Remove-Item -LiteralPath '{ps_escaped}' -Recurse -Force"
-        )
 
-    real_posix = real.rstrip("/") or "/"
-    home_posix = home_real.rstrip("/")
-    if real_posix.lower() in _UNSAFE_RM_TARGETS or real_posix == home_posix or len(Path(real_posix).parts) < 3:
-        return None
-    in_allowed = any(real_p != r and real_p.is_relative_to(r) for r in roots)
-    if not in_allowed:
-        return None
-    quoted = shlex.quote(real_posix)
-    return f"rm -rf {quoted}/*" if contents_only else f"rm -rf {quoted}"
+def _add_dcc_cache(
+    out: list[tuple[str, str, str, str]],
+    seen: set[str],
+    app: str,
+    label: str,
+    path: str | Path,
+    contents_only: bool = True,
+) -> None:
+    ps = os.path.expanduser(str(path))
+    if not ps or not os.path.lexists(ps) or _is_link_or_reparse(ps) or not os.path.isdir(ps):
+        return
+    if not _is_owned_by_current_user(ps):
+        return
+    real = os.path.realpath(ps)
+    if real in seen:
+        return
+    cmd = safe_rm_command(ps, contents_only=contents_only)
+    if not cmd:
+        return
+    seen.add(real)
+    out.append((app, label, real, cmd))
+
+
+def _discover_win_dcc_caches(out: list[tuple[str, str, str, str]], seen: set[str], home: Path) -> None:
+    local_app = Path(os.environ.get("LOCALAPPDATA") or (home / "AppData" / "Local"))
+    temp_dir = Path(os.environ.get("TEMP") or (local_app / "Temp"))
+    for hit in safe_glob_dirs(temp_dir, "nuke*"):
+        _add_dcc_cache(out, seen, "NUKE", "Nuke Disk Cache", hit, True)
+    _add_dcc_cache(out, seen, "NUKE", "Nuke Disk Cache", home / ".nuke" / "TileCache", True)
+    for hit in safe_glob_dirs(temp_dir, "houdini_temp*"):
+        _add_dcc_cache(out, seen, "HOUDINI", "Houdini Temp Cache", hit, True)
+    _add_dcc_cache(
+        out, seen, "UNREAL", "Unreal Engine DDC",
+        local_app / "UnrealEngine" / "Common" / "DerivedDataCache", True,
+    )
+    for hit in safe_glob_dirs(temp_dir, "blender_*"):
+        _add_dcc_cache(out, seen, "BLENDER", "Blender Temp", hit, False)
+
+
+def _discover_macos_dcc_caches(out: list[tuple[str, str, str, str]], seen: set[str], home: Path) -> None:
+    for root_d in ("/var/tmp", "/tmp"):
+        for hit in safe_glob_dirs(root_d, "nuke*"):
+            _add_dcc_cache(out, seen, "NUKE", "Nuke Disk Cache", hit, True)
+        for hit in safe_glob_dirs(root_d, "houdini_temp*"):
+            _add_dcc_cache(out, seen, "HOUDINI", "Houdini Temp Cache", hit, True)
+    _add_dcc_cache(out, seen, "NUKE", "Nuke Disk Cache", home / ".nuke" / "TileCache", True)
+    _add_dcc_cache(
+        out, seen, "UNREAL", "Unreal Engine DDC",
+        home / "Library" / "Caches" / "UnrealEngine" / "Common" / "DerivedDataCache", True,
+    )
+
+
+def _discover_linux_dcc_caches(out: list[tuple[str, str, str, str]], seen: set[str], home: Path) -> None:
+    for root_d, pat in (("/var/tmp", "nuke-u*"), ("/var/tmp", "nuke*"), ("/tmp", "nuke-u*"), ("/tmp", "nuke*")):
+        for hit in safe_glob_dirs(root_d, pat):
+            _add_dcc_cache(out, seen, "NUKE", "Nuke Disk Cache", hit, True)
+    _add_dcc_cache(out, seen, "NUKE", "Nuke Disk Cache", home / ".nuke" / "TileCache", True)
+    for root_d in ("/tmp", "/var/tmp"):
+        for hit in safe_glob_dirs(root_d, "houdini_temp*"):
+            _add_dcc_cache(out, seen, "HOUDINI", "Houdini Temp Cache", hit, True)
+    for ddc in (
+        home / ".cache" / "UnrealEngine" / "Common" / "DerivedDataCache",
+        home / ".config" / "Epic" / "UnrealEngine" / "Common" / "DerivedDataCache",
+    ):
+        _add_dcc_cache(out, seen, "UNREAL", "Unreal Engine DDC", ddc, True)
+    for hit in safe_glob_dirs("/tmp", "blender_*"):
+        _add_dcc_cache(out, seen, "BLENDER", "Blender Temp", hit, False)
 
 
 def discover_dcc_cache_paths() -> list[tuple[str, str, str, str]]:
@@ -320,72 +175,118 @@ def discover_dcc_cache_paths() -> list[tuple[str, str, str, str]]:
     seen: set[str] = set()
     home = Path.home()
 
-    def add(app: str, label: str, p: str | Path, contents_only: bool = True) -> None:
-        ps = os.path.expanduser(str(p))
-        if not ps or not os.path.lexists(ps) or _is_link_or_reparse(ps) or not os.path.isdir(ps):
-            return
-        if not _is_owned_by_current_user(ps):
-            return
-        real = os.path.realpath(ps)
-        if real in seen:
-            return
-        cmd = safe_rm_command(ps, contents_only=contents_only)
-        if not cmd:
-            return
-        seen.add(real)
-        out.append((app, label, real, cmd))
-
     nuke_env = os.environ.get("NUKE_DISK_CACHE", "").strip()
     if nuke_env:
-        add("NUKE", "Nuke Disk Cache", nuke_env, contents_only=True)
+        _add_dcc_cache(out, seen, "NUKE", "Nuke Disk Cache", nuke_env, True)
     h_env = os.environ.get("HOUDINI_TEMP_DIR", "").strip()
     if h_env:
-        add("HOUDINI", "Houdini Temp Cache", h_env, contents_only=True)
+        _add_dcc_cache(out, seen, "HOUDINI", "Houdini Temp Cache", h_env, True)
 
-    if sys.platform == "win32":
-        local_app = Path(os.environ.get("LOCALAPPDATA") or (home / "AppData" / "Local"))
-        temp_dir = Path(os.environ.get("TEMP") or (local_app / "Temp"))
-        for hit in safe_glob_dirs(temp_dir, "nuke*"):
-            add("NUKE", "Nuke Disk Cache", hit, contents_only=True)
-        add("NUKE", "Nuke Disk Cache", home / ".nuke" / "TileCache", contents_only=True)
-        for hit in safe_glob_dirs(temp_dir, "houdini_temp*"):
-            add("HOUDINI", "Houdini Temp Cache", hit, contents_only=True)
-        add("UNREAL", "Unreal Engine DDC", local_app / "UnrealEngine" / "Common" / "DerivedDataCache", contents_only=True)
-        for hit in safe_glob_dirs(temp_dir, "blender_*"):
-            add("BLENDER", "Blender Temp", hit, contents_only=False)
-        return out
-
-    if sys.platform == "darwin":
-        for root_d in ("/var/tmp", "/tmp"):
-            for hit in safe_glob_dirs(root_d, "nuke*"):
-                add("NUKE", "Nuke Disk Cache", hit, contents_only=True)
-        add("NUKE", "Nuke Disk Cache", home / ".nuke" / "TileCache", contents_only=True)
-        for root_d in ("/tmp", "/var/tmp"):
-            for hit in safe_glob_dirs(root_d, "houdini_temp*"):
-                add("HOUDINI", "Houdini Temp Cache", hit, contents_only=True)
-        add("UNREAL", "Unreal Engine DDC", home / "Library" / "Caches" / "UnrealEngine" / "Common" / "DerivedDataCache", contents_only=True)
-        return out
-
-    # Linux paths
-    for root_d, pat in (("/var/tmp", "nuke-u*"), ("/var/tmp", "nuke*"), ("/tmp", "nuke-u*"), ("/tmp", "nuke*")):
-        for hit in safe_glob_dirs(root_d, pat):
-            add("NUKE", "Nuke Disk Cache", hit, contents_only=True)
-    add("NUKE", "Nuke Disk Cache", home / ".nuke" / "TileCache", contents_only=True)
-
-    for root_d in ("/tmp", "/var/tmp"):
-        for hit in safe_glob_dirs(root_d, "houdini_temp*"):
-            add("HOUDINI", "Houdini Temp Cache", hit, contents_only=True)
-
-    for ddc in (
-        home / ".cache" / "UnrealEngine" / "Common" / "DerivedDataCache",
-        home / ".config" / "Epic" / "UnrealEngine" / "Common" / "DerivedDataCache",
-    ):
-        add("UNREAL", "Unreal Engine DDC", ddc, contents_only=True)
-
-    for hit in safe_glob_dirs("/tmp", "blender_*"):
-        add("BLENDER", "Blender Temp", hit, contents_only=False)
-
+    if IS_WINDOWS:
+        _discover_win_dcc_caches(out, seen, home)
+    elif IS_MACOS:
+        _discover_macos_dcc_caches(out, seen, home)
+    else:
+        _discover_linux_dcc_caches(out, seen, home)
     return out
+
+
+def _build_gpu_pid_maps(gpus: list[GpuMetrics] | None) -> tuple[dict[int, float], dict[int, str]]:
+    vram_by_pid: dict[int, float] = {}
+    gpu_tag_by_pid: dict[int, str] = {}
+    for g in gpus or []:
+        for gp in g.processes:
+            vram_by_pid[gp.pid] = vram_by_pid.get(gp.pid, 0.0) + gp.vram_mib
+            if gp.tag:
+                gpu_tag_by_pid[gp.pid] = gp.tag
+    return vram_by_pid, gpu_tag_by_pid
+
+
+def _read_proc_cmdline_and_ctime(proc: psutil.Process) -> tuple[list[str], float]:
+    try:
+        cmdline_list = [str(a) for a in (proc.cmdline() or [])[:6] if a]
+    except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
+        cmdline_list = []
+    ct_fn = getattr(proc, "create_time", None)
+    try:
+        create_time = float(ct_fn() or 0.0) if callable(ct_fn) else 0.0
+    except (psutil.Error, OSError, TypeError, ValueError):
+        create_time = 0.0
+    return cmdline_list, create_time
+
+
+def _read_proc_candidate(
+    proc: psutil.Process,
+    cpu_cores: int,
+    vram_by_pid: dict[int, float],
+    gpu_tag_by_pid: dict[int, str],
+) -> tuple[TopProcessEntry, str, str, float] | None:
+    try:
+        info = proc.info
+        pid = int(info["pid"])
+        comm = str(info.get("name") or "")
+        mem_info = info.get("memory_info")
+        ram_gib = (mem_info.rss / (1024.0**3)) if mem_info else 0.0
+        raw_cpu = float(info.get("cpu_percent") or 0.0)
+        cpu_pct = min(100.0, raw_cpu / cpu_cores)
+    except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, TypeError, ValueError):
+        return None
+
+    vram_mib = vram_by_pid.get(pid, 0.0)
+    if ram_gib < 0.03 and raw_cpu < 2.0 and vram_mib < 25.0:
+        return None
+
+    cmdline_list, create_time = _read_proc_cmdline_and_ctime(proc)
+    dcc_app, dcc_role = classify_dcc_app(comm, cmdline_list)
+    tag = gpu_tag_by_pid.get(pid, "") or ("DCC" if dcc_app else classify_process_tag(comm, cmdline_list))
+    disp_name = dcc_app or comm
+    if disp_name.lower().startswith("vllm"):
+        disp_name = "vLLM Engine"
+    entry = TopProcessEntry(
+        pid=pid,
+        name=disp_name[:22],
+        cmd_short=(" ".join(cmdline_list) or comm)[:96],
+        cpu_pct=round(cpu_pct, 1),
+        ram_gib=round(ram_gib, 2),
+        vram_mib=round(vram_mib, 0),
+        tag=tag,
+        create_time=create_time,
+    )
+    return entry, dcc_app, dcc_role, raw_cpu
+
+
+def _accumulate_dcc_group(
+    dcc_groups: dict[str, DccAppStatus],
+    dcc_app: str,
+    dcc_role: str,
+    entry: TopProcessEntry,
+) -> None:
+    grp = dcc_groups.get(dcc_app)
+    if grp is None:
+        dcc_groups[dcc_app] = DccAppStatus(
+            app=dcc_app,
+            role=dcc_role,
+            pid=entry.pid,
+            cpu_pct=entry.cpu_pct,
+            ram_gib=entry.ram_gib,
+            vram_mib=entry.vram_mib,
+            instances=1,
+        )
+        return
+    grp.cpu_pct = min(100.0, grp.cpu_pct + entry.cpu_pct)
+    grp.ram_gib += entry.ram_gib
+    grp.vram_mib += entry.vram_mib
+    grp.instances += 1
+
+
+def _resolve_workload_mode(has_game: bool, active_dccs: list[DccAppStatus], llm: LlmMetrics | None) -> str:
+    if has_game:
+        return "GAME"
+    if active_dccs:
+        return "DCC"
+    if llm is not None and llm.active and llm.status == "INFERENCING":
+        return "LLM"
+    return "IDLE"
 
 
 class ProcessDccCollector:
@@ -410,9 +311,7 @@ class ProcessDccCollector:
         self._cache_thread: threading.Thread | None = None
         self._proc_thread: threading.Thread | None = None
         if self._scan_caches:
-            self._cache_thread = threading.Thread(
-                target=self._cache_loop, name="rigbay-dcc-cache", daemon=True
-            )
+            self._cache_thread = threading.Thread(target=self._cache_loop, name="rigbay-dcc-cache", daemon=True)
             self._cache_thread.start()
         if auto_start:
             self.start()
@@ -422,9 +321,7 @@ class ProcessDccCollector:
             self._stop_ev.clear()
             self._wake_ev.clear()
             if self._scan_caches and (self._cache_thread is None or not self._cache_thread.is_alive()):
-                self._cache_thread = threading.Thread(
-                    target=self._cache_loop, name="rigbay-dcc-cache", daemon=True
-                )
+                self._cache_thread = threading.Thread(target=self._cache_loop, name="rigbay-dcc-cache", daemon=True)
                 self._cache_thread.start()
             if self._proc_thread is None or not self._proc_thread.is_alive():
                 self._proc_thread = threading.Thread(target=self._proc_loop, name="rigbay-proc-scan", daemon=True)
@@ -449,27 +346,29 @@ class ProcessDccCollector:
     def close(self) -> None:
         self.stop()
 
+    def _scan_caches_once(self) -> list[DccCacheStatus]:
+        found: list[DccCacheStatus] = []
+        for app, label, path, cmd in discover_dcc_cache_paths():
+            if self._stop_ev.is_set():
+                break
+            try:
+                st = os.stat(path)
+            except OSError:
+                continue
+            sz, trunc = _dir_size_fast(path, self._stop_ev, root_dev=st.st_dev, max_entries=45_000)
+            if sz >= 2 * 1024 * 1024:
+                found.append(DccCacheStatus(app=app, label=label, path=path, size_bytes=sz, command=cmd, truncated=trunc))
+        found.sort(key=lambda c: c.size_bytes, reverse=True)
+        return found
+
     def _cache_loop(self) -> None:
         while not self._stop_ev.is_set():
             try:
-                found: list[DccCacheStatus] = []
-                for app, label, path, cmd in discover_dcc_cache_paths():
-                    if self._stop_ev.is_set():
-                        break
-                    try:
-                        st = os.stat(path)
-                    except OSError:
-                        continue
-                    sz, trunc = _dir_size_fast(path, self._stop_ev, root_dev=st.st_dev, max_entries=45_000)
-                    if sz >= 2 * 1024 * 1024:  # >= 2 MiB
-                        found.append(
-                            DccCacheStatus(app=app, label=label, path=path, size_bytes=sz, command=cmd, truncated=trunc)
-                        )
-                found.sort(key=lambda c: c.size_bytes, reverse=True)
+                found = self._scan_caches_once()
                 with self._lock:
                     self._dcc_caches = found
-            except Exception:
-                pass
+            except (OSError, ValueError, RuntimeError) as exc:
+                logger.debug("DCC cache scan failed: %s", exc)
             self._stop_ev.wait(30.0)
 
     def _proc_loop(self) -> None:
@@ -482,8 +381,8 @@ class ProcessDccCollector:
                 with self._lock:
                     self._cached_snap = snap
                     self._last_sample_ts = time.monotonic()
-            except Exception:
-                pass
+            except (psutil.Error, OSError, ValueError, TypeError, RuntimeError) as exc:
+                logger.debug("DCC process scan failed: %s", exc)
             with self._lock:
                 wait_s = self._poll_interval
             self._wake_ev.wait(wait_s)
@@ -495,115 +394,33 @@ class ProcessDccCollector:
         gpus: list[GpuMetrics] | None = None,
         llm: LlmMetrics | None = None,
     ) -> ProcessDccSnapshot:
-        # Build PID -> VRAM map from NVML GPU samples
-        vram_by_pid: dict[int, float] = {}
-        gpu_tag_by_pid: dict[int, str] = {}
-        for g in gpus or []:
-            for gp in g.processes:
-                vram_by_pid[gp.pid] = vram_by_pid.get(gp.pid, 0.0) + gp.vram_mib
-                if gp.tag:
-                    gpu_tag_by_pid[gp.pid] = gp.tag
-
+        vram_by_pid, gpu_tag_by_pid = _build_gpu_pid_maps(gpus)
         entries: list[TopProcessEntry] = []
         dcc_groups: dict[str, DccAppStatus] = {}
         shader_workers = 0
         has_game = False
 
-        # Fetch lightweight attrs first; read cmdline lazily ONLY for processes passing the filter
         for proc in psutil.process_iter(["pid", "name", "memory_info", "cpu_percent"]):
             if self._stop_ev.is_set():
                 break
-            try:
-                info = proc.info
-                pid = int(info["pid"])
-                comm = str(info.get("name") or "")
-                mem_info = info.get("memory_info")
-                ram_gib = (mem_info.rss / (1024.0**3)) if mem_info else 0.0
-                raw_cpu = float(info.get("cpu_percent") or 0.0)
-                cpu_pct = min(100.0, raw_cpu / self._cpu_cores)
-            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, TypeError, ValueError):
+            parsed = _read_proc_candidate(proc, self._cpu_cores, vram_by_pid, gpu_tag_by_pid)
+            if parsed is None:
                 continue
-
-            vram_mib = vram_by_pid.get(pid, 0.0)
-            if ram_gib < 0.03 and raw_cpu < 2.0 and vram_mib < 25.0:
-                continue
-
-            cmdline_list: list[str] = []
-            try:
-                cmdline_list = [str(a) for a in (proc.cmdline() or [])[:6] if a]
-            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
-                cmdline_list = []
-            cmdline = " ".join(cmdline_list)
-
-            ct_fn = getattr(proc, "create_time", None)
-            try:
-                create_time = float(ct_fn() or 0.0) if callable(ct_fn) else 0.0
-            except (psutil.Error, OSError, TypeError, ValueError):
-                create_time = 0.0
-
-            dcc_app, dcc_role = classify_dcc_app(comm, cmdline_list)
-            tag = gpu_tag_by_pid.get(pid, "")
-            if not tag:
-                tag = "DCC" if dcc_app else classify_process_tag(comm, cmdline_list)
-
-            if tag == "GAME" and (vram_mib >= 128.0 or raw_cpu >= 20.0):
+            entry, dcc_app, dcc_role, raw_cpu = parsed
+            if entry.tag == "GAME" and (entry.vram_mib >= 128.0 or raw_cpu >= 20.0):
                 has_game = True
-
             if dcc_app:
-                if dcc_role == "SHADER":
-                    shader_workers += 1
-                grp = dcc_groups.get(dcc_app)
-                if grp is None:
-                    dcc_groups[dcc_app] = DccAppStatus(
-                        app=dcc_app,
-                        role=dcc_role,
-                        pid=pid,
-                        cpu_pct=cpu_pct,
-                        ram_gib=ram_gib,
-                        vram_mib=vram_mib,
-                        instances=1,
-                    )
-                else:
-                    grp.cpu_pct = min(100.0, grp.cpu_pct + cpu_pct)
-                    grp.ram_gib += ram_gib
-                    grp.vram_mib += vram_mib
-                    grp.instances += 1
-
-            disp_name = dcc_app or comm
-            if disp_name.lower().startswith("vllm"):
-                disp_name = "vLLM Engine"
-            cmd_short = (cmdline or comm)[:96]
-            entries.append(
-                TopProcessEntry(
-                    pid=pid,
-                    name=disp_name[:22],
-                    cmd_short=cmd_short,
-                    cpu_pct=round(cpu_pct, 1),
-                    ram_gib=round(ram_gib, 2),
-                    vram_mib=round(vram_mib, 0),
-                    tag=tag,
-                    create_time=create_time,
-                )
-            )
+                shader_workers += 1 if dcc_role == "SHADER" else 0
+                _accumulate_dcc_group(dcc_groups, dcc_app, dcc_role, entry)
+            entries.append(entry)
 
         top_ram = sorted(entries, key=lambda e: (-e.ram_gib, -e.cpu_pct))[:10]
         top_cpu = sorted(entries, key=lambda e: (-e.cpu_pct, -e.ram_gib))[:10]
-        top_vram = sorted([e for e in entries if e.vram_mib > 0], key=lambda e: (-e.vram_mib, -e.ram_gib))[:10]
+        top_vram = sorted((e for e in entries if e.vram_mib > 0), key=lambda e: (-e.vram_mib, -e.ram_gib))[:10]
         active_dccs = sorted(
             dcc_groups.values(),
             key=lambda d: (0 if d.role in ("RENDER", "SHADER", "SIM/COOK") else 1, -d.ram_gib - d.vram_mib / 1024.0),
         )
-
-        # Determine dominant workstation workload for Auto-Profile Switching
-        if has_game:
-            workload = "GAME"
-        elif active_dccs:
-            workload = "DCC"
-        elif llm is not None and llm.active and llm.status == "INFERENCING":
-            workload = "LLM"
-        else:
-            workload = "IDLE"
-
         with self._lock:
             caches = list(self._dcc_caches)
 
@@ -614,7 +431,7 @@ class ProcessDccCollector:
             active_dccs=active_dccs,
             shader_workers=shader_workers,
             dcc_caches=caches,
-            workload_mode=workload,
+            workload_mode=_resolve_workload_mode(has_game, active_dccs, llm),
         )
 
     def sample(
@@ -631,21 +448,12 @@ class ProcessDccCollector:
             poll_int = self._poll_interval
             last_ts = self._last_sample_ts
 
-        if force:
+        if force or (not running and (last_ts == 0.0 or (time.monotonic() - last_ts) >= poll_int)):
             snap = self._scan_once(gpus, llm)
             with self._lock:
                 self._cached_snap = snap
                 self._last_sample_ts = time.monotonic()
             return snap
-
-        if not running:
-            now = time.monotonic()
-            if last_ts == 0.0 or (now - last_ts) >= poll_int:
-                snap = self._scan_once(gpus, llm)
-                with self._lock:
-                    self._cached_snap = snap
-                    self._last_sample_ts = now
-                return snap
 
         with self._lock:
             snap = self._cached_snap
