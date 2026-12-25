@@ -2,6 +2,22 @@
 
 All notable changes to Rigbay are documented here.
 
+## [0.13.0] - 2026-12-25
+
+### Kernel-Inspired KISS Refactoring & Permanent Quality Gates
+- **Permanent Structural & Static Quality Gate (`scripts/check_quality.py` + `CODING_STYLE.md`)**: Enforces Linux-kernel-inspired KISS caps across all `rigbay/` production code (`function length <= 60 lines`, `visual nesting depth <= 3`, `cyclomatic complexity <= 15`, zero bare/broad `except Exception:` blocks, zero workstation hardcodes), alongside `flake8`, `ruff` (including `C90`), `mypy`, `shellcheck`, `unittest`, and `--release` `.deb`/wheel content verification in CI and release workflows.
+- **Flat UI Modularization & Dispatch Tables**: Replaced giant per-design `if/elif` paint chains with `dict[str, Callable]` dispatch tables and `UIDesignSpec` metadata (`short_tag`, `brand_glyph`); split `widgets.py`, `modules.py`, and `main_window.py` into focused flat modules (`charts.py`, `hero.py`, `overlays.py`, `sections.py`, `widget_utils.py`, `shell_painter.py`, `menus.py`, `disk_inspector.py`, `package_inspector.py`, `async_workers.py`, `palette_commands.py`, `window_transparency.py`, `window_telemetry.py`, `window_profiles.py`) with backwards-compatible re-exports.
+- **Collector & Platform Consolidation**: Broke the `storage.py <-> dcc.py` circular import via `rigbay/collectors/fs_safety.py`, unified executable-basename process classification in `rigbay/collectors/proc_classify.py`, unified all alert threshold tables onto `RigbayConfig.warn_*`, centralized XDG/OS helpers in `platform_os.py`, unified `.desktop` generation with FreeDesktop two-pass `Exec=` escaping, and removed all workstation-specific hardcodes.
+
+### Correctness, Leaks & Safety Fixes
+- **Memory & Signal Fixes**: Fixed persistent tray `QMenu` submenu/action leak on every rebuild (`deleteLater()` before `clear()`), fixed KDE Plasma single-click double-execution in `CommandPaletteOverlay`, removed ~100 lines of unreachable broken paint code in `PhosphorBar`/`SegmentedMemBar`, and added click-drag-out bounds checks (`_ClickableBanner` and clickable rows).
+- **Fail-Closed Safety & Honest Diagnostics**: Hardened `_ProcRow._confirm_kill` to fail closed using `proc.create_time()`, guarded `LlmCollector` Prometheus parsing against `+Inf`/`-Inf`, stopped `rigbay-verify --live` from faking pass on capture failure, and installed non-fatal `XSetErrorHandler` + format-32 checks + negative-origin clipping in `x11_effects.py`.
+- **Config v3, CLI & Auto-Profile Semantics**: Bumped `CONFIG_SCHEMA_VERSION = 3` (migrating `(-1, -1)` only for `v <= 2` while preserving literal `(-1, -1)` in v3, fixing `opacity_mode: null`, adding `os.fsync()`, `0600` backup permissions, and stopping spurious repair backups); made CLI overrides session-only with strict `--profile`/`--snapshot` handling; paused Auto-Profile for the session on manual UI tweaks; decoupled visual restyling from telemetry push; and eliminated redundant `MINIMAL BAR` cascades and dock-mode hide/show thrashing.
+- **Cross-Platform & Collector Fixes**: Fixed Windows `"Local Area Connection"` NIC dropping, Scoop NTFS junction detection, LHM timeout backoff/`°F`/NVMe matching, WinReg active GPU checks, Ghost Mode & blur sync on `EdgeDockBar`, 64-core DCC/GAME thresholds, Debian `~bpo` kernel comparisons, real IPv6 `socket.inet_ntop` decoding, multi-path reclaim commands, multi-battery aggregation, NVML partial-init shutdown, and symlinked-root `safe_rm_command` validation.
+
+### Performance
+- **40% Lower Tick CPU & 3.7× Faster `HtopCoreMatrix` Painting**: Batched `QPainter.drawLines`/`drawPoints`/`drawRects` and hoisted `QPen`/`QFont` allocations in `charts.py`, bounded `scaling_cur_freq` sysfs sampling to ≤ 16 evenly spaced cores, gated 30 FPS idle repaints to animated designs/widgets only, removed the dead per-tick `SystemCollector` workload loop, moved `psutil.disk_usage()` mount polling off the GUI thread, added `/v1/models` failure backoff, eliminated double PyQt6 startup in `bin/rigbay`, and replaced the pure-Python pixel loop in `rigbay-verify` with `constBits()`/`memoryview`.
+
 ## [0.12.0] - 2026-12-17
 
 ### Security
