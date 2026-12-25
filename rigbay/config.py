@@ -421,7 +421,7 @@ class RigbayConfig:
                 cls._backup_file(target, f"corrupt-{int(time.time())}.bak")
                 return None
             raw = json.loads(target.read_text(encoding="utf-8"))
-        except (OSError, ValueError, UnicodeDecodeError) as exc:
+        except (OSError, ValueError, UnicodeDecodeError, RecursionError) as exc:
             _log.warning("Failed to read config %s: %s", target, exc)
             cls._backup_file(target, f"corrupt-{int(time.time())}.bak")
             return None

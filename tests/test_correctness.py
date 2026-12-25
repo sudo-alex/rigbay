@@ -1262,7 +1262,7 @@ class TestR2Regressions(unittest.TestCase):
         with (
             patch("rigbay.collectors.network.time.monotonic", return_value=1.2),
             patch("rigbay.collectors.network.sys.platform", "linux"),
-            patch("rigbay.collectors.network.parse_proc_net_tcp", return_value=[(8000, "127.0.0.1")]),
+            patch("rigbay.collectors.network._read_linux_sockets", return_value=[(8000, "127.0.0.1")]),
         ):
             nc = NetworkCollector()
             svcs = nc._sample_services()
@@ -1343,7 +1343,7 @@ class TestR2Regressions(unittest.TestCase):
                 sz, _ = _dir_size_fast(str(root), threading.Event())
             self.assertGreaterEqual(sz, 8192)
 
-        with tempfile.TemporaryDirectory(dir="/tmp") as td1, tempfile.TemporaryDirectory(dir="/tmp") as td2, tempfile.TemporaryDirectory() as td_home:
+        with tempfile.TemporaryDirectory() as td1, tempfile.TemporaryDirectory() as td2, tempfile.TemporaryDirectory() as td_home:
             p1, p2 = Path(td1), Path(td2)
             (p1 / "a.bin").write_bytes(b"x" * (1024 * 1024 + 64))
             (p2 / "b.bin").write_bytes(b"y" * (1024 * 1024 + 64))
@@ -1359,8 +1359,8 @@ class TestR2Regressions(unittest.TestCase):
             nuke_item = next((it for it in items if it.label == "Nuke Disk Cache"), None)
             self.assertIsNotNone(nuke_item)
             assert nuke_item is not None
-            self.assertIn(str(p1), nuke_item.command)
-            self.assertIn(str(p2), nuke_item.command)
+            self.assertIn(str(p1.resolve()), nuke_item.command)
+            self.assertIn(str(p2.resolve()), nuke_item.command)
 
         bpo_dpkg = (
             "Package: linux-image-6.12.10~bpo12+1-amd64\nStatus: install ok installed\nInstalled-Size: 20000\n\n"
@@ -1908,7 +1908,8 @@ class TestR3R4Regressions(unittest.TestCase):
         from rigbay.theme import get_theme
         from rigbay.ui.modules import GpuModuleBody
 
-        QApplication.instance() or QApplication(["rigbay-test"])
+        _app = QApplication.instance() or QApplication(["rigbay-test"])
+        self.assertIsNotNone(_app)
         body = GpuModuleBody(get_theme("romulus-crt", "", "romulus"))
         body._banner.resize(120, 24)
         hits: list[int] = []
