@@ -100,11 +100,39 @@ def _read_float_sysfs(path: Path) -> float | None:
 def _clear_layout_widgets(layout) -> None:
     while layout.count():
         it = layout.takeAt(0)
+        if it is None:
+            continue
         w = it.widget()
         if w is not None:
             w.hide()
             w.setParent(None)
             w.deleteLater()
+
+
+class _ClickableBanner(QLabel):
+    """Clickable QLabel that only emits on left-button release inside its bounds."""
+
+    clicked = pyqtSignal()
+
+    def __init__(self, text: str = "", parent: QWidget | None = None) -> None:
+        super().__init__(text, parent)
+        self._pressed = False
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._pressed = True
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if event.button() != Qt.MouseButton.LeftButton or not self._pressed:
+            super().mouseReleaseEvent(event)
+            return
+        self._pressed = False
+        if self.rect().contains(event.position().toPoint()):
+            self.clicked.emit()
+        event.accept()
 
 
 # ==============================================================================
@@ -148,19 +176,14 @@ class GpuModuleBody(QWidget):
         self.apply_theme(palette)
 
     def _build_banner(self) -> QLabel:
-        self._banner = QLabel("")
+        self._banner = _ClickableBanner("")
         self._banner.setFont(mono_font(8, bold=True))
         self._banner.setMinimumWidth(0)
         self._banner.setCursor(Qt.CursorShape.PointingHandCursor)
         self._banner.setToolTip("Click to open Top Processes & DCC sorted by VRAM")
-        self._banner.mouseReleaseEvent = self._on_banner_release  # type: ignore[method-assign]
+        self._banner.clicked.connect(self.processes_requested.emit)
         self._banner.setVisible(False)
         return self._banner
-
-    def _on_banner_release(self, ev) -> None:
-        if ev.button() == Qt.MouseButton.LeftButton:
-            self.processes_requested.emit()
-            ev.accept()
 
     def _build_llm_strip(self, palette: ThemePalette, history_points: int) -> QFrame:
         self._llm_wrap = QFrame()

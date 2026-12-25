@@ -326,7 +326,7 @@ def _acquire_single_instance_server(app: Any, sock_name: str) -> tuple[Any | Non
         ipc_server = QLocalServer(app)
         ipc_server.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
         if ipc_server.listen(sock_name):
-            app._rigbay_ipc_lock = ipc_lock  # type: ignore[attr-defined]
+            setattr(app, "_rigbay_ipc_lock", ipc_lock)
             app.aboutToQuit.connect(ipc_lock.unlock)
             return ipc_server, False
         ipc_lock.unlock()

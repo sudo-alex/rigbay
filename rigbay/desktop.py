@@ -118,9 +118,9 @@ def _install_windows(autostart: bool = False) -> list[Path]:
     except (OSError, subprocess.TimeoutExpired):
         pass
 
-    if autostart:
+    if autostart and sys.platform == "win32":
         try:
-            import winreg  # type: ignore[import-not-found]
+            import winreg
 
             run_val = f'"{exe}" {args}'.strip() if args else f'"{exe}"'
             with winreg.OpenKey(
@@ -146,19 +146,20 @@ def _uninstall_windows() -> list[Path]:
             removed.append(lnk_path)
         except OSError as exc:
             logger.debug("Failed removing %s: %s", lnk_path, exc)
-    try:
-        import winreg  # type: ignore[import-not-found]
+    if sys.platform == "win32":
+        try:
+            import winreg
 
-        with winreg.OpenKey(
-            winreg.HKEY_CURRENT_USER,
-            r"Software\Microsoft\Windows\CurrentVersion\Run",
-            0,
-            winreg.KEY_SET_VALUE,
-        ) as key:
-            winreg.DeleteValue(key, "Rigbay")
-        removed.append(Path(r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Rigbay"))
-    except (OSError, ImportError, ValueError) as exc:
-        logger.debug("Windows autostart registry cleanup skipped: %s", exc)
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\Run",
+                0,
+                winreg.KEY_SET_VALUE,
+            ) as key:
+                winreg.DeleteValue(key, "Rigbay")
+            removed.append(Path(r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Rigbay"))
+        except (OSError, ImportError, ValueError) as exc:
+            logger.debug("Windows autostart registry cleanup skipped: %s", exc)
     return removed
 
 

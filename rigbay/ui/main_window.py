@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 import logging
 import os
 import time
+from collections.abc import Callable
+from typing import Any
 
 from PyQt6.QtCore import QPoint, QPointF, QRect, QRectF, Qt, QTimer
-from PyQt6.QtGui import QImage, QKeySequence, QPainter, QPixmap, QShortcut
+from PyQt6.QtGui import QImage, QKeySequence, QPainter, QPixmap, QScreen, QShortcut
 from PyQt6.QtWidgets import (
     QApplication,
     QFileDialog,
@@ -38,6 +39,7 @@ from ..collectors import (
     ProcessDccSnapshot,
     SessionPeakTracker,
     StorageCollector,
+    StorageSnapshot,
     SystemCollector,
     SystemSnapshot,
 )
@@ -89,7 +91,6 @@ from .shell_painter import (
     _CrtBootOverlay,
     build_static_shell_pixmap,
     load_bg_image,
-    paint_procedural_backdrop,
     paint_reactive_aura,
     paint_top_comet,
 )
@@ -158,7 +159,7 @@ def _safe_win_id(widget: QWidget) -> int:
         return 0
 
 
-_PALETTE_SIMPLE_ACTS: dict[str, Callable[["RigbayWindow"], None]] = {
+_PALETTE_SIMPLE_ACTS: dict[str, Callable[[RigbayWindow], Any]] = {
     "act:bar": lambda w: w.toggle_dock_mode(),
     "act:peaks": lambda w: w.toggle_peaks(),
     "act:copy_peaks": lambda w: w.copy_peak_report(),
@@ -167,9 +168,9 @@ _PALETTE_SIMPLE_ACTS: dict[str, Callable[["RigbayWindow"], None]] = {
     "act:procs_ram": lambda w: w._jump_to_processes("ram"),
     "act:procs_vram": lambda w: w._jump_to_processes("vram"),
     "act:procs_cpu": lambda w: w._jump_to_processes("cpu"),
-    "act:cpu_htop": lambda w: (w.set_cpu_view("htop"), w._jump_to_module("cpu")),
-    "act:cpu_heat": lambda w: (w.set_cpu_view("heat"), w._jump_to_module("cpu")),
-    "act:cpu_eq": lambda w: (w.set_cpu_view("eq"), w._jump_to_module("cpu")),
+    "act:cpu_htop": lambda w: w._select_cpu_view("htop"),
+    "act:cpu_heat": lambda w: w._select_cpu_view("heat"),
+    "act:cpu_eq": lambda w: w._select_cpu_view("eq"),
     "act:auto_profile": lambda w: w.toggle_auto_profile(),
     "act:aura": lambda w: w.toggle_reactive_aura(),
     "act:tray": lambda w: w.toggle_tray(),
@@ -232,7 +233,17 @@ class RigbayWindow(QWidget):
         self._tray: QSystemTrayIcon | None = None
         self._tray_menu: QMenu | None = None
         self._tray_retry_count = 0
-        self._last_sample: tuple | None = None
+        self._last_sample: (
+            tuple[
+                list[GpuMetrics],
+                SystemSnapshot,
+                StorageSnapshot,
+                NetworkSnapshot,
+                LlmMetrics | None,
+                ProcessDccSnapshot | None,
+            ]
+            | None
+        ) = None
         self._x11_diag: X11DiagInfo | None = None
         self._bg_img_path_loaded = ""
         self._bg_img_mtime = 0.0
@@ -382,8 +393,10 @@ class RigbayWindow(QWidget):
         self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._scroll.setFrameShape(QFrame.Shape.NoFrame)
         self._scroll.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self._scroll.viewport().setAutoFillBackground(False)
-        self._scroll.viewport().setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        vp = self._scroll.viewport()
+        if vp is not None:
+            vp.setAutoFillBackground(False)
+            vp.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
 
         self._stack_host = QWidget()
         self._stack_host.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
@@ -583,6 +596,8 @@ class RigbayWindow(QWidget):
     def _rebuild_views_bar(self) -> None:
         while self._views_bar.count():
             it = self._views_bar.takeAt(0)
+            if it is None:
+                continue
             w = it.widget()
             if w is not None:
                 w.hide()
@@ -880,6 +895,7 @@ class RigbayWindow(QWidget):
     def snap_to_corner(self, corner: str, screen_index: int | None = None) -> None:
         """Snap HUD cleanly to 'tl' | 'tr' | 'bl' | 'br' on current or chosen monitor with 8px margin."""
         screens = QApplication.screens()
+        scr: QScreen | None
         if screen_index is not None and 0 <= screen_index < len(screens):
             scr = screens[screen_index]
         else:
@@ -1046,7 +1062,7 @@ class RigbayWindow(QWidget):
         if cid.startswith("act:snap_"):
             self.snap_to_corner(cid.rsplit("_", 1)[1])
             return
-        prefix_handlers: dict[str, Callable[[str], None]] = {
+        prefix_handlers: dict[str, Callable[[str], Any]] = {
             "design:": lambda arg: self.set_design(arg),
             "palette:": lambda arg: self.set_palette(arg),
             "profile:": lambda arg: self.apply_profile(arg),
@@ -1057,6 +1073,10 @@ class RigbayWindow(QWidget):
         prefix, sep, arg = cid.partition(":")
         if sep and f"{prefix}:" in prefix_handlers:
             prefix_handlers[f"{prefix}:"](arg)
+
+    def _select_cpu_view(self, mode: str) -> None:
+        self.set_cpu_view(mode)
+        self._jump_to_module("cpu")
 
     def _jump_to_module(self, module_id: str) -> None:
         if not module_id:
@@ -1905,8 +1925,10 @@ class RigbayWindow(QWidget):
         labels = {"top": "TOP", "float": "FLT", "desktop": "DSK"}
         self._btn_mode.setText(labels.get(self._cfg.window_mode, "TOP"))
         self._btn_mode.setProperty("active", self._cfg.window_mode == "top")
-        self._btn_mode.style().unpolish(self._btn_mode)
-        self._btn_mode.style().polish(self._btn_mode)
+        st = self._btn_mode.style()
+        if st is not None:
+            st.unpolish(self._btn_mode)
+            st.polish(self._btn_mode)
         self._btn_lock.setChecked(self._cfg.locked)
         self._btn_lock.setText("LCK" if self._cfg.locked else "MOV")
         if self._ghost_mode:
@@ -2009,10 +2031,6 @@ class RigbayWindow(QWidget):
         self._bg_img_path_loaded = lpath
         self._bg_img_mtime = lmtime
         return img
-
-    @staticmethod
-    def _paint_procedural_backdrop(p: QPainter, r: QRectF, preset: str, pal: ThemePalette) -> None:
-        paint_procedural_backdrop(p, r, preset, pal)
 
     def _update_footer(self) -> None:
         _, _, cm_tag = self._transparency_advice()

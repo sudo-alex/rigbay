@@ -334,6 +334,8 @@ class EdgeDockBar(QWidget):
         self._pill_sig = sig
         while self._pills_lay.count():
             it = self._pills_lay.takeAt(0)
+            if it is None:
+                continue
             w = it.widget()
             if w is not None:
                 w.hide()

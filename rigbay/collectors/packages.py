@@ -12,6 +12,7 @@ import plistlib
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
 
@@ -350,10 +351,12 @@ class PackageCollector:
 
         for dist in dists:
             meta = dist.metadata
-            name = (meta.get("Name") or "").strip()
+            raw_name = meta["Name"] if "Name" in meta else ""
+            name = (raw_name or "").strip()
             if not name or name.lower() in seen:
                 continue
             seen.add(name.lower())
+            raw_summary = meta["Summary"] if "Summary" in meta else ""
             entries.append(
                 PackageEntry(
                     name=name,
@@ -361,7 +364,7 @@ class PackageCollector:
                     source="pip",
                     size_kb=0,
                     section="python",
-                    summary=(meta.get("Summary") or "").strip()[:120],
+                    summary=(raw_summary or "").strip()[:120],
                 )
             )
         return entries
@@ -474,10 +477,10 @@ class PackageCollector:
     @staticmethod
     def _collect_windows_apps() -> list[PackageEntry]:
         """Zero-subprocess Windows installed apps scan via HKLM & HKCU Uninstall registry."""
-        if not IS_WINDOWS:
+        if sys.platform != "win32":
             return []
         try:
-            import winreg  # type: ignore[import-not-found]
+            import winreg
         except ImportError:
             return []
         hives = (

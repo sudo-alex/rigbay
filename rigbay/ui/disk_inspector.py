@@ -306,7 +306,9 @@ class DiskBreakdownModuleBody(QWidget):
         self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._scroll.setFrameShape(QFrame.Shape.NoFrame)
         self._scroll.setFixedHeight(250)
-        self._scroll.viewport().setAutoFillBackground(False)
+        vp = self._scroll.viewport()
+        if vp is not None:
+            vp.setAutoFillBackground(False)
 
         self._host = QWidget()
         self._host.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
@@ -388,6 +390,8 @@ class DiskBreakdownModuleBody(QWidget):
     def _clear_list_layout(self) -> None:
         while self._list_lay.count():
             it = self._list_lay.takeAt(0)
+            if it is None:
+                continue
             w = it.widget()
             if w is not None:
                 w.hide()

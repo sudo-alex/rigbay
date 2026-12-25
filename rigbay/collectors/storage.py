@@ -271,8 +271,10 @@ def _collect_win_disk_entries(winreg, key) -> dict[str, tuple[str, float]]:
 
 
 def _discover_win_disk_meta() -> dict[str, tuple[str, float]]:
+    if sys.platform != "win32":
+        return {}
     try:
-        import winreg  # type: ignore[import-not-found]
+        import winreg
 
         with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Services\disk\Enum") as key:
             return _collect_win_disk_entries(winreg, key)

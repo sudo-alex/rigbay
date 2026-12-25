@@ -12,6 +12,7 @@ from dataclasses import dataclass
 import logging
 import os
 import threading
+from typing import Any
 
 from PyQt6.QtGui import QImage
 
@@ -532,7 +533,7 @@ def _get_root_window_and_attrs(x11: ctypes.CDLL) -> tuple[int, int, _XWindowAttr
     return dpy, root, rattrs
 
 
-def _ximage_to_qimage(x11: ctypes.CDLL, ximg_ptr: ctypes.POINTER(_XImage)) -> QImage | None:
+def _ximage_to_qimage(x11: ctypes.CDLL, ximg_ptr: Any) -> QImage | None:
     try:
         ximg = ximg_ptr.contents
         if ximg.bits_per_pixel != 32 or not ximg.data:

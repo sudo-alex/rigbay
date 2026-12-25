@@ -134,6 +134,8 @@ def _capture_live_screen_region(x: int, y: int, w: int, h: int, tmp_png: Path) -
 def _argb_memory(img: QImage) -> tuple[QImage, memoryview, int]:
     argb = img if img.format() == QImage.Format.Format_ARGB32 else img.convertToFormat(QImage.Format.Format_ARGB32)
     ptr = argb.constBits()
+    if ptr is None:
+        raise RuntimeError("QImage has no pixel buffer")
     ptr.setsize(argb.sizeInBytes())
     return argb, memoryview(ptr), argb.bytesPerLine()
 

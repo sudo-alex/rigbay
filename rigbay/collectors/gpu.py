@@ -652,8 +652,10 @@ class GpuCollector:
 
     @classmethod
     def _discover_winreg_gpus(cls) -> list[tuple[str, float]]:
+        if sys.platform != "win32":
+            return []
         try:
-            import winreg  # type: ignore[import-not-found]
+            import winreg
 
             class_guid = "{4d36e968-e325-11ce-bfc1-08002be10318}"
             base_key = rf"SYSTEM\CurrentControlSet\Control\Class\{class_guid}"

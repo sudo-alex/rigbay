@@ -16,7 +16,7 @@ def set_style_cached(widget: QWidget, css: str) -> None:
     """Apply a widget stylesheet only when the CSS string actually changes."""
     if getattr(widget, "_rigbay_cached_css", None) == css:
         return
-    widget._rigbay_cached_css = css  # type: ignore[attr-defined]
+    setattr(widget, "_rigbay_cached_css", css)
     widget.setStyleSheet(css)
 
 

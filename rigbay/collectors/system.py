@@ -13,6 +13,7 @@ import platform
 import re
 import socket
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -121,8 +122,10 @@ def _clean_cpu_name(name: str) -> str:
 
 
 def _detect_win_cpu_model() -> str | None:
+    if sys.platform != "win32":
+        return None
     try:
-        import winreg  # type: ignore[import-not-found]
+        import winreg
 
         with winreg.OpenKey(
             winreg.HKEY_LOCAL_MACHINE,

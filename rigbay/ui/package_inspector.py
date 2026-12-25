@@ -119,7 +119,9 @@ class _PkgBarDelegate(QStyledItemDelegate):
     def set_palette(self, palette: ThemePalette) -> None:
         self._palette = palette
 
-    def paint(self, painter: QPainter, option, index: QModelIndex) -> None:
+    def paint(self, painter: QPainter | None, option, index: QModelIndex) -> None:
+        if painter is None:
+            return
         if index.column() == 2:
             frac = float(index.data(Qt.ItemDataRole.UserRole) or 0.0)
             if frac > 0.01:
@@ -226,13 +228,16 @@ class PackagesModuleBody(QWidget):
         self._view.setUniformRowHeights(True)
         self._view.setFrameShape(QFrame.Shape.NoFrame)
         self._view.setFixedHeight(270)
-        self._view.viewport().setAutoFillBackground(False)
+        vp = self._view.viewport()
+        if vp is not None:
+            vp.setAutoFillBackground(False)
 
         hdr = self._view.header()
-        hdr.setStretchLastSection(False)
-        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
-        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
+        if hdr is not None:
+            hdr.setStretchLastSection(False)
+            hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+            hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
+            hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
         self._view.setColumnWidth(1, 90)
         self._view.setColumnWidth(2, 72)
         return self._view

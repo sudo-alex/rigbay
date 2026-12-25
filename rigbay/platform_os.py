@@ -182,7 +182,7 @@ def _load_win32_window_fns():
 
 def set_windows_click_through(hwnd: int, enabled: bool) -> bool:
     """Toggle Win32 WS_EX_TRANSPARENT | WS_EX_LAYERED for reliable click-through Ghost Mode."""
-    if not IS_WINDOWS or not hwnd:
+    if sys.platform != "win32" or not hwnd:
         return False
     try:
         get_fn, set_fn, set_pos = _load_win32_window_fns()
@@ -210,10 +210,10 @@ def set_windows_click_through(hwnd: int, enabled: bool) -> bool:
 
 def read_windows_accent_hex() -> str | None:
     """Read Windows DWM user accent color (#RRGGBB) from HKCU registry via stdlib winreg."""
-    if not IS_WINDOWS:
+    if sys.platform != "win32":
         return None
     try:
-        import winreg  # type: ignore[import-not-found]
+        import winreg
 
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\DWM") as key:
             val, _ = winreg.QueryValueEx(key, "AccentColor")
