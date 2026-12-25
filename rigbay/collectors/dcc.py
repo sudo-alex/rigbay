@@ -160,14 +160,14 @@ def _has_intermediate_link_under_root(raw_path: str | Path, allowed_roots: list[
     p = Path(_strip_trailing_sep(os.path.abspath(str(raw_path))))
     cur = p
     for _ in range(64):
-        if _is_link_or_reparse(cur):
-            return True
         try:
             cur_real = Path(os.path.realpath(str(cur)))
         except OSError:
             return True
         if any(cur_real == r for r in allowed_roots):
             return False
+        if _is_link_or_reparse(cur):
+            return True
         parent = cur.parent
         if parent == cur:
             break
@@ -329,7 +329,7 @@ def discover_dcc_cache_paths() -> list[tuple[str, str, str, str]]:
         real = os.path.realpath(ps)
         if real in seen:
             return
-        cmd = safe_rm_command(real, contents_only=contents_only)
+        cmd = safe_rm_command(ps, contents_only=contents_only)
         if not cmd:
             return
         seen.add(real)
@@ -397,6 +397,7 @@ class ProcessDccCollector:
 
     def __init__(self, poll_interval_s: float = 2.0, scan_caches: bool = True, auto_start: bool = True) -> None:
         self._poll_interval = max(1.0, float(poll_interval_s))
+        self._scan_caches = bool(scan_caches)
         self._last_sample_ts: float = 0.0
         self._cached_snap = ProcessDccSnapshot()
         self._cpu_cores = max(1, psutil.cpu_count(logical=True) or 1)
@@ -405,9 +406,10 @@ class ProcessDccCollector:
         self._ctx_gpus: list[GpuMetrics] = []
         self._ctx_llm: LlmMetrics | None = None
         self._stop_ev = threading.Event()
+        self._wake_ev = threading.Event()
         self._cache_thread: threading.Thread | None = None
         self._proc_thread: threading.Thread | None = None
-        if scan_caches:
+        if self._scan_caches:
             self._cache_thread = threading.Thread(
                 target=self._cache_loop, name="rigbay-dcc-cache", daemon=True
             )
@@ -416,21 +418,33 @@ class ProcessDccCollector:
             self.start()
 
     def start(self) -> None:
-        if self._proc_thread is not None and self._proc_thread.is_alive():
-            return
-        self._stop_ev.clear()
-        self._proc_thread = threading.Thread(target=self._proc_loop, name="rigbay-proc-scan", daemon=True)
-        self._proc_thread.start()
+        with self._lock:
+            self._stop_ev.clear()
+            self._wake_ev.clear()
+            if self._scan_caches and (self._cache_thread is None or not self._cache_thread.is_alive()):
+                self._cache_thread = threading.Thread(
+                    target=self._cache_loop, name="rigbay-dcc-cache", daemon=True
+                )
+                self._cache_thread.start()
+            if self._proc_thread is None or not self._proc_thread.is_alive():
+                self._proc_thread = threading.Thread(target=self._proc_loop, name="rigbay-proc-scan", daemon=True)
+                self._proc_thread.start()
 
     def set_poll_interval(self, interval_s: float) -> None:
-        self._poll_interval = max(1.0, float(interval_s))
+        with self._lock:
+            self._poll_interval = max(1.0, float(interval_s))
+        self._wake_ev.set()
 
     def stop(self) -> None:
         self._stop_ev.set()
-        if self._proc_thread is not None and self._proc_thread.is_alive():
-            self._proc_thread.join(timeout=0.5)
-        if self._cache_thread is not None and self._cache_thread.is_alive():
-            self._cache_thread.join(timeout=0.5)
+        self._wake_ev.set()
+        with self._lock:
+            proc_t = self._proc_thread
+            cache_t = self._cache_thread
+        if proc_t is not None and proc_t.is_alive():
+            proc_t.join(timeout=0.5)
+        if cache_t is not None and cache_t.is_alive():
+            cache_t.join(timeout=0.5)
 
     def close(self) -> None:
         self.stop()
@@ -470,7 +484,11 @@ class ProcessDccCollector:
                     self._last_sample_ts = time.monotonic()
             except Exception:
                 pass
-            self._stop_ev.wait(self._poll_interval)
+            with self._lock:
+                wait_s = self._poll_interval
+            self._wake_ev.wait(wait_s)
+            if not self._stop_ev.is_set():
+                self._wake_ev.clear()
 
     def _scan_once(
         self,
@@ -507,7 +525,7 @@ class ProcessDccCollector:
                 continue
 
             vram_mib = vram_by_pid.get(pid, 0.0)
-            if ram_gib < 0.03 and cpu_pct < 0.8 and vram_mib < 25.0:
+            if ram_gib < 0.03 and raw_cpu < 2.0 and vram_mib < 25.0:
                 continue
 
             cmdline_list: list[str] = []
@@ -528,7 +546,7 @@ class ProcessDccCollector:
             if not tag:
                 tag = "DCC" if dcc_app else classify_process_tag(comm, cmdline_list)
 
-            if tag == "GAME" and (vram_mib >= 128.0 or cpu_pct >= 6.0):
+            if tag == "GAME" and (vram_mib >= 128.0 or raw_cpu >= 20.0):
                 has_game = True
 
             if dcc_app:
@@ -610,6 +628,8 @@ class ProcessDccCollector:
                 self._ctx_gpus = list(gpus)
             self._ctx_llm = llm
             running = self._proc_thread is not None and self._proc_thread.is_alive()
+            poll_int = self._poll_interval
+            last_ts = self._last_sample_ts
 
         if force:
             snap = self._scan_once(gpus, llm)
@@ -620,7 +640,7 @@ class ProcessDccCollector:
 
         if not running:
             now = time.monotonic()
-            if self._last_sample_ts == 0.0 or (now - self._last_sample_ts) >= self._poll_interval:
+            if last_ts == 0.0 or (now - last_ts) >= poll_int:
                 snap = self._scan_once(gpus, llm)
                 with self._lock:
                     self._cached_snap = snap

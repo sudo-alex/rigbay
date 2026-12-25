@@ -1,4 +1,4 @@
-"""Main frameless multi-design HUD window (6 UI Designs) + Edge Dock Bar + Composite Profiles + real transparency."""
+"""Main frameless multi-design HUD window (8 UI Designs) + Edge Dock Bar + Composite Profiles + real transparency."""
 
 from __future__ import annotations
 
@@ -109,6 +109,7 @@ from .widgets import (
     TerminalCursor,
     TerminalSection,
     mono_font,
+    schedule_once,
 )
 
 LHM_RELEASES_URL = "https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/releases"
@@ -132,7 +133,7 @@ class _CrtBootOverlay(QWidget):
         self.setVisible(True)
         self.update()
         # Hard failsafe: boot veil can never get stuck covering the HUD
-        QTimer.singleShot(600, self.skip)
+        schedule_once(self, 600, self.skip)
 
     def skip(self) -> None:
         self._progress = 1.0
@@ -256,6 +257,7 @@ class RigbayWindow(QWidget):
         self._bg_img_raw: QImage | None = None
         self._shell_cache_key: tuple | None = None
         self._shell_cache_pm: QPixmap | None = None
+        self._in_auto_fit = False
 
         # Centralized 30 FPS animation clock & reactive telemetry aura
         self._start_ts = time.monotonic()
@@ -335,7 +337,7 @@ class RigbayWindow(QWidget):
 
         self._btn_design = QPushButton("UI")
         self._btn_design.setFixedHeight(21)
-        self._btn_design.setToolTip("Switch UI Design (6 architectural styles — Shortcut: D)")
+        self._btn_design.setToolTip("Switch UI Design (8 architectural styles — Shortcut: D)")
         self._btn_design.clicked.connect(self.cycle_design)
 
         self._btn_bar = QPushButton("BAR")
@@ -482,7 +484,7 @@ class RigbayWindow(QWidget):
 
         self.tick()
         if self._cfg.auto_fit:
-            QTimer.singleShot(30, self.fit_height_to_content)
+            schedule_once(self, 30, self.fit_height_to_content)
 
     # ---------------- Hardware Auto-Generation ----------------
 
@@ -587,13 +589,17 @@ class RigbayWindow(QWidget):
         desired = content_h + chrome_h
 
         max_h = 980
-        screen = QApplication.primaryScreen()
+        screen = self.screen() or QApplication.primaryScreen()
         if screen is not None:
             max_h = max(320, screen.availableGeometry().height() - 56)
 
         target_h = max(195, min(max_h, desired))
         if abs(target_h - self.height()) > 6:
-            self.resize(self.width(), target_h)
+            self._in_auto_fit = True
+            try:
+                self.resize(self.width(), target_h)
+            finally:
+                self._in_auto_fit = False
 
     def _on_section_anim_done(self) -> None:
         if self._cfg.auto_fit:
@@ -877,7 +883,7 @@ class RigbayWindow(QWidget):
         if self._cpu_body is not None:
             self._cpu_body.set_view_mode(mode, emit_signal=False)
         if self._cfg.auto_fit:
-            QTimer.singleShot(15, self.fit_height_to_content)
+            schedule_once(self, 15, self.fit_height_to_content)
         self._cfg.save()
         self._rebuild_tray_menu()
 
@@ -1227,6 +1233,16 @@ class RigbayWindow(QWidget):
         if "palette" in spec:
             self._cfg.palette = str(spec["palette"])
         self._palette = get_theme(self._cfg.palette, self._cfg.accent_override, self._cfg.design)
+        if "opacity_mode" in spec:
+            om = str(spec["opacity_mode"] or "").strip().lower()
+            if om in ("auto", "both", "pseudo"):
+                om = "glass"
+            elif om in ("solid", "none"):
+                om = "off"
+            if om in ("glass", "window", "off"):
+                self._cfg.opacity_mode = om
+                if om == "off":
+                    self._cfg.opacity = 1.0
         if "opacity" in spec and self._cfg.opacity_mode != "off":
             try:
                 raw_op = spec["opacity"]
@@ -1293,6 +1309,7 @@ class RigbayWindow(QWidget):
                 "active_view",
                 "expanded",
                 "opacity",
+                "opacity_mode",
                 "window_mode",
                 "dock_mode",
             )
@@ -1310,6 +1327,7 @@ class RigbayWindow(QWidget):
             "palette": self._cfg.palette,
             "view": self._cfg.active_view,
             "opacity": self._cfg.opacity,
+            "opacity_mode": self._cfg.opacity_mode,
             "window_mode": self._cfg.window_mode,
             "dock_mode": self._cfg.dock_mode,
         }
@@ -1359,6 +1377,7 @@ class RigbayWindow(QWidget):
             win_op = 1.0
 
         self.setWindowOpacity(win_op)
+        want_blur = bool(self._cfg.kwin_blur and not self._is_solid_mode())
         if IS_LINUX and not wl:
             try:
                 wid = int(self.winId())
@@ -1369,7 +1388,6 @@ class RigbayWindow(QWidget):
                 if op_key != self._x11_applied_op:
                     set_x11_window_opacity(wid, win_op)
                     self._x11_applied_op = op_key
-                want_blur = bool(self._cfg.kwin_blur and not self._is_solid_mode())
                 blur_key = (wid, want_blur, self.width() if want_blur else 0, self.height() if want_blur else 0)
                 if blur_key != self._x11_applied_blur:
                     if want_blur:
@@ -1383,13 +1401,12 @@ class RigbayWindow(QWidget):
             except Exception:
                 wid = 0
             if wid:
-                want_blur = bool(self._cfg.kwin_blur and not self._is_solid_mode())
                 dwm_key = (wid, want_blur)
                 if dwm_key != self._dwm_applied_blur:
                     set_windows_dwm_blur(wid, want_blur)
                     self._dwm_applied_blur = dwm_key
 
-        self._dock_bar.set_opacity(self._shell_alpha(), win_op)
+        self._dock_bar.set_opacity(self._shell_alpha(), win_op, blur=want_blur)
         self._opacity_bar.set_value(1.0 if mode == "off" else op)
         self._update_footer()
         self.update()
@@ -1493,11 +1510,11 @@ class RigbayWindow(QWidget):
             self._cfg.opacity = 1.0
         elif self._cfg.opacity >= 0.99:
             self._cfg.opacity = 0.78
+        self._save_debounce_timer.stop()
         self._apply_transparency()
         if persist:
             self._pause_auto_profile_on_manual_tweak()
             self._clear_cli_baseline("opacity_mode", "opacity")
-            self._save_debounce_timer.stop()
             self._cfg.save()
         self._rebuild_tray_menu()
 
@@ -1651,6 +1668,10 @@ class RigbayWindow(QWidget):
                 set_windows_click_through(int(self.winId()), self._ghost_mode)
             except Exception:
                 pass
+            try:
+                set_windows_click_through(int(self._dock_bar.winId()), self._ghost_mode)
+            except Exception:
+                pass
         if not self._timer.isActive():
             self._timer.start(self._cfg.refresh_ms)
         if self._cfg.animations and (self.isVisible() or self._dock_bar.isVisible()) and not self._anim_timer.isActive():
@@ -1662,7 +1683,7 @@ class RigbayWindow(QWidget):
         self._invalidate_shell_cache()
         if apply_transparency:
             self._apply_transparency()
-        QTimer.singleShot(60, self._probe_x11_state)
+        schedule_once(self, 60, self._probe_x11_state)
 
     def _bind_shortcut(
         self,
@@ -1720,7 +1741,7 @@ class RigbayWindow(QWidget):
             if os.environ.get("QT_QPA_PLATFORM", "").lower() not in ("offscreen", "minimal"):
                 if self._tray_retry_count < 10:
                     self._tray_retry_count += 1
-                    QTimer.singleShot(2000, self._setup_tray)
+                    schedule_once(self, 2000, self._setup_tray)
             return
         self._tray_retry_count = 0
         tray = QSystemTrayIcon(_make_tray_icon(self._palette), self)
@@ -1818,10 +1839,12 @@ class RigbayWindow(QWidget):
         self._last_anim_ts = now
         elapsed = now - self._start_ts
 
-        beam_speed = 0.16
-        if self._cfg.reactive_aura and self._live_tok_s >= 1.0:
-            beam_speed += min(0.84, self._live_tok_s / 55.0)
-        self._beam_pos = (self._beam_pos + dt * beam_speed) % 1.4
+        is_anim_frame = self._design.frame_style in ("bulkhead", "neon_glass", "nerv_chamfer")
+        if is_anim_frame or self._dock_bar.isVisible():
+            beam_speed = 0.16
+            if self._cfg.reactive_aura and self._live_tok_s >= 1.0:
+                beam_speed += min(0.84, self._live_tok_s / 55.0)
+            self._beam_pos = (self._beam_pos + dt * beam_speed) % 1.4
         if self._dock_bar.isVisible():
             self._dock_bar.step_animation(dt, elapsed)
         if self.isVisible():
@@ -1835,7 +1858,10 @@ class RigbayWindow(QWidget):
             for sec in self._sections.values():
                 if sec.isVisible():
                     sec.step_animation(dt, elapsed)
-            self.update(0, 0, self.width(), 5)
+            if self._cfg.reactive_aura and self._thermal_aura > 0.05:
+                self.update(0, 0, self.width(), 58)
+            elif is_anim_frame:
+                self.update(0, 0, self.width(), 5)
 
     def step_animations_once(self, dt: float = 0.033) -> None:
         elapsed = time.monotonic() - self._start_ts + dt
@@ -1876,7 +1902,7 @@ class RigbayWindow(QWidget):
                 self._last_anim_ts = time.monotonic()
                 self._anim_timer.start()
             if was_throttled:
-                QTimer.singleShot(0, self.tick)
+                schedule_once(self, 0, self.tick)
         else:
             self._is_hidden_throttled = True
             self._anim_timer.stop()
@@ -1908,8 +1934,8 @@ class RigbayWindow(QWidget):
             self._boot_overlay.start(self._palette)
         else:
             self._boot_played = True
-        QTimer.singleShot(60, self._probe_x11_state)
-        QTimer.singleShot(280, self._probe_x11_state)
+        schedule_once(self, 60, self._probe_x11_state)
+        schedule_once(self, 280, self._probe_x11_state)
 
     # ---------------- Actions ----------------
 
@@ -2254,6 +2280,7 @@ class RigbayWindow(QWidget):
                         "view": self._cfg.active_view,
                         "expanded": {mid: sec.is_expanded for mid, sec in self._sections.items()},
                         "opacity": self._cfg.opacity,
+                        "opacity_mode": self._cfg.opacity_mode,
                         "window_mode": self._cfg.window_mode,
                         "dock_mode": self._cfg.dock_mode,
                     }
@@ -2331,7 +2358,10 @@ class RigbayWindow(QWidget):
                 [g.temp_c for g in gpus if g.temp_c is not None]
                 + ([sys_snap.cpu.temp_c] if sys_snap.cpu.temp_c is not None else [0.0])
             )
+            prev_aura = self._thermal_aura
             self._thermal_aura = max(0.0, min(1.0, (peak_t - 76.0) / 12.0))
+            if self._cfg.reactive_aura and abs(self._thermal_aura - prev_aura) > 0.01:
+                self.update(0, 0, self.width(), 58)
 
             tot_pwr = sum(g.power_w or 0.0 for g in gpus)
             tot_lim = sum(g.power_limit_w or 0.0 for g in gpus)
@@ -2697,6 +2727,13 @@ class RigbayWindow(QWidget):
         pal = self._palette
         des = self._design
         dpr = round(max(1.0, float(self.devicePixelRatioF())), 2)
+        bg_path = self._cfg.background_image.strip()
+        bg_mtime = self._bg_img_mtime
+        if bg_path:
+            try:
+                bg_mtime = os.stat(bg_path).st_mtime
+            except OSError:
+                bg_mtime = 0.0
         key = (
             self.width(),
             self.height(),
@@ -2707,6 +2744,7 @@ class RigbayWindow(QWidget):
             round(self._shell_alpha(), 3),
             self._scanlines_enabled(),
             self._cfg.background_image,
+            bg_mtime,
             self._cfg.background_preset,
             self._cfg.background_mode,
             round(self._cfg.background_darkness, 2),
@@ -2787,7 +2825,8 @@ class RigbayWindow(QWidget):
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
         self._cfg.width = self.width()
-        self._cfg.height = self.height()
+        if not self._in_auto_fit:
+            self._cfg.height = self.height()
         if self._boot_overlay.isVisible():
             self._boot_overlay.setGeometry(self.rect())
         if self.isVisible():
@@ -2873,7 +2912,7 @@ class RigbayWindow(QWidget):
 
         menu.addSeparator()
 
-        # 1) UI Design (6 Structural Architectures!)
+        # 1) UI Design (8 Structural Architectures!)
         dmenu = menu.addMenu("UI Design (D)")
         for did in DESIGN_ORDER:
             spec = get_design(did)
@@ -3175,6 +3214,9 @@ class RigbayWindow(QWidget):
         if self._packages_body is not None:
             self._packages_body.shutdown()
         self._gpu_col.close()
+        sto_close = getattr(self._sto_col, "close", None)
+        if callable(sto_close):
+            sto_close()
         stop_hwmon_readers()
 
     def quit_app(self) -> None:
@@ -3193,9 +3235,10 @@ class RigbayWindow(QWidget):
             if isinstance(base.get("expanded"), dict):
                 self._cfg.expanded = dict(base["expanded"])
             self._cfg.opacity = float(base.get("opacity", self._cfg.opacity))
+            self._cfg.opacity_mode = str(base.get("opacity_mode", self._cfg.opacity_mode))
             self._cfg.window_mode = str(base.get("window_mode", self._cfg.window_mode))
             self._cfg.dock_mode = bool(base.get("dock_mode", self._cfg.dock_mode))
-        if not is_wayland_platform():
+        if not is_wayland_platform() and self._was_ever_shown and not self.isMinimized():
             pos = self.pos()
             self._cfg.x = pos.x()
             self._cfg.y = pos.y()

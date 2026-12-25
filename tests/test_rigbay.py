@@ -123,6 +123,7 @@ class TestCollectors(unittest.TestCase):
         sc = SystemCollector()
         stc = StorageCollector()
         try:
+            stc.wait_initial(0.6)
             time.sleep(0.15)
             gpus = gc.sample()
             sys_snap = sc.sample(gpus)
@@ -140,6 +141,7 @@ class TestCollectors(unittest.TestCase):
             self.assertGreaterEqual(sto_snap.total_write_iops, 0.0)
         finally:
             gc.close()
+            stc.close()
 
     def test_directory_scanner_on_tempdir(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -284,6 +286,7 @@ class TestCollectors(unittest.TestCase):
         sc = SystemCollector()
         stc = StorageCollector()
         try:
+            stc.wait_initial(0.6)
             gpus = gc.sample()
             sys_snap = sc.sample(gpus)
             sto_snap = stc.sample(sys_snap.nvme_temps)
@@ -297,6 +300,7 @@ class TestCollectors(unittest.TestCase):
             self.assertEqual(tracker.peaks.samples, 0)
         finally:
             gc.close()
+            stc.close()
 
 
 class TestHeadlessModularUI(unittest.TestCase):
@@ -1147,17 +1151,19 @@ class TestHeadlessModularUI(unittest.TestCase):
         self.assertEqual(_quote_desktop_arg("/usr/bin/rigbay"), "/usr/bin/rigbay")
         self.assertEqual(_quote_desktop_arg("/home/my user/bin/rigbay"), '"/home/my user/bin/rigbay"')
 
-        # 5) IPv6 loopback check distinguishes ::1 vs non-loopback sharing low 32 bits
+        # 5) IPv6 decoding matches /proc/net/tcp6 host-endian 32-bit words via socket.inet_ntop
         v6_sample = (
             "  sl  local_address                         remote_address                        st\n"
             "   0: 00000000000000000000000001000000:1F90 00000000000000000000000000000000:0000 0A\n"
             "   1: FE800000000000000000000001000000:22B8 00000000000000000000000000000000:0000 0A\n"
+            "   2: 000080FE000000000000000001000000:22B9 00000000000000000000000000000000:0000 0A\n"
         )
         v6_ports = parse_proc_net_tcp(v6_sample, ipv6=True)
-        self.assertEqual(len(v6_ports), 2)
+        self.assertEqual(len(v6_ports), 3)
         by_port = dict(v6_ports)
         self.assertEqual(by_port[8080], "::1")
-        self.assertEqual(by_port[8888], "::")
+        self.assertEqual(by_port[8888], "0:80fe::1")
+        self.assertEqual(by_port[8889], "fe80::1")
 
     def test_v010_exhaustive_palette_commands_designs_palettes_and_profiles(self) -> None:
         from PyQt6.QtWidgets import QApplication

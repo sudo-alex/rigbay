@@ -4,19 +4,5 @@ set -euo pipefail
 SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
 ROOT_DIR="$(cd "$(dirname "$SCRIPT_PATH")/.." && pwd)"
 
-# Friendly missing-dependency check across Ubuntu 24/26, Debian, Fedora, and Arch
-if ! python3 -c "import PyQt6, psutil" 2>/dev/null; then
-    echo "Rigbay requires Python 3.10+, PyQt6, and psutil." >&2
-    if command -v apt >/dev/null 2>&1; then
-        echo "  Ubuntu / Debian:  sudo apt install python3-pyqt6 python3-psutil" >&2
-    elif command -v dnf >/dev/null 2>&1; then
-        echo "  Fedora:           sudo dnf install python3-pyqt6 python3-psutil" >&2
-    elif command -v pacman >/dev/null 2>&1; then
-        echo "  Arch / CachyOS:   sudo pacman -S python-pyqt6 python-psutil" >&2
-    fi
-    echo "  Or via pip:       pip install PyQt6 psutil" >&2
-    exit 1
-fi
-
 export PYTHONPATH="${ROOT_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
 exec python3 -m rigbay "$@"

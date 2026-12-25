@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Callable
 import math
 
-from PyQt6.QtCore import QPointF, QRectF, Qt, pyqtSignal
+from PyQt6.QtCore import QObject, QPointF, QRectF, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import (
     QColor,
     QFont,
@@ -39,6 +40,16 @@ def set_style_cached(widget: QWidget, css: str) -> None:
         return
     widget._rigbay_cached_css = css  # type: ignore[attr-defined]
     widget.setStyleSheet(css)
+
+
+def schedule_once(parent: QObject, msec: int, slot: Callable[[], None]) -> QTimer:
+    """Run a single-shot QTimer bound to a parent QObject so destruction cancels it."""
+    timer = QTimer(parent)
+    timer.setSingleShot(True)
+    timer.timeout.connect(slot)
+    timer.timeout.connect(timer.deleteLater)
+    timer.start(msec)
+    return timer
 
 
 def mono_font(size: int = 10, bold: bool = False) -> QFont:
@@ -115,7 +126,10 @@ class TerminalCursor(QWidget):
 
     def step_animation(self, dt: float, elapsed: float) -> bool:
         wave = 0.5 + 0.5 * math.sin(elapsed * 4.6)
-        self._alpha = 1.0 if wave > 0.42 else 0.12
+        nxt = 1.0 if wave > 0.42 else 0.12
+        if abs(nxt - self._alpha) < 0.02:
+            return False
+        self._alpha = nxt
         self.update()
         return True
 
@@ -531,10 +545,12 @@ class SessionPeakStrip(QFrame):
     def set_summary(self, text: str) -> None:
         self._val.setText(text)
 
+    def _reset_copy_btn(self) -> None:
+        self._btn_copy.setText("COPY")
+
     def flash_copied(self) -> None:
         self._btn_copy.setText("OK!")
-        from PyQt6.QtCore import QTimer
-        QTimer.singleShot(1100, lambda: self._btn_copy.setText("COPY"))
+        schedule_once(self, 1100, self._reset_copy_btn)
 
     def apply_design_and_theme(self, design: UIDesignSpec, palette: ThemePalette) -> None:
         self._design = design
@@ -608,9 +624,11 @@ class CommandPaletteOverlay(QFrame):
     def open_palette(self) -> None:
         par = self.parentWidget()
         if par is not None:
-            w = max(320, par.width() - 28)
-            h = min(285, max(210, par.height() - 44))
-            self.setGeometry(14, 34, w, h)
+            w = min(max(240, par.width() - 12), max(320, par.width() - 28))
+            y = min(34, max(6, par.height() // 8))
+            h = min(285, max(40, par.height() - y - 6))
+            x = max(6, (par.width() - w) // 2)
+            self.setGeometry(x, y, w, h)
         self._input.clear()
         self._refilter("")
         self.raise_()
@@ -759,8 +777,12 @@ class HelpOverlay(QFrame):
             return
         par = self.parentWidget()
         if par is not None:
-            w = max(330, par.width() - 28)
-            self.setGeometry(14, 42, w, 248 if IS_WINDOWS else 232)
+            pref_h = 248 if IS_WINDOWS else 232
+            w = min(max(240, par.width() - 12), max(330, par.width() - 28))
+            y = min(42, max(6, par.height() // 10))
+            h = min(pref_h, max(40, par.height() - y - 6))
+            x = max(6, (par.width() - w) // 2)
+            self.setGeometry(x, y, w, h)
         self.raise_()
         self.setVisible(True)
 
@@ -1765,6 +1787,7 @@ class TerminalSection(QFrame):
         self._animating = False
         self._cur_h = 0.0
         self._target_h = 0.0
+        self._pending_theme: tuple[UIDesignSpec, ThemePalette] | None = None
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAutoFillBackground(False)
 
@@ -1812,9 +1835,22 @@ class TerminalSection(QFrame):
     def toggle(self) -> None:
         self.set_expanded(not self._expanded, animate=self._can_animate())
 
+    def _flush_pending_theme(self) -> None:
+        pending = self._pending_theme
+        if pending is None:
+            return
+        self._pending_theme = None
+        des, pal = pending
+        if hasattr(self.body, "apply_design_and_theme"):
+            self.body.apply_design_and_theme(des, pal)
+        elif hasattr(self.body, "apply_theme"):
+            self.body.apply_theme(pal)
+
     def set_expanded(self, expanded: bool, animate: bool = True, emit_signal: bool = True) -> None:
         if animate and not self._can_animate():
             animate = False
+        if expanded and self._pending_theme is not None:
+            self._flush_pending_theme()
         if expanded == self._expanded and not self._animating:
             return
         self._expanded = expanded
@@ -1885,10 +1921,14 @@ class TerminalSection(QFrame):
         self._design = design
         self._palette = palette
         self._header.apply_design_and_theme(design, palette)
-        if hasattr(self.body, "apply_design_and_theme"):
-            self.body.apply_design_and_theme(design, palette)
-        elif hasattr(self.body, "apply_theme"):
-            self.body.apply_theme(palette)
+        if not self._expanded and not self._animating:
+            self._pending_theme = (design, palette)
+        else:
+            self._pending_theme = None
+            if hasattr(self.body, "apply_design_and_theme"):
+                self.body.apply_design_and_theme(design, palette)
+            elif hasattr(self.body, "apply_theme"):
+                self.body.apply_theme(palette)
         self.update()
 
     def apply_theme(self, palette: ThemePalette) -> None:
@@ -2493,6 +2533,42 @@ class SegmentedMemBar(QWidget):
                     p.drawPolygon(poly)
             return
 
+        if self._bar_style == "pipboy_ticks":
+            bcol = QColor(self._palette.accent)
+            bcol.setAlpha(195)
+            p.setPen(QPen(bcol, 1.2))
+            p.drawLine(QPointF(1.0, 0.5), QPointF(1.0, h - 0.5))
+            p.drawLine(QPointF(1.0, 0.5), QPointF(4.0, 0.5))
+            p.drawLine(QPointF(1.0, h - 0.5), QPointF(4.0, h - 0.5))
+            p.drawLine(QPointF(w - 1.0, 0.5), QPointF(w - 1.0, h - 0.5))
+            p.drawLine(QPointF(w - 4.0, 0.5), QPointF(w - 1.0, 0.5))
+            p.drawLine(QPointF(w - 4.0, h - 0.5), QPointF(w - 1.0, h - 0.5))
+
+            inner_x = 5.5
+            inner_w = max(8.0, w - 11.0)
+            ticks = max(12, int(inner_w // 4.5))
+            step = inner_w / max(1, ticks)
+            used_n = int(round((self._used_disp / 100.0) * ticks))
+            cache_n = int(round((self._cache_disp / 100.0) * ticks))
+            c_app1 = QColor(self._palette.accent)
+            c_app2 = QColor(self._palette.hot if self._used_disp >= 90 else self._palette.accent2)
+            c_cache = QColor(self._palette.text_muted)
+            c_cache.setAlpha(175)
+            c_dim = QColor(self._palette.border_subtle)
+            c_dim.setAlpha(120)
+            for i in range(ticks):
+                tx = inner_x + i * step + step * 0.35
+                if i < used_n:
+                    p.setPen(QPen(_lerp_color(c_app1, c_app2, i / max(1, used_n - 1)), 2.0))
+                    p.drawLine(QPointF(tx, 1.5), QPointF(tx, h - 1.5))
+                elif i < used_n + cache_n:
+                    p.setPen(QPen(c_cache, 1.8))
+                    p.drawLine(QPointF(tx, 1.5), QPointF(tx, h - 1.5))
+                else:
+                    p.setPen(QPen(c_dim, 1.0))
+                    p.drawPoint(QPointF(tx, h * 0.5))
+            return
+
         rad = 2.2 if self._bar_style == "led_pills" else 0.0
         segs = max(14, min(30, int(w // 9)))
         gap = 2.0
@@ -2647,10 +2723,7 @@ class PhosphorScope(QWidget):
                 moving = True
             else:
                 self._head2_disp = t2
-        # Repaint at 30 FPS while trace head converges; throttle idle glow pulse to ~4 FPS (Conky-light)
-        last_p = getattr(self, "_last_pulse_ts", 0.0)
-        if moving or self._hover_idx is not None or (elapsed - last_p) >= 0.25:
-            self._last_pulse_ts = elapsed
+        if moving or self._hover_idx is not None:
             self.update()
             return True
         return False

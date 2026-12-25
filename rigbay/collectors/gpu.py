@@ -300,6 +300,8 @@ def _classify_process(pid: int) -> tuple[str, str]:
             expired = [k for k, v in _PROC_CLASS_CACHE.items() if v[2] <= now]
             for k in expired:
                 del _PROC_CLASS_CACHE[k]
+            if len(_PROC_CLASS_CACHE) > 512:
+                _PROC_CLASS_CACHE.clear()
     comm = ""
     cmdline_args: list[str] = []
     if sys.platform.startswith("linux"):
@@ -512,19 +514,42 @@ class GpuCollector:
                 lib = loader(libname)
             except OSError:
                 continue
+            nvml_inited = False
             try:
                 init_fn = getattr(lib, "nvmlInit_v2", None) or getattr(lib, "nvmlInit")
+                init_fn.argtypes = []
+                init_fn.restype = ctypes.c_int
                 if init_fn() != self.NVML_SUCCESS:
                     continue
+                nvml_inited = True
+
+                shutdown_fn = getattr(lib, "nvmlShutdown", None)
+                if shutdown_fn is not None:
+                    shutdown_fn.argtypes = []
+                    shutdown_fn.restype = ctypes.c_int
+
                 count = ctypes.c_uint(0)
                 get_count = getattr(lib, "nvmlDeviceGetCount_v2", None) or getattr(
                     lib, "nvmlDeviceGetCount"
                 )
+                get_count.argtypes = [ctypes.POINTER(ctypes.c_uint)]
+                get_count.restype = ctypes.c_int
                 if get_count(ctypes.byref(count)) != self.NVML_SUCCESS:
+                    if shutdown_fn is not None:
+                        shutdown_fn()
                     continue
+
                 get_handle = getattr(lib, "nvmlDeviceGetHandleByIndex_v2", None) or getattr(
                     lib, "nvmlDeviceGetHandleByIndex"
                 )
+                get_handle.argtypes = [ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p)]
+                get_handle.restype = ctypes.c_int
+
+                get_name = getattr(lib, "nvmlDeviceGetName", None)
+                if get_name is not None:
+                    get_name.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint]
+                    get_name.restype = ctypes.c_int
+
                 handles = []
                 for idx in range(count.value):
                     h = ctypes.c_void_p()
@@ -533,11 +558,15 @@ class GpuCollector:
                         lib.nvmlDeviceGetName(h, buf, 128)
                         full_name = buf.value.decode("utf-8", errors="replace").strip()
                         handles.append((idx, h, full_name, shorten_gpu_name(full_name)))
+                self._configure_nvml_signatures(lib)
                 self._nvml = lib
                 self._handles = handles
                 self._fn_pwr_lim = getattr(lib, "nvmlDeviceGetEnforcedPowerLimit", None) or getattr(
                     lib, "nvmlDeviceGetPowerManagementLimit", None
                 )
+                if self._fn_pwr_lim is not None:
+                    self._fn_pwr_lim.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint)]
+                    self._fn_pwr_lim.restype = ctypes.c_int
                 for fn_name, cls in (
                     ("nvmlDeviceGetComputeRunningProcesses_v3", _NvmlProcessInfoV2),
                     ("nvmlDeviceGetComputeRunningProcesses_v2", _NvmlProcessInfoV2),
@@ -545,6 +574,8 @@ class GpuCollector:
                 ):
                     f = getattr(lib, fn_name, None)
                     if f is not None:
+                        f.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint), ctypes.POINTER(cls)]
+                        f.restype = ctypes.c_int
                         self._fn_comp_procs = (f, cls)
                         break
                 for fn_name, cls in (
@@ -554,12 +585,37 @@ class GpuCollector:
                 ):
                     f = getattr(lib, fn_name, None)
                     if f is not None:
+                        f.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint), ctypes.POINTER(cls)]
+                        f.restype = ctypes.c_int
                         self._fn_gfx_procs = (f, cls)
                         break
                 return
             except Exception:
+                if nvml_inited:
+                    try:
+                        lib.nvmlShutdown()
+                    except Exception:
+                        pass
                 continue
         self._use_smi_fallback = True
+
+    @staticmethod
+    def _configure_nvml_signatures(lib: ctypes.CDLL) -> None:
+        """Define explicit argtypes/restype on NVML ctypes functions."""
+        sigs = (
+            ("nvmlDeviceGetTemperature", [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_uint)], ctypes.c_int),
+            ("nvmlDeviceGetUtilizationRates", [ctypes.c_void_p, ctypes.POINTER(_NvmlUtilization)], ctypes.c_int),
+            ("nvmlDeviceGetMemoryInfo", [ctypes.c_void_p, ctypes.POINTER(_NvmlMemory)], ctypes.c_int),
+            ("nvmlDeviceGetPowerUsage", [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint)], ctypes.c_int),
+            ("nvmlDeviceGetFanSpeed", [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint)], ctypes.c_int),
+            ("nvmlDeviceGetClockInfo", [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_uint)], ctypes.c_int),
+            ("nvmlDeviceGetPerformanceState", [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint)], ctypes.c_int),
+        )
+        for fn_name, argtypes, restype in sigs:
+            fn = getattr(lib, fn_name, None)
+            if fn is not None:
+                fn.argtypes = argtypes
+                fn.restype = restype
 
     def close(self) -> None:
         self._bg_stop.set()
@@ -649,6 +705,42 @@ class GpuCollector:
 
         return nv_gpus
 
+    @staticmethod
+    def _winreg_active_display_drivers(winreg) -> set[str] | None:
+        """Scan HKLM Enum\\PCI for active (non-disabled) display adapter Driver references."""
+        active: set[str] = set()
+        class_prefix = "{4d36e968-e325-11ce-bfc1-08002be10318}\\"
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Enum\PCI") as pci_root:
+                dev_count = winreg.QueryInfoKey(pci_root)[0]
+                for i in range(dev_count):
+                    try:
+                        dev_name = winreg.EnumKey(pci_root, i)
+                        with winreg.OpenKey(pci_root, dev_name) as dev_key:
+                            inst_count = winreg.QueryInfoKey(dev_key)[0]
+                            for j in range(inst_count):
+                                try:
+                                    inst_name = winreg.EnumKey(dev_key, j)
+                                    with winreg.OpenKey(dev_key, inst_name) as ikey:
+                                        drv_val, _ = winreg.QueryValueEx(ikey, "Driver")
+                                        drv_s = str(drv_val).strip().lower()
+                                        if not drv_s.startswith(class_prefix):
+                                            continue
+                                        try:
+                                            cfg_flags, _ = winreg.QueryValueEx(ikey, "ConfigFlags")
+                                            if isinstance(cfg_flags, int) and (cfg_flags & 0x1):
+                                                continue
+                                        except OSError:
+                                            pass
+                                        active.add(drv_s)
+                                except OSError:
+                                    continue
+                    except OSError:
+                        continue
+        except OSError:
+            return None
+        return active or None
+
     def _sample_windows_registry_gpus(
         self,
         start_index: int = 0,
@@ -661,20 +753,32 @@ class GpuCollector:
             try:
                 import winreg  # type: ignore[import-not-found]
 
-                base_key = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
+                class_guid = "{4d36e968-e325-11ce-bfc1-08002be10318}"
+                base_key = rf"SYSTEM\CurrentControlSet\Control\Class\{class_guid}"
+                active_drivers = self._winreg_active_display_drivers(winreg)
                 with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, base_key) as root:
-                    for i in range(16):
+                    sub_count = winreg.QueryInfoKey(root)[0]
+                    for i in range(sub_count):
                         try:
                             subname = winreg.EnumKey(root, i)
                         except OSError:
                             break
                         if not subname.isdigit():
                             continue
+                        if active_drivers is not None and f"{class_guid}\\{subname}".lower() not in active_drivers:
+                            continue
                         try:
                             with winreg.OpenKey(root, subname) as sub:
                                 desc, _ = winreg.QueryValueEx(sub, "DriverDesc")
                                 name = str(desc).strip()
                                 if not name or "microsoft basic" in name.lower():
+                                    continue
+                                try:
+                                    match_id, _ = winreg.QueryValueEx(sub, "MatchingDeviceId")
+                                    drv_ver, _ = winreg.QueryValueEx(sub, "DriverVersion")
+                                    if not str(match_id).strip() or not str(drv_ver).strip():
+                                        continue
+                                except OSError:
                                     continue
                                 vram_bytes = 0
                                 for vkey in ("HardwareInformation.qwMemorySize", "HardwareInformation.MemorySize"):
@@ -784,7 +888,8 @@ class GpuCollector:
                     tc = int(t_raw) / 1000.0
                     if 1.0 < tc < 120.0:
                         temp_c = tc
-                p_raw = cls._read_sys_str(hwp / "power1_average") or cls._read_sys_str(hwp / "power1_input")
+                p_avg = cls._read_sys_str(hwp / "power1_average")
+                p_raw = p_avg if (p_avg.isdigit() and int(p_avg) > 0) else cls._read_sys_str(hwp / "power1_input")
                 if p_raw.isdigit():
                     power_w = int(p_raw) / 1_000_000.0
                 pl_raw = cls._read_sys_str(hwp / "power1_cap")

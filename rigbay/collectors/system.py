@@ -18,7 +18,7 @@ import urllib.request
 
 import psutil
 
-from .gpu import GAME_PATTERNS, LLM_PATTERNS, GpuMetrics
+from .gpu import GpuMetrics
 
 
 @dataclass
@@ -83,22 +83,6 @@ class MemoryMetrics:
 
 
 @dataclass
-class ProcessBrief:
-    pid: int
-    name: str
-    cpu_pct: float
-    mem_gib: float
-    tag: str = ""
-
-
-@dataclass
-class WorkloadBadge:
-    kind: str   # "LLM" | "GAME"
-    label: str
-    detail: str
-
-
-@dataclass
 class SystemSnapshot:
     hostname: str
     kernel: str
@@ -108,8 +92,8 @@ class SystemSnapshot:
     temps: list[TempReading] = field(default_factory=list)
     fans: list[FanReading] = field(default_factory=list)
     nvme_temps: dict[str, float] = field(default_factory=dict)
-    top_processes: list[ProcessBrief] = field(default_factory=list)
-    workloads: list[WorkloadBadge] = field(default_factory=list)
+    top_processes: list = field(default_factory=list)
+    workloads: list = field(default_factory=list)
 
 
 def _read_text(path: str | Path) -> str:
@@ -316,17 +300,20 @@ class _HwmonCache:
         if not self._last_slow_ts or (now - self._last_slow_ts) >= 2.5:
             slow_res: list[TempReading] = []
             nvme_res: dict[str, float] = {}
+            nvme_best: dict[str, tuple[str, str, float, bool]] = {}
             for path, src, lbl, cat, dev_key, is_comp in self._slow_temps:
                 val_c = self._read_temp_val(path)
                 if val_c is None:
                     continue
                 if cat == "nvme":
-                    if is_comp or dev_key not in nvme_res:
-                        nvme_res[dev_key] = val_c
-                        if is_comp:
-                            slow_res.append(TempReading(source=src, label=lbl, temp_c=val_c, category="nvme", device_key=dev_key))
+                    prev = nvme_best.get(dev_key)
+                    if prev is None or (is_comp and not prev[3]):
+                        nvme_best[dev_key] = (src, lbl, val_c, is_comp)
                 else:
                     slow_res.append(TempReading(source=src, label=lbl, temp_c=val_c, category=cat, device_key=dev_key))
+            for dev_key, (src, lbl, val_c, _is_comp) in nvme_best.items():
+                nvme_res[dev_key] = val_c
+                slow_res.append(TempReading(source=src, label=lbl, temp_c=val_c, category="nvme", device_key=dev_key))
             fan_res: list[FanReading] = []
             for path, src, lbl in self._fans:
                 raw_rpm = _read_text(path)
@@ -387,26 +374,31 @@ def parse_librehardwaremonitor_json(
         if not children and val_s and cur_kind != "gpu":
             num = _parse_num(val_s)
             if num is not None:
-                if cur_grp == "temperatures" and "°c" in val_s.lower() and 1.0 < num < 120.0:
-                    if cur_kind == "cpu":
-                        lbl = "Tctl" if any(k in text.lower() for k in ("package", "tctl", "tdie")) else text
-                        temps.append(TempReading(source="lhm", label=lbl, temp_c=num, category="cpu"))
-                    elif cur_kind == "nvme":
-                        dev_key = re.sub(r"[^a-z0-9]+", "", cur_hw.lower())[:16] or "nvme"
-                        if dev_key not in nvme_temps:
-                            nvme_temps[dev_key] = num
-                            temps.append(
-                                TempReading(
-                                    source=cur_hw[:14] or "NVMe",
-                                    label=cur_hw[:18] or "NVMe",
-                                    temp_c=num,
-                                    category="nvme",
-                                    device_key=dev_key,
+                low_val = val_s.lower()
+                is_c = "°c" in low_val
+                is_f = "°f" in low_val
+                if cur_grp == "temperatures" and (is_c or is_f):
+                    temp_c = (num - 32.0) * 5.0 / 9.0 if is_f else num
+                    if 1.0 < temp_c < 120.0:
+                        if cur_kind == "cpu":
+                            lbl = "Tctl" if any(k in text.lower() for k in ("package", "tctl", "tdie")) else text
+                            temps.append(TempReading(source="lhm", label=lbl, temp_c=temp_c, category="cpu"))
+                        elif cur_kind == "nvme":
+                            dev_key = re.sub(r"[^a-z0-9]+", "", cur_hw.lower())[:32] or "nvme"
+                            if dev_key not in nvme_temps:
+                                nvme_temps[dev_key] = temp_c
+                                temps.append(
+                                    TempReading(
+                                        source=cur_hw[:14] or "NVMe",
+                                        label=cur_hw[:18] or "NVMe",
+                                        temp_c=temp_c,
+                                        category="nvme",
+                                        device_key=dev_key,
+                                    )
                                 )
-                            )
-                    elif cur_kind == "board":
-                        temps.append(TempReading(source="board", label=text[:18], temp_c=num, category="board"))
-                elif cur_grp == "fans" and "rpm" in val_s.lower():
+                        elif cur_kind == "board":
+                            temps.append(TempReading(source="board", label=text[:18], temp_c=temp_c, category="board"))
+                elif cur_grp == "fans" and "rpm" in low_val:
                     rpm = int(round(num))
                     if 100 <= rpm <= 15000:
                         fans.append(FanReading(source="lhm", label=text[:18], rpm=rpm))
@@ -428,13 +420,17 @@ class _LhmNoRedirect(urllib.request.HTTPRedirectHandler):
 class _WinLhmReader:
     """Zero-admin optional LibreHardwareMonitor web-server sensor reader on a background thread (never blocks UI)."""
 
+    _BACKOFF_STEPS = (2.0, 5.0, 15.0, 30.0)
+
     def __init__(self, url: str = "http://127.0.0.1:8085/data.json") -> None:
         self._url = url
         self._lock = threading.Lock()
         self._stop_ev = threading.Event()
+        self._wake_ev = threading.Event()
         self._ready_ev = threading.Event()
         self._thread: threading.Thread | None = None
         self._poll_interval: float = 2.0
+        self._fail_count: int = 0
         self._cached: tuple[list[TempReading], list[FanReading], dict[str, float]] = ([], [], {})
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _LhmNoRedirect())
 
@@ -443,29 +439,33 @@ class _WinLhmReader:
             if self._thread is not None and self._thread.is_alive():
                 return
             self._stop_ev.clear()
+            self._wake_ev.clear()
             self._ready_ev.clear()
             self._thread = threading.Thread(target=self._loop, name="rigbay-lhm-probe", daemon=True)
             self._thread.start()
 
     def wait_initial(self, timeout_s: float = 0.35) -> None:
         """Start if needed and wait briefly for initial localhost LHM probe during startup."""
-        if self._thread is None or not self._thread.is_alive():
-            self.start()
+        self.start()
         self._ready_ev.wait(timeout=max(0.0, float(timeout_s)))
 
     def stop(self) -> None:
-        self._stop_ev.set()
-        self._ready_ev.set()
-        t = self._thread
+        with self._lock:
+            self._stop_ev.set()
+            self._wake_ev.set()
+            self._ready_ev.set()
+            t = self._thread
+            self._thread = None
         if t is not None and t.is_alive():
             t.join(timeout=0.4)
 
     def set_poll_interval(self, interval_s: float) -> None:
-        self._poll_interval = max(2.0, float(interval_s))
+        with self._lock:
+            self._poll_interval = max(2.0, float(interval_s))
+        self._wake_ev.set()
 
     def _loop(self) -> None:
         while not self._stop_ev.is_set():
-            wait_s = 30.0
             try:
                 req = urllib.request.Request(self._url, headers={"Accept": "application/json"})
                 with self._opener.open(req, timeout=0.25) as resp:
@@ -474,17 +474,23 @@ class _WinLhmReader:
                 parsed = parse_librehardwaremonitor_json(data)
                 with self._lock:
                     self._cached = parsed
-                wait_s = self._poll_interval
+                    self._fail_count = 0
+                    wait_s = self._poll_interval
             except Exception:
                 with self._lock:
-                    self._cached = ([], [], {})
-                wait_s = 30.0
+                    self._fail_count += 1
+                    # Keep cached readings across brief transient timeouts; clear after 3 consecutive failures
+                    if self._fail_count >= 3:
+                        self._cached = ([], [], {})
+                    idx = min(self._fail_count - 1, len(self._BACKOFF_STEPS) - 1)
+                    wait_s = self._BACKOFF_STEPS[idx]
             self._ready_ev.set()
-            self._stop_ev.wait(wait_s)
+            self._wake_ev.wait(wait_s)
+            if not self._stop_ev.is_set():
+                self._wake_ev.clear()
 
     def sample(self) -> tuple[list[TempReading], list[FanReading], dict[str, float]]:
-        if self._thread is None or not self._thread.is_alive():
-            self.start()
+        self.start()
         with self._lock:
             return self._cached
 
@@ -605,7 +611,7 @@ def _read_proc_stat_cores() -> list[tuple[int, int, int, int, int]]:
 class SystemCollector:
     """Fast, low-CPU collector for CPU, memory, hwmon thermals, fans, and workloads."""
 
-    def __init__(self, scan_processes: bool = True) -> None:
+    def __init__(self, scan_processes: bool = False) -> None:
         self._hostname = socket.gethostname()
         if sys.platform.startswith("linux") and hasattr(os, "uname"):
             self._kernel = os.uname().release.split("+")[0]
@@ -619,7 +625,7 @@ class SystemCollector:
         self._cpu_model = _detect_cpu_model()
         self._cores_physical = psutil.cpu_count(logical=False) or os.cpu_count() or 1
         self._cores_logical = psutil.cpu_count(logical=True) or os.cpu_count() or 1
-        self._scan_processes = scan_processes
+        self._scan_processes = bool(scan_processes)
         # Prime both /proc/stat per-core split (Linux) and psutil per-core times (Windows/macOS)
         self._prev_core_stat = _read_proc_stat_cores() if sys.platform.startswith("linux") else []
         if not sys.platform.startswith("linux"):
@@ -628,9 +634,6 @@ class SystemCollector:
             except Exception:
                 pass
         psutil.cpu_percent(interval=None, percpu=True)
-        self._last_proc_scan = 0.0
-        self._cached_procs: list[ProcessBrief] = []
-        self._cached_proc_workloads: list[WorkloadBadge] = []
 
     def _sample_per_core_split(self) -> tuple[list[float], list[tuple[float, float, float]]]:
         if sys.platform.startswith("linux"):
@@ -671,67 +674,6 @@ class SystemCollector:
                 pass
         per_core = [float(x) for x in psutil.cpu_percent(interval=None, percpu=True)]
         return per_core, [(v, 0.0, 0.0) for v in per_core]
-
-    def _scan_processes_and_workloads(self) -> tuple[list[ProcessBrief], list[WorkloadBadge]]:
-        now = time.monotonic()
-        # Scan process list at most every 3 seconds to stay Conky-light
-        if now - self._last_proc_scan < 3.0:
-            return self._cached_procs, self._cached_proc_workloads
-        self._last_proc_scan = now
-
-        briefs: list[ProcessBrief] = []
-        workloads: list[WorkloadBadge] = []
-        seen_tags: set[str] = set()
-
-        for p in psutil.process_iter(["pid", "name", "cpu_percent", "memory_info"]):
-            try:
-                info = p.info
-                name = info.get("name") or ""
-                if not name:
-                    continue
-                cpu = float(info.get("cpu_percent") or 0.0)
-                mem_info = info.get("memory_info")
-                mem_gib = (mem_info.rss / (1024**3)) if mem_info else 0.0
-                if cpu < 0.5 and mem_gib < 0.15 and not (LLM_PATTERNS.search(name) or GAME_PATTERNS.search(name)):
-                    continue
-                try:
-                    cmd = " ".join((p.cmdline() or [])[:6])
-                except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
-                    cmd = ""
-                hay = f"{name} {cmd}"
-                tag = ""
-                if LLM_PATTERNS.search(hay):
-                    tag = "LLM"
-                    m = LLM_PATTERNS.search(hay)
-                    lbl = m.group(1) if m else name
-                    key = f"LLM:{lbl.lower()}"
-                    if key not in seen_tags:
-                        seen_tags.add(key)
-                        workloads.append(WorkloadBadge("LLM", lbl, f"{mem_gib:.1f}G RAM"))
-                elif GAME_PATTERNS.search(hay) and (cpu > 5.0 or mem_gib > 0.4):
-                    tag = "GAME"
-                    key = f"GAME:{name.lower()}"
-                    if key not in seen_tags:
-                        seen_tags.add(key)
-                        workloads.append(WorkloadBadge("GAME", name[:18], f"{cpu:.0f}% CPU"))
-
-                if cpu >= 0.5 or mem_gib >= 0.15 or tag:
-                    briefs.append(
-                        ProcessBrief(
-                            pid=int(info["pid"]),
-                            name=name[:24],
-                            cpu_pct=cpu,
-                            mem_gib=mem_gib,
-                            tag=tag,
-                        )
-                    )
-            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
-                continue
-
-        briefs.sort(key=lambda b: (b.cpu_pct, b.mem_gib), reverse=True)
-        self._cached_procs = briefs[:6]
-        self._cached_proc_workloads = workloads[:4]
-        return self._cached_procs, self._cached_proc_workloads
 
     def sample(self, gpus: list[GpuMetrics] | None = None) -> SystemSnapshot:
         per_core, per_split = self._sample_per_core_split()
@@ -795,55 +737,6 @@ class SystemCollector:
         )
 
         mem = _read_meminfo()
-        top_procs, proc_workloads = (
-            self._scan_processes_and_workloads() if self._scan_processes else ([], [])
-        )
-
-        # Enrich workloads from GPU telemetry (catches high-VRAM loaded LLM even when idle!)
-        workloads = list(proc_workloads)
-        if gpus:
-            seen_llm = any(w.kind == "LLM" for w in workloads)
-            for g in gpus:
-                for gp in g.processes:
-                    if gp.tag == "LLM":
-                        seen_llm = True
-                        workloads.insert(
-                            0,
-                            WorkloadBadge(
-                                "LLM",
-                                gp.name,
-                                f"{gp.vram_mib / 1024.0:.1f}G on {g.short_name}",
-                            ),
-                        )
-                    elif gp.tag == "GAME":
-                        workloads.insert(
-                            0,
-                            WorkloadBadge(
-                                "GAME",
-                                gp.name,
-                                f"{g.util_gpu_pct:.0f}% on {g.short_name}",
-                            ),
-                        )
-                # Heuristic: huge VRAM allocation (>20 GiB) when process PID is hidden/containerized
-                if not seen_llm and g.vram_used_mib >= 20 * 1024:
-                    state_lbl = "Inferencing" if g.util_gpu_pct >= 15 else "VRAM Loaded"
-                    workloads.append(
-                        WorkloadBadge(
-                            "LLM",
-                            state_lbl,
-                            f"{g.vram_used_mib / 1024.0:.1f}G on {g.short_name}",
-                        )
-                    )
-                    seen_llm = True
-
-        # Deduplicate badges by (kind, label)
-        dedup_badges: list[WorkloadBadge] = []
-        seen_keys: set[tuple[str, str]] = set()
-        for b in workloads:
-            k = (b.kind, b.label.lower())
-            if k not in seen_keys:
-                seen_keys.add(k)
-                dedup_badges.append(b)
 
         return SystemSnapshot(
             hostname=self._hostname,
@@ -854,6 +747,4 @@ class SystemCollector:
             temps=temps,
             fans=fans,
             nvme_temps=nvme_temps,
-            top_processes=top_procs,
-            workloads=dedup_badges[:3],
         )

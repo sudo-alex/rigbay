@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import glob
+import logging
 from pathlib import Path
 import shutil
 import sys
@@ -12,6 +13,9 @@ import psutil
 
 from .collectors import GpuCollector, NetworkCollector, StorageCollector, SystemCollector
 from .collectors.system import wait_initial_hwmon
+from .platform_os import IS_LINUX, IS_MACOS
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -61,17 +65,83 @@ class HardwareProfile:
         return " · ".join(parts)
 
 
+def _read_sys_text(path: Path) -> str | None:
+    try:
+        return path.read_text(encoding="utf-8", errors="ignore").strip()
+    except OSError as exc:
+        logger.debug("Failed reading %s: %s", path, exc)
+        return None
+
+
+def _combine_battery_statuses(statuses: list[str]) -> str:
+    if "CHARGING" in statuses:
+        return "CHARGING"
+    if "DISCHARGING" in statuses:
+        return "DISCHARGING"
+    if statuses and all(s == "FULL" for s in statuses):
+        return "FULL"
+    if "NOT CHARGING" in statuses:
+        return "NOT CHARGING"
+    for st in statuses:
+        if st and st != "UNKNOWN":
+            return st
+    return "UNKNOWN"
+
+
+def read_linux_battery_summary(base_glob: str = "/sys/class/power_supply/BAT*") -> tuple[str, float, str] | None:
+    """Aggregate capacity and status across all present Linux BAT* power_supply entries."""
+    entries: list[tuple[str, float, float | None, str]] = []
+    for raw_path in sorted(glob.glob(base_glob)):
+        bdir = Path(raw_path)
+        present_s = _read_sys_text(bdir / "present")
+        if present_s == "0":
+            continue
+        cap_s = _read_sys_text(bdir / "capacity")
+        if cap_s is None:
+            continue
+        try:
+            cap = max(0.0, min(100.0, float(cap_s)))
+        except ValueError as exc:
+            logger.debug("Invalid battery capacity %r in %s: %s", cap_s, bdir, exc)
+            continue
+        weight: float | None = None
+        for wfile in ("energy_full", "charge_full"):
+            w_s = _read_sys_text(bdir / wfile)
+            if w_s is not None:
+                try:
+                    w_val = float(w_s)
+                    if w_val > 0.0:
+                        weight = w_val
+                        break
+                except ValueError:
+                    pass
+        status_s = (_read_sys_text(bdir / "status") or "UNKNOWN").upper()
+        entries.append((bdir.name, cap, weight, status_s))
+
+    if not entries:
+        return None
+
+    names = [e[0] for e in entries]
+    label = names[0] if len(names) == 1 else ("+".join(names) if len(names) <= 2 else f"BATx{len(names)}")
+    use_weights = all(e[2] is not None and e[2] > 0.0 for e in entries)
+    if use_weights:
+        total_w = sum(float(e[2] or 0.0) for e in entries)
+        avg_cap = sum(e[1] * float(e[2] or 0.0) for e in entries) / total_w
+    else:
+        avg_cap = sum(e[1] for e in entries) / len(entries)
+    return label, avg_cap, _combine_battery_statuses([e[3] for e in entries])
+
+
 def _detect_battery() -> bool:
-    if sys.platform.startswith("linux"):
-        for p in glob.glob("/sys/class/power_supply/BAT*"):
-            if Path(p, "capacity").exists():
-                return True
+    if IS_LINUX or sys.platform.startswith("linux"):
+        if read_linux_battery_summary() is not None:
+            return True
     try:
         bat = psutil.sensors_battery()
         if bat is not None:
             return True
-    except Exception:
-        pass
+    except (OSError, RuntimeError, NotImplementedError) as exc:
+        logger.debug("psutil.sensors_battery() failed: %s", exc)
     return False
 
 
@@ -120,6 +190,7 @@ def probe_hardware(
 ) -> HardwareProfile:
     """Inspect real machine hardware once at startup and generate the optimal module layout."""
     own_gpu = gpu_col is None
+    own_sto = sto_col is None
     gc = gpu_col or GpuCollector()
     sc = sys_col or SystemCollector()
     stc = sto_col or StorageCollector()
@@ -128,6 +199,8 @@ def probe_hardware(
     try:
         gc.wait_initial(0.6)
         wait_initial_hwmon(0.35)
+        if hasattr(stc, "wait_initial"):
+            stc.wait_initial(0.6)
         gpus = gc.sample()
         sys_snap = sc.sample(gpus)
         sto_snap = stc.sample(sys_snap.nvme_temps)
@@ -135,11 +208,13 @@ def probe_hardware(
     finally:
         if own_gpu:
             gc.close()
+        if own_sto and hasattr(stc, "close"):
+            stc.close()
 
     has_battery = _detect_battery()
     has_network = bool(net_snap.interfaces or net_snap.services)
     pkg_sources = _detect_pkg_sources()
-    nvme_count = sum(1 for d in sto_snap.disks if d.device.startswith("nvme"))
+    nvme_count = sum(1 for d in sto_snap.disks if "nvme" in d.device.lower() or "nvme" in d.model.lower())
     total_vram_gib = sum(g.vram_total_mib for g in gpus) / 1024.0
     non_cpu_sensors = [t for t in sys_snap.temps if t.category in ("board", "nic", "nvme")]
     has_thermals = bool(non_cpu_sensors or sys_snap.fans or sys_snap.cpu.temp_c is not None)
@@ -212,8 +287,9 @@ def probe_hardware(
     # ALL: primary live telemetry expanded, deep inspectors collapsed
     presets["ALL"] = {m.id: m.default_expanded for m in modules}
 
-    # LLM preset (auto-generated if >= 16 GiB VRAM or multi-GPU)
-    if gpus and (total_vram_gib >= 16.0 or len(gpus) >= 2):
+    # LLM preset (auto-generated if >= 16 GiB VRAM, multi-GPU, or Apple Silicon unified memory >= 16 GiB)
+    is_mac_unified = (IS_MACOS or sys.platform == "darwin") and sys_snap.memory.total_gib >= 16.0
+    if gpus and (total_vram_gib >= 16.0 or len(gpus) >= 2 or is_mac_unified):
         presets["LLM"] = {
             mid: (mid.startswith("gpu:") or mid in ("memory", "storage"))
             for mid in all_ids

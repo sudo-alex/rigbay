@@ -154,6 +154,13 @@ def _capture_live_screen_region(x: int, y: int, w: int, h: int, tmp_png: Path) -
     return None
 
 
+def _argb_memory(img: QImage) -> tuple[QImage, memoryview, int]:
+    argb = img if img.format() == QImage.Format.Format_ARGB32 else img.convertToFormat(QImage.Format.Format_ARGB32)
+    ptr = argb.constBits()
+    ptr.setsize(argb.sizeInBytes())
+    return argb, memoryview(ptr), argb.bytesPerLine()
+
+
 def _measure_checkerboard_bleed(img: QImage) -> float:
     """
     Measure genuine see-through bleed-through (%) across Magenta vs Cyan tiles.
@@ -164,6 +171,8 @@ def _measure_checkerboard_bleed(img: QImage) -> float:
     if img.isNull() or img.width() < TILE_SIZE * 2 or img.height() < TILE_SIZE * 2:
         return 0.0
     w, h = img.width(), img.height()
+    _argb, mv, stride = _argb_memory(img)
+    r_off, g_off = (2, 1) if sys.byteorder == "little" else (1, 2)
     rg_a: list[int] = []
     rg_b: list[int] = []
 
@@ -172,12 +181,15 @@ def _measure_checkerboard_bleed(img: QImage) -> float:
     y1 = int(h * 0.92)
     x0 = 16
     x1 = w - 16
+    tile_x = [x // TILE_SIZE for x in range(x0, x1, 4)]
     for y in range(y0, y1, 4):
-        for x in range(x0, x1, 4):
-            c = img.pixelColor(x, y)
-            diff = c.red() - c.green()
-            even = ((x // TILE_SIZE) + (y // TILE_SIZE)) % 2 == 0
-            if even:
+        base = y * stride
+        r_vals = mv[base + x0 * 4 + r_off : base + x1 * 4 : 16]
+        g_vals = mv[base + x0 * 4 + g_off : base + x1 * 4 : 16]
+        ty = y // TILE_SIZE
+        for tx, r_val, g_val in zip(tile_x, r_vals, g_vals):
+            diff = r_val - g_val
+            if (tx + ty) % 2 == 0:
                 rg_a.append(diff)
             else:
                 rg_b.append(diff)
@@ -197,10 +209,16 @@ def _measure_checkerboard_bleed(img: QImage) -> float:
 def _measure_internal_bg_alpha(qt_grab: QImage) -> float:
     """Sample median alpha of Rigbay's own ARGB offscreen image in interior glass zones."""
     w, h = qt_grab.width(), qt_grab.height()
+    if w <= 36 or h < 4:
+        return 255.0
+    _argb, mv, stride = _argb_memory(qt_grab)
+    a_off = 3 if sys.byteorder == "little" else 0
     alphas: list[int] = []
+    x_start = 18 * 4 + a_off
+    x_end = (w - 18) * 4
     for y in range(int(h * 0.25), int(h * 0.92), 5):
-        for x in range(18, w - 18, 5):
-            alphas.append(qt_grab.pixelColor(x, y).alpha())
+        base = y * stride
+        alphas.extend(mv[base + x_start : base + x_end : 20])
     if not alphas:
         return 255.0
     alphas.sort()
@@ -218,31 +236,39 @@ def _composite_reference(backdrop: QImage, qt_grab: QImage, win_opacity: float) 
 
 def _image_mae_and_heatmap(img_a: QImage, img_b: QImage) -> tuple[float, QImage]:
     """Compute Mean Absolute RGB Error and a 3x amplified diff heatmap image."""
-    a = img_a.convertToFormat(QImage.Format.Format_ARGB32)
-    b = img_b.convertToFormat(QImage.Format.Format_ARGB32)
+    a, mv_a, stride_a = _argb_memory(img_a)
+    b = img_b if img_b.format() == QImage.Format.Format_ARGB32 else img_b.convertToFormat(QImage.Format.Format_ARGB32)
     if a.size() != b.size():
         b = b.scaled(a.size(), Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
+    b, mv_b, stride_b = _argb_memory(b)
 
     w, h = a.width(), a.height()
-    heat = QImage(w, h, QImage.Format.Format_ARGB32)
+    heat_buf = bytearray(w * h * 4)
+    b_off, g_off, r_off, a_off = (0, 1, 2, 3) if sys.byteorder == "little" else (3, 2, 1, 0)
     total = 0
-    count = 0
-    # Sample every pixel for heatmap, fast stride for MAE
+    row_bytes = w * 4
+
     for y in range(h):
-        for x in range(w):
-            ca = a.pixelColor(x, y)
-            cb = b.pixelColor(x, y)
-            dr = abs(ca.red() - cb.red())
-            dg = abs(ca.green() - cb.green())
-            db = abs(ca.blue() - cb.blue())
+        ra = mv_a[y * stride_a : y * stride_a + row_bytes]
+        rb = mv_b[y * stride_b : y * stride_b + row_bytes]
+        hb_off = y * row_bytes
+        for px in range(0, row_bytes, 4):
+            dr = abs(ra[px + r_off] - rb[px + r_off])
+            dg = abs(ra[px + g_off] - rb[px + g_off])
+            db = abs(ra[px + b_off] - rb[px + b_off])
             avg = (dr + dg + db) // 3
             total += avg
-            count += 1
-            amp = min(255, avg * 3)
-            # Dark blue -> amber -> hot red heatmap
-            heat.setPixelColor(x, y, QColor(amp, min(255, int(amp * 0.55)), max(20, 90 - amp // 3), 255))
+            amp = 255 if avg * 3 > 255 else avg * 3
+            dst = hb_off + px
+            heat_buf[dst + r_off] = amp
+            g_val = int(amp * 0.55)
+            heat_buf[dst + g_off] = 255 if g_val > 255 else g_val
+            b_val = 90 - amp // 3
+            heat_buf[dst + b_off] = 20 if b_val < 20 else b_val
+            heat_buf[dst + a_off] = 255
 
-    mae = round(total / max(1, count), 2)
+    heat = QImage(bytes(heat_buf), w, h, row_bytes, QImage.Format.Format_ARGB32).copy()
+    mae = round(total / max(1, w * h), 2)
     return mae, heat
 
 
@@ -368,7 +394,8 @@ def run_verify(live: bool, out_dir: Path, opacity: float = 0.55) -> int:
         kwin_blur=False,
         auto_fit=False,
         boot_animation=False,
-        theme="romulus-crt",
+        design="romulus",
+        palette="romulus-crt",
         opacity=opacity,
         opacity_mode="glass",
         window_mode="top",

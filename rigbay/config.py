@@ -139,6 +139,14 @@ def _sanitize_profile_spec(raw_spec: dict[str, Any]) -> dict[str, Any]:
                     out["opacity"] = max(0.25, min(1.0, f))
             except (ValueError, TypeError, OverflowError):
                 pass
+    if isinstance(raw_spec.get("opacity_mode"), str):
+        om = raw_spec["opacity_mode"].strip().lower()
+        if om in ("auto", "both", "pseudo"):
+            out["opacity_mode"] = "glass"
+        elif om in ("solid", "none"):
+            out["opacity_mode"] = "off"
+        elif om in VALID_OPACITY_MODES:
+            out["opacity_mode"] = om
     if raw_spec.get("window_mode") in ("top", "float", "desktop"):
         out["window_mode"] = raw_spec["window_mode"]
     if "dock_mode" in raw_spec:

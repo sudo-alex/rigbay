@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import glob
+import logging
 import os
 from pathlib import Path
 import signal
 import threading
 
-from PyQt6.QtCore import QAbstractTableModel, QModelIndex, Qt, QThread, pyqtSignal
+from PyQt6.QtCore import QAbstractTableModel, QModelIndex, Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QPainter
 from PyQt6.QtWidgets import (
     QApplication,
@@ -59,6 +60,16 @@ from .widgets import (
     mono_font,
     set_style_cached,
 )
+
+
+_LOG = logging.getLogger(__name__)
+
+
+def _read_float_sysfs(path: Path) -> float | None:
+    try:
+        return float(path.read_text(encoding="utf-8", errors="ignore").strip())
+    except (OSError, ValueError):
+        return None
 
 
 # ==============================================================================
@@ -746,19 +757,55 @@ class BatteryModuleBody(QWidget):
         pal = self._palette
         bats = sorted(glob.glob("/sys/class/power_supply/BAT*"))
         if bats:
-            bdir = Path(bats[0])
-            try:
-                cap = float((bdir / "capacity").read_text().strip())
-            except OSError:
-                cap = 0.0
-            try:
-                status = (bdir / "status").read_text().strip().upper()
-            except OSError:
-                status = "UNKNOWN"
-            col = pal.hot if cap <= 15 else (pal.warn if cap <= 30 else pal.ok)
-            self._bar.set_value(cap, color_start=pal.accent, color_end=col, animate=animate)
-            self._info.setText(f"{bdir.name} · {status} · {cap:.0f}%")
-            return f"{cap:.0f}% · {status}", (pal.hot if cap <= 15 else None)
+            caps: list[float] = []
+            statuses: list[str] = []
+            names: list[str] = []
+            weighted_now = 0.0
+            weighted_full = 0.0
+            can_weight = True
+            for bpath in bats:
+                bdir = Path(bpath)
+                cap_v = _read_float_sysfs(bdir / "capacity")
+                if cap_v is None:
+                    continue
+                cap_v = max(0.0, min(100.0, cap_v))
+                caps.append(cap_v)
+                names.append(bdir.name)
+                try:
+                    st = (bdir / "status").read_text(encoding="utf-8", errors="ignore").strip().upper()
+                except OSError:
+                    st = "UNKNOWN"
+                if st:
+                    statuses.append(st)
+                e_now = _read_float_sysfs(bdir / "energy_now")
+                e_full = _read_float_sysfs(bdir / "energy_full")
+                if e_now is None or e_full is None:
+                    e_now = _read_float_sysfs(bdir / "charge_now")
+                    e_full = _read_float_sysfs(bdir / "charge_full")
+                if e_now is not None and e_full is not None and e_full > 0.0:
+                    weighted_now += max(0.0, e_now)
+                    weighted_full += e_full
+                else:
+                    can_weight = False
+            if caps:
+                cap = (
+                    max(0.0, min(100.0, (weighted_now / weighted_full) * 100.0))
+                    if (can_weight and weighted_full > 0.0)
+                    else (sum(caps) / len(caps))
+                )
+                if "CHARGING" in statuses:
+                    status = "CHARGING"
+                elif "DISCHARGING" in statuses:
+                    status = "DISCHARGING"
+                elif statuses and all(s == "FULL" for s in statuses):
+                    status = "FULL"
+                else:
+                    status = next((s for s in statuses if s != "UNKNOWN"), "UNKNOWN")
+                col = pal.hot if cap <= 15 else (pal.warn if cap <= 30 else pal.ok)
+                self._bar.set_value(cap, color_start=pal.accent, color_end=col, animate=animate)
+                label_name = names[0] if len(names) == 1 else f"{len(names)} BATS"
+                self._info.setText(f"{label_name} · {status} · {cap:.0f}%")
+                return f"{cap:.0f}% · {status}", (pal.hot if cap <= 15 else None)
 
         try:
             import psutil
@@ -771,8 +818,8 @@ class BatteryModuleBody(QWidget):
                 self._bar.set_value(cap, color_start=pal.accent, color_end=col, animate=animate)
                 self._info.setText(f"BATTERY · {status} · {cap:.0f}%")
                 return f"{cap:.0f}% · {status}", (pal.hot if cap <= 15 else None)
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOG.debug("psutil.sensors_battery failed: %s", exc)
         return "NO BATTERY", None
 
     def step_animation(self, dt: float, elapsed: float) -> bool:
@@ -855,7 +902,8 @@ class _MountRow(QFrame):
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton:
-            self.clicked.emit(self._mp)
+            if self.rect().contains(event.position().toPoint()):
+                self.clicked.emit(self._mp)
             event.accept()
         else:
             super().mouseReleaseEvent(event)
@@ -1234,14 +1282,15 @@ class _ProcRow(QFrame):
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.RightButton and self._entry is not None:
-            e = self._entry
-            menu = QMenu(self)
-            menu.addAction(f"Copy PID ({e.pid})", lambda: self._copy(str(e.pid)))
-            menu.addAction("Copy Command", lambda: self._copy(e.cmd_short))
-            menu.addSeparator()
-            menu.addAction(f"Terminate {e.name} (SIGTERM)…", lambda: self._confirm_kill(e))
-            menu.exec(event.globalPosition().toPoint())
-            menu.deleteLater()
+            if self.rect().contains(event.position().toPoint()):
+                e = self._entry
+                menu = QMenu(self)
+                menu.addAction(f"Copy PID ({e.pid})", lambda: self._copy(str(e.pid)))
+                menu.addAction("Copy Command", lambda: self._copy(e.cmd_short))
+                menu.addSeparator()
+                menu.addAction(f"Terminate {e.name} (SIGTERM)…", lambda: self._confirm_kill(e))
+                menu.exec(event.globalPosition().toPoint())
+                menu.deleteLater()
             event.accept()
         else:
             super().mouseReleaseEvent(event)
@@ -1647,7 +1696,8 @@ class _ReclaimRow(QFrame):
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton:
-            self._copy_cmd()
+            if self.rect().contains(event.position().toPoint()):
+                self._copy_cmd()
             event.accept()
         else:
             super().mouseReleaseEvent(event)
@@ -1711,16 +1761,18 @@ class _UsageRow(QFrame):
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton and self._entry.is_dir:
-            self.drill_requested.emit(self._entry.path)
+            if self.rect().contains(event.position().toPoint()):
+                self.drill_requested.emit(self._entry.path)
             event.accept()
         elif event.button() == Qt.MouseButton.RightButton:
-            menu = QMenu(self)
-            if self._entry.is_dir:
-                menu.addAction("Inspect Inside", lambda: self.drill_requested.emit(self._entry.path))
-            menu.addAction("Open in File Manager", self._open_fm)
-            menu.addAction("Copy Path", self._copy_path)
-            menu.exec(event.globalPosition().toPoint())
-            menu.deleteLater()
+            if self.rect().contains(event.position().toPoint()):
+                menu = QMenu(self)
+                if self._entry.is_dir:
+                    menu.addAction("Inspect Inside", lambda: self.drill_requested.emit(self._entry.path))
+                menu.addAction("Open in File Manager", self._open_fm)
+                menu.addAction("Copy Path", self._copy_path)
+                menu.exec(event.globalPosition().toPoint())
+                menu.deleteLater()
             event.accept()
         else:
             super().mouseReleaseEvent(event)
@@ -1818,7 +1870,7 @@ class DiskBreakdownModuleBody(QWidget):
 
     def _start(self, mode: str, path: str = "") -> None:
         if self._worker is not None:
-            _retire_qthread(self._worker, wait_ms=400)
+            _retire_qthread(self._worker, wait_ms=0)
             self._worker = None
         self._has_scanned = True
         self.summary_changed.emit("SCANNING…")
@@ -1832,6 +1884,7 @@ class DiskBreakdownModuleBody(QWidget):
         self._btn_hot.setChecked(True)
         self._btn_reclaim.setChecked(False)
         self._btn_up.setVisible(False)
+        self._path_lbl.setStyleSheet(f"color: {self._palette.text_muted};")
         self._path_lbl.setText("HOTSPOTS // LLM, GAMES, FLATPAK, REPOS, /VAR, /USR")
         self._start("hotspots")
 
@@ -1840,6 +1893,7 @@ class DiskBreakdownModuleBody(QWidget):
         self._btn_hot.setChecked(False)
         self._btn_reclaim.setChecked(True)
         self._btn_up.setVisible(False)
+        self._path_lbl.setStyleSheet(f"color: {self._palette.text_muted};")
         self._path_lbl.setText("RECLAIM ADVISOR // CLICK ANY ROW TO COPY SAFE CLEANUP CMD")
         self._start("reclaim")
 
@@ -1850,6 +1904,7 @@ class DiskBreakdownModuleBody(QWidget):
         self._btn_reclaim.setChecked(False)
         p = Path(self._current_path)
         self._btn_up.setVisible(p.parent != p)
+        self._path_lbl.setStyleSheet(f"color: {self._palette.text_muted};")
         self._path_lbl.setText(f"DIR // {self._current_path}")
         self._start("dir", self._current_path)
 
@@ -2103,12 +2158,17 @@ class PackagesModuleBody(QWidget):
             pills.addWidget(b)
         lay.addLayout(pills)
 
+        self._filter_timer = QTimer(self)
+        self._filter_timer.setSingleShot(True)
+        self._filter_timer.setInterval(120)
+        self._filter_timer.timeout.connect(self._filter)
+
         srow = QHBoxLayout()
         srow.setSpacing(4)
         self._search = QLineEdit()
         self._search.setPlaceholderText("Filter package, section, summary…")
         self._search.setClearButtonEnabled(True)
-        self._search.textChanged.connect(self._filter)
+        self._search.textChanged.connect(lambda _t: self._filter_timer.start())
         self._btn_sort = QPushButton("SIZE ↓")
         self._btn_sort.setFixedWidth(52)
         self._btn_sort.clicked.connect(self._toggle_sort)
@@ -2164,17 +2224,20 @@ class PackagesModuleBody(QWidget):
         self._inv = inv
         for k, b in self._btns.items():
             b.setText(f"{self.LABELS.get(k, k)} {inv.counts.get(k, 0)}")
+        self._filter_timer.stop()
         self._filter()
 
     def _select(self, key: str) -> None:
         self._active = key
         for k, b in self._btns.items():
             b.setChecked(k == key)
+        self._filter_timer.stop()
         self._filter()
 
     def _toggle_sort(self) -> None:
         self._sort_size = not self._sort_size
         self._btn_sort.setText("SIZE ↓" if self._sort_size else "A–Z ↑")
+        self._filter_timer.stop()
         self._filter()
 
     def _filter(self) -> None:
@@ -2204,6 +2267,7 @@ class PackagesModuleBody(QWidget):
         self._model.set_rows(rows)
 
     def shutdown(self) -> None:
+        self._filter_timer.stop()
         if self._worker is not None:
             _retire_qthread(self._worker, wait_ms=800)
             self._worker = None
@@ -2212,7 +2276,8 @@ class PackagesModuleBody(QWidget):
         self._palette = palette
         self._model.set_palette(palette)
         self._delegate.set_palette(palette)
-        self._view.setStyleSheet(
+        set_style_cached(
+            self._view,
             f"""
             QTreeView {{
                 background: transparent;
@@ -2243,5 +2308,5 @@ class PackagesModuleBody(QWidget):
                 font-size: 8px;
                 font-weight: bold;
             }}
-            """
+            """,
         )

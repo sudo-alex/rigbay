@@ -558,46 +558,51 @@ def _read_kdeglobals() -> dict[str, dict[str, str]]:
 def _build_kde_adaptive(accent_override: str = "") -> ThemePalette:
     base = PRESETS["cyber-neon"]
     accent_rgb: tuple[int, int, int] | None = None
+    has_override = bool(accent_override and re.fullmatch(r"#?[0-9a-fA-F]{6}", accent_override))
+    if has_override:
+        accent_rgb = _hex_to_rgb(accent_override)
+
     brand_title = "KDE Adaptive"
     clean_scheme = "KDE"
     banner_prefix = "KDE PLASMA"
 
-    if accent_override and re.fullmatch(r"#?[0-9a-fA-F]{6}", accent_override):
-        accent_rgb = _hex_to_rgb(accent_override)
-    elif sys.platform == "win32":
+    if sys.platform == "win32":
         from .platform_os import read_windows_accent_hex
 
         brand_title = "Windows Adaptive"
-        clean_scheme = "DWM Accent"
+        clean_scheme = "Custom Accent" if has_override else "DWM Accent"
         banner_prefix = "WINDOWS"
-        win_hex = read_windows_accent_hex()
-        if win_hex:
-            accent_rgb = _hex_to_rgb(win_hex)
+        if not has_override:
+            win_hex = read_windows_accent_hex()
+            if win_hex:
+                accent_rgb = _hex_to_rgb(win_hex)
     elif sys.platform == "darwin":
         brand_title = "macOS Adaptive"
-        clean_scheme = "System Accent"
+        clean_scheme = "Custom Accent" if has_override else "System Accent"
         banner_prefix = "MACOS"
-        try:
-            from PyQt6.QtGui import QPalette
-            from PyQt6.QtWidgets import QApplication
+        if not has_override:
+            try:
+                from PyQt6.QtGui import QPalette
+                from PyQt6.QtWidgets import QApplication
 
-            app = QApplication.instance()
-            if app is not None:
-                c = app.palette().color(QPalette.ColorRole.Highlight)
-                if c.isValid():
-                    accent_rgb = (c.red(), c.green(), c.blue())
-        except Exception:
-            pass
+                app = QApplication.instance()
+                if app is not None:
+                    c = app.palette().color(QPalette.ColorRole.Highlight)
+                    if c.isValid():
+                        accent_rgb = (c.red(), c.green(), c.blue())
+            except Exception:
+                pass
     else:
         kde = _read_kdeglobals()
         scheme_name = kde.get("General", {}).get("ColorScheme", "")
-        sel_bg = _parse_kde_rgb(kde.get("Colors:Selection", {}).get("BackgroundNormal", ""))
-        accent_kde = _parse_kde_rgb(kde.get("General", {}).get("AccentColor", ""))
-        if accent_kde is not None:
-            accent_rgb = accent_kde
-        elif sel_bg is not None:
-            accent_rgb = sel_bg
         clean_scheme = re.sub(r"([a-z])([A-Z])", r"\1 \2", scheme_name).strip() if scheme_name else "KDE"
+        if not has_override:
+            sel_bg = _parse_kde_rgb(kde.get("Colors:Selection", {}).get("BackgroundNormal", ""))
+            accent_kde = _parse_kde_rgb(kde.get("General", {}).get("AccentColor", ""))
+            if accent_kde is not None:
+                accent_rgb = accent_kde
+            elif sel_bg is not None:
+                accent_rgb = sel_bg
 
     if accent_rgb is None:
         return ThemePalette(**{**base.__dict__, "id": "kde-adaptive", "name": brand_title, "subtitle": "Desktop Fallback"})
@@ -739,6 +744,15 @@ def is_light_palette(palette: ThemePalette) -> bool:
     return lum > 0.52
 
 
+def _relative_luminance(hex_color: str) -> float:
+    r, g, b = (c / 255.0 for c in _hex_to_rgb(hex_color))
+
+    def _lin(u: float) -> float:
+        return u / 12.92 if u <= 0.03928 else ((u + 0.055) / 1.055) ** 2.4
+
+    return 0.2126 * _lin(r) + 0.7152 * _lin(g) + 0.0722 * _lin(b)
+
+
 def build_stylesheet(palette: ThemePalette, design: UIDesignSpec | None = None) -> str:
     """Design-aware transparent QSS adapting radii, button weight, and dark/light ink contrast."""
     d = design or DESIGNS["romulus"]
@@ -750,16 +764,17 @@ def build_stylesheet(palette: ThemePalette, design: UIDesignSpec | None = None) 
     accent_soft = hex_rgba(palette.accent, 0.18 if light else 0.22)
     accent_med = hex_rgba(palette.accent, 0.32 if light else 0.40)
 
+    accent_lum = _relative_luminance(palette.accent)
     # Inverted solid-fill checked buttons for Romulus, Fallout, NERV, LCARS, DotMatrix & Swiss E-Ink
     if d.id in ("romulus", "fallout", "nerv", "lcars", "dotmatrix"):
         checked_bg = palette.accent
-        checked_fg = palette.bg_ink
+        checked_fg = "#050806" if accent_lum > 0.179 else "#f5f7fa"
     elif d.id == "eink" or light:
         checked_bg = palette.text_primary
         checked_fg = palette.bg_shell
     else:
         checked_bg = hex_rgba(palette.accent, 0.24)
-        checked_fg = palette.accent
+        checked_fg = palette.accent if accent_lum > 0.179 else "#f5f7fa"
 
     font_stack = mono_css_stack()
 

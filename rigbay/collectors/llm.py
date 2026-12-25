@@ -195,6 +195,11 @@ def _discover_llm_ports_from_proc() -> list[tuple[int, str, str]]:
                 if m:
                     port = int(m.group(1))
                     break
+            if tok.startswith(("--listen=", "-listen=")):
+                m = re.search(r":(\d+)$", tok.split("=", 1)[1])
+                if m:
+                    port = int(m.group(1))
+                    break
         if port is None:
             port = {"vLLM": 8000, "llama.cpp": 8080, "llama-swap": 8080, "Ollama": 11434}.get(engine)
         model_hint = _extract_model_from_args(args)
@@ -267,6 +272,7 @@ class LlmCollector:
         self._lock = threading.Lock()
         self._latest = LlmMetrics()
         self._stop_ev = threading.Event()
+        self._wake_ev = threading.Event()
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
 
         # Delta tracking for monotonic Prometheus counters
@@ -278,6 +284,7 @@ class LlmCollector:
         self._session_total_tokens: int = 0
         self._cached_model: str = ""
         self._cached_model_ts: float = 0.0
+        self._models_fail_until: dict[str, float] = {}
         self._last_discovery_ts: float = 0.0
         self._discovered_ports: list[tuple[int, str, str]] = []
 
@@ -286,22 +293,30 @@ class LlmCollector:
             self.start()
 
     def start(self) -> None:
-        if self._thread is not None and self._thread.is_alive():
-            return
-        self._stop_ev.clear()
-        self._thread = threading.Thread(target=self._loop, name="rigbay-llm-probe", daemon=True)
-        self._thread.start()
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._stop_ev.clear()
+            self._wake_ev.clear()
+            self._thread = threading.Thread(target=self._loop, name="rigbay-llm-probe", daemon=True)
+            self._thread.start()
 
     def stop(self) -> None:
-        self._stop_ev.set()
-        if self._thread is not None and self._thread.is_alive():
-            self._thread.join(timeout=0.6)
+        with self._lock:
+            self._stop_ev.set()
+            self._wake_ev.set()
+            t = self._thread
+            self._thread = None
+        if t is not None and t.is_alive():
+            t.join(timeout=0.6)
 
     def close(self) -> None:
         self.stop()
 
     def set_poll_interval(self, interval_s: float) -> None:
-        self._poll_interval = max(0.5, float(interval_s))
+        with self._lock:
+            self._poll_interval = max(0.5, float(interval_s))
+        self._wake_ev.set()
 
     def configure(self, endpoint: str = "", api_key: str = "") -> None:
         with self._lock:
@@ -428,8 +443,10 @@ class LlmCollector:
             if model_hint:
                 model_name = model_hint
             else:
-                if not self._cached_model or (now - self._cached_model_ts) > 10.0:
+                fail_until = self._models_fail_until.get(base_url, 0.0)
+                if (not self._cached_model or (now - self._cached_model_ts) > 10.0) and now >= fail_until:
                     code, body = self._http_get(f"{base_url}/v1/models", timeout=0.30)
+                    parsed_ok = False
                     if code == 200 and body:
                         try:
                             data = json.loads(body)
@@ -439,8 +456,13 @@ class LlmCollector:
                                 if cand and cand.lower() not in ("worker", "default", "model"):
                                     self._cached_model = cand
                                     self._cached_model_ts = now
+                                    parsed_ok = True
                         except Exception:
-                            pass
+                            parsed_ok = False
+                    if parsed_ok:
+                        self._models_fail_until.pop(base_url, None)
+                    else:
+                        self._models_fail_until[base_url] = now + 30.0
                 model_name = self._cached_model or model_name or "LOCAL-LLM"
 
         status = "INFERENCING" if (req_run > 0 or tok_s >= 0.5) else "READY"
@@ -595,7 +617,7 @@ class LlmCollector:
                     return res
                 continue
 
-            if hint == "llama-swap" or base_url.endswith(":8080"):
+            if hint == "llama-swap" or (not hint and base_url.endswith(":8080")):
                 res = self._probe_llama_swap(base_url, label)
                 if res is not None:
                     if res.status == "AUTH":
@@ -629,4 +651,8 @@ class LlmCollector:
                     self._latest = snap
             except Exception:
                 pass
-            self._stop_ev.wait(self._poll_interval)
+            with self._lock:
+                wait_s = self._poll_interval
+            self._wake_ev.wait(wait_s)
+            if not self._stop_ev.is_set():
+                self._wake_ev.clear()

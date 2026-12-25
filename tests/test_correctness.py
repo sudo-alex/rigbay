@@ -932,5 +932,628 @@ class TestR1Regressions(unittest.TestCase):
             self.assertEqual(on_disk_after["design"], "romulus")
 
 
+class TestR2Regressions(unittest.TestCase):
+    def test_r2_x11_effects_cardinal_fmt_and_negative_origin_crop(self) -> None:
+        """_get_cardinal_prop rejects actual_fmt != 32; grab_x11_root_region clips negative origins cleanly."""
+        import ctypes
+        from unittest.mock import MagicMock, patch
+        from rigbay import x11_effects
+
+        # 1) _get_cardinal_prop format check
+        for fmt_val, expected in ((8, None), (16, None), (32, 0x12345678)):
+            fake_x11 = MagicMock()
+            fake_x11.XInternAtom.return_value = 42
+            val_buf = (ctypes.c_ulong * 1)(0x12345678)
+
+            def _fake_get_prop(_dpy, _wid, _atom, _off, _len, _del, _req, _at, afmt, nitems, _ba, prop_p, _fv=fmt_val):
+                afmt._obj.value = _fv
+                nitems._obj.value = 1
+                prop_p._obj.value = ctypes.addressof(val_buf)
+                return 0
+
+            fake_x11.XGetWindowProperty.side_effect = _fake_get_prop
+            with patch.dict(x11_effects._ATOM_CACHE, {}, clear=True):
+                res = x11_effects._get_cardinal_prop(fake_x11, 1, 100, b"_TEST_ATOM")
+            self.assertEqual(res, expected)
+            fake_x11.XFree.assert_called_once()
+
+        # 2) grab_x11_root_region clips negative-origin coordinates to root bounds
+        fake_x11 = MagicMock()
+        fake_x11.XDefaultScreen.return_value = 0
+        fake_x11.XRootWindow.return_value = 1
+
+        def _fake_attrs(_dpy, _win, attrs_ptr):
+            attrs_ptr._obj.width = 1920
+            attrs_ptr._obj.height = 1080
+            return 1
+
+        fake_x11.XGetWindowAttributes.side_effect = _fake_attrs
+        fake_x11.XGetImage.return_value = None
+        with (
+            patch.object(x11_effects, "_load_x11", return_value=fake_x11),
+            patch.object(x11_effects, "_get_cached_display", return_value=123),
+        ):
+            self.assertIsNone(x11_effects.grab_x11_root_region(-10, -20, 100, 120))
+            fake_x11.XGetImage.assert_called_once()
+            call_args = fake_x11.XGetImage.call_args[0]
+            self.assertEqual((call_args[2], call_args[3], call_args[4], call_args[5]), (0, 0, 90, 100))
+
+            fake_x11.XGetImage.reset_mock()
+            self.assertIsNone(x11_effects.grab_x11_root_region(-200, -200, 50, 50))
+            fake_x11.XGetImage.assert_not_called()
+
+    def test_r2_dcc_links_64core_and_cache_thread_restart(self) -> None:
+        """Intermediate link checks respect symlinked allowed root; 64-core single-thread games kept; cache thread restarts."""
+        import os
+        from pathlib import Path
+        import tempfile
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from rigbay.collectors.dcc import (
+            ProcessDccCollector,
+            _has_intermediate_link_under_root,
+            discover_dcc_cache_paths,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            real_root = base / "real_root"
+            sub = real_root / "nuke_cache"
+            sub.mkdir(parents=True)
+            sym_root = base / "sym_root"
+            sym_root.symlink_to(real_root)
+
+            # Allowed root reached via symlinked parent must NOT false-positive
+            allowed = [Path(os.path.realpath(real_root))]
+            self.assertFalse(_has_intermediate_link_under_root(sym_root / "nuke_cache", allowed))
+
+            # Intermediate symlink strictly UNDER allowed root MUST be rejected
+            link_sub = real_root / "evil_link"
+            outside = base / "outside"
+            outside.mkdir()
+            link_sub.symlink_to(outside)
+            self.assertTrue(_has_intermediate_link_under_root(link_sub / "leaf", allowed))
+
+            # discover_dcc_cache_paths passes un-resolved path to safe_rm_command (catching link_sub)
+            nested = link_sub / "nuke_sub"
+            nested.mkdir()
+            with (
+                patch.dict(os.environ, {"NUKE_DISK_CACHE": str(nested)}, clear=False),
+                patch("rigbay.collectors.dcc._allowed_cache_roots", return_value=allowed),
+            ):
+                found = discover_dcc_cache_paths()
+                self.assertEqual([f for f in found if f[0] == "NUKE" and str(outside) in f[2]], [])
+
+        # 64-core single-core game (100% raw / 64 = 1.56% normalized) must NOT be dropped
+        class _FakeGameProc:
+            def __init__(self) -> None:
+                self.info = {
+                    "pid": 4242,
+                    "name": "cs2",
+                    "memory_info": SimpleNamespace(rss=10 * 1024 * 1024),
+                    "cpu_percent": 100.0,
+                }
+
+            def cmdline(self) -> list[str]:
+                return ["/home/u/.steam/steamapps/common/Counter-Strike/cs2"]
+
+            def create_time(self) -> float:
+                return 100.0
+
+        pc64 = ProcessDccCollector(poll_interval_s=2.0, scan_caches=False, auto_start=False)
+        pc64._cpu_cores = 64
+        with patch("rigbay.collectors.dcc.psutil.process_iter", return_value=[_FakeGameProc()]):
+            snap = pc64.sample(gpus=[], llm=None, force=True)
+        self.assertEqual(snap.workload_mode, "GAME")
+        self.assertTrue(any(e.pid == 4242 for e in snap.top_cpu))
+
+        # ProcessDccCollector.start() restarts _cache_thread after stop()
+        with patch("rigbay.collectors.dcc.discover_dcc_cache_paths", return_value=[]):
+            pc_re = ProcessDccCollector(poll_interval_s=2.0, scan_caches=True, auto_start=True)
+            try:
+                self.assertIsNotNone(pc_re._cache_thread)
+                assert pc_re._cache_thread is not None
+                self.assertTrue(pc_re._cache_thread.is_alive())
+                pc_re.stop()
+                self.assertFalse(pc_re._cache_thread.is_alive())
+                pc_re.start()
+                self.assertIsNotNone(pc_re._cache_thread)
+                self.assertTrue(pc_re._cache_thread.is_alive())
+            finally:
+                pc_re.stop()
+
+    def test_r2_system_removed_dataclasses_lhm_fahrenheit_backoff_and_non_composite_nvme(self) -> None:
+        """ProcessBrief/WorkloadBadge removed; LHM converts °F and backs off; non-Composite NVMe hwmon exposed."""
+        import os
+        from pathlib import Path
+        import tempfile
+        from unittest.mock import patch
+        from rigbay import collectors
+        from rigbay.collectors.system import (
+            SystemCollector,
+            _HwmonCache,
+            _WinLhmReader,
+            parse_librehardwaremonitor_json,
+        )
+
+        self.assertFalse(hasattr(collectors, "ProcessBrief"))
+        self.assertFalse(hasattr(collectors, "WorkloadBadge"))
+        sc = SystemCollector()
+        self.assertEqual(sc.sample([]).top_processes, [])
+
+        # LHM °F -> °C conversion (140.0 °F == 60.0 °C)
+        lhm_f = {
+            "Children": [
+                {
+                    "Text": "AMD Ryzen",
+                    "ImageURL": "images_icon/cpu.png",
+                    "Children": [
+                        {"Text": "Temperatures", "Children": [{"Text": "Core (Tctl/Tdie)", "Value": "140.0 °F"}]}
+                    ],
+                }
+            ]
+        }
+        temps, _, _ = parse_librehardwaremonitor_json(lhm_f)
+        self.assertEqual(len(temps), 1)
+        self.assertAlmostEqual(temps[0].temp_c, 60.0, places=1)
+
+        # _WinLhmReader transient timeout keeps cache for 2 failures, clears on 3rd, and backs off
+        reader = _WinLhmReader("http://127.0.0.1:1/data.json")
+        reader._cached = (list(temps), [], {})
+        with patch.object(reader._opener, "open", side_effect=OSError("timeout")):
+            wait_vals: list[float] = []
+
+            def _stop_after_three(w):
+                wait_vals.append(w)
+                if len(wait_vals) >= 3:
+                    reader._stop_ev.set()
+
+            with patch.object(reader._wake_ev, "wait", side_effect=_stop_after_three):
+                reader._loop()
+        self.assertEqual(wait_vals, [2.0, 5.0, 15.0])
+        self.assertEqual(reader._cached, ([], [], {}))
+
+        # Non-"Composite" NVMe hwmon temp1_input is still exposed
+        with tempfile.TemporaryDirectory() as td:
+            hw = Path(td) / "hwmon0"
+            dev_dir = Path(td) / "nvme0"
+            dev_dir.mkdir()
+            hw.mkdir()
+            (hw / "name").write_text("nvme\n", encoding="utf-8")
+            os.symlink(dev_dir, hw / "device")
+            (hw / "temp1_input").write_text("47500\n", encoding="utf-8")
+            (hw / "temp1_label").write_text("Sensor 1\n", encoding="utf-8")
+
+            cache = _HwmonCache()
+            with patch("rigbay.collectors.system.glob.glob", side_effect=lambda p: [str(hw)] if "hwmon*" in p else ([str(hw / "temp1_input")] if "temp*_input" in p else [])):
+                t_list, _f, nv = cache.sample()
+            self.assertIn("nvme0", nv)
+            self.assertAlmostEqual(nv["nvme0"], 47.5, places=1)
+            self.assertTrue(any(t.category == "nvme" and t.device_key == "nvme0" for t in t_list))
+
+    def test_r2_llm_models_backoff_llama_server_skip_and_listen_eq(self) -> None:
+        """LlmCollector backs off failed /v1/models, skips llama-swap probes for llama-server, parses --listen=host:port."""
+        from unittest.mock import patch
+        from rigbay.collectors.llm import LlmCollector, _discover_llm_ports_from_proc
+
+        # 1) /v1/models failure backoff
+        col = LlmCollector(auto_start=False)
+        prom_worker = 'vllm:num_requests_running{model_name="default"} 1.0\n'
+        calls: list[str] = []
+
+        def _fake_get(url, timeout=0.35):
+            calls.append(url)
+            return 500, ""
+
+        with patch.object(col, "_http_get", side_effect=_fake_get):
+            col._compute_metrics_from_prom(prom_worker, "127.0.0.1:8000", "http://127.0.0.1:8000")
+            col._compute_metrics_from_prom(prom_worker, "127.0.0.1:8000", "http://127.0.0.1:8000")
+        self.assertEqual(calls.count("http://127.0.0.1:8000/v1/models"), 1)
+
+        # 2) --listen=host:port parsing
+        fake_psutil_proc = type(
+            "_P",
+            (),
+            {"info": {"cmdline": ["/usr/local/bin/llama-server", "--listen=127.0.0.1:8085", "-m", "qwen3-coder.gguf"]}},
+        )()
+        with (
+            patch("rigbay.collectors.llm.Path.exists", return_value=False),
+            patch("psutil.process_iter", return_value=[fake_psutil_proc]),
+        ):
+            ports = _discover_llm_ports_from_proc()
+        self.assertIn((8085, "llama.cpp", "qwen3-coder"), ports)
+
+        # 3) llama-server:8080 skips bogus llama-swap probes
+        col2 = LlmCollector(auto_start=False)
+        col2._last_discovery_ts = 1e12
+        col2._discovered_ports = [(8080, "llama.cpp", "qwen")]
+        probed_urls: list[str] = []
+        llama_prom = "llamacpp:tokens_predicted_total 42.0\nllamacpp:requests_processing 1.0\n"
+
+        def _fake_probe_get(url, timeout=0.35):
+            probed_urls.append(url)
+            if url == "http://127.0.0.1:8080/metrics":
+                return 200, llama_prom
+            return 404, ""
+
+        with patch.object(col2, "_http_get", side_effect=_fake_probe_get):
+            m = col2.probe_once()
+        self.assertTrue(m.active)
+        self.assertEqual(m.engine, "llama.cpp")
+        self.assertNotIn("http://127.0.0.1:8080/upstream/worker/metrics", probed_urls)
+        self.assertNotIn("http://127.0.0.1:8080/running", probed_urls)
+
+    def test_r2_gpu_nvml_partial_init_shutdown_and_amd_power1_input(self) -> None:
+        """NVML partial init calls nvmlShutdown(); AMD power1_average=='0' falls back to power1_input."""
+        from pathlib import Path
+        import tempfile
+        from unittest.mock import MagicMock, patch
+        from rigbay.collectors.gpu import GpuCollector
+
+        fake_lib = MagicMock()
+        fake_lib.nvmlInit_v2.return_value = 0
+        fake_lib.nvmlDeviceGetCount_v2.return_value = 999  # fail after init
+
+        with (
+            patch("rigbay.collectors.gpu.sys.platform", "linux"),
+            patch("rigbay.collectors.gpu.ctypes.CDLL", return_value=fake_lib),
+            patch("rigbay.collectors.gpu.shutil.which", return_value=None),
+        ):
+            gc = GpuCollector()
+            gc.close()
+        self.assertGreaterEqual(fake_lib.nvmlShutdown.call_count, 1)
+
+        with tempfile.TemporaryDirectory() as td:
+            card = Path(td) / "card0"
+            dev = card / "device"
+            hw = dev / "hwmon" / "hwmon0"
+            hw.mkdir(parents=True)
+            (dev / "vendor").write_text("0x1002\n", encoding="utf-8")
+            (dev / "mem_info_vram_total").write_text(str(8 * 1024**3), encoding="utf-8")
+            (dev / "mem_info_vram_used").write_text(str(1 * 1024**3), encoding="utf-8")
+            (hw / "power1_average").write_text("0\n", encoding="utf-8")
+            (hw / "power1_input").write_text("42500000\n", encoding="utf-8")
+
+            gpus = GpuCollector._sample_amd_sysfs(card_dirs=[str(card)])
+        self.assertEqual(len(gpus), 1)
+        self.assertAlmostEqual(gpus[0].power_w or 0.0, 42.5, places=1)
+
+    def test_r2_network_ipv6_and_fresh_boot_service_discovery(self) -> None:
+        """Real IPv6 decoding and fresh-boot (< 4s monotonic) service discovery both work."""
+        from unittest.mock import patch
+        from rigbay.collectors.network import NetworkCollector, parse_proc_net_tcp
+
+        v6 = (
+            "  sl  local_address                         remote_address                        st\n"
+            "   0: 00000000000000000000000001000000:1F90 00000000000000000000000000000000:0000 0A\n"
+            "   1: 000080FE000000000000000001000000:1F91 00000000000000000000000000000000:0000 0A\n"
+            "   2: FE800000000000000000000001000000:1F92 00000000000000000000000000000000:0000 0A\n"
+        )
+        by_port = dict(parse_proc_net_tcp(v6, ipv6=True))
+        self.assertEqual(by_port[8080], "::1")
+        self.assertEqual(by_port[8081], "fe80::1")
+        self.assertEqual(by_port[8082], "0:80fe::1")
+
+        # Fresh boot monotonic < 4.0s must not skip initial service discovery
+        with (
+            patch("rigbay.collectors.network.time.monotonic", return_value=1.2),
+            patch("rigbay.collectors.network.sys.platform", "linux"),
+            patch("rigbay.collectors.network.parse_proc_net_tcp", return_value=[(8000, "127.0.0.1")]),
+        ):
+            nc = NetworkCollector()
+            svcs = nc._sample_services()
+        self.assertTrue(any(s.port == 8000 for s in svcs))
+
+    def test_r2_packages_zero_bytes_scoop_junction_and_cancellable_reap(self) -> None:
+        """_parse_human_size_kb('0 B')==0; Scoop detects reparse junctions; _run_cmd_cancellable reaps on cancel."""
+        from pathlib import Path
+        import subprocess
+        import tempfile
+        import threading
+        from unittest.mock import MagicMock, patch
+        from rigbay.collectors.packages import PackageCollector, _parse_human_size_kb, _run_cmd_cancellable
+
+        self.assertEqual(_parse_human_size_kb("0 B"), 0)
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            cur = home / "scoop" / "apps" / "ripgrep" / "current"
+            cur.parent.mkdir(parents=True)
+            cur.mkdir()
+            with (
+                patch("rigbay.collectors.packages.Path.home", return_value=home),
+                patch.object(Path, "is_symlink", return_value=False),
+                patch("rigbay.collectors.packages._is_link_or_reparse", return_value=True),
+                patch("rigbay.collectors.packages.os.path.realpath", return_value=str(cur.parent / "14.1.0")),
+            ):
+                entries = PackageCollector._collect_scoop()
+            self.assertEqual(len(entries), 1)
+            self.assertEqual(entries[0].name, "ripgrep")
+            self.assertEqual(entries[0].version, "14.1.0")
+
+        fake_proc = MagicMock()
+        fake_proc.poll.side_effect = [None, None, 0]
+        fake_proc.communicate.side_effect = subprocess.TimeoutExpired(cmd="slow", timeout=0.08)
+        fake_proc.wait.return_value = 0
+        fake_proc.stdout = MagicMock()
+        cancel = threading.Event()
+        with patch("rigbay.collectors.packages.subprocess.Popen", return_value=fake_proc):
+            def _cancel_communicate(timeout=0.08):
+                cancel.set()
+                raise subprocess.TimeoutExpired(cmd="slow", timeout=timeout)
+
+            fake_proc.communicate.side_effect = _cancel_communicate
+            rc, out = _run_cmd_cancellable(["slow"], timeout=2.0, cancel=cancel)
+        self.assertEqual((rc, out), (-1, ""))
+        fake_proc.terminate.assert_called()
+        fake_proc.wait.assert_called()
+
+    def test_r2_storage_mounts_bg_dir_size_root_multi_reclaim_and_bpo_kernel(self) -> None:
+        """StorageCollector closes cleanly; _dir_size_fast scans SKIP_ROOT_DIRS root; multi-path reclaim covers all; ~bpo sorts older."""
+        from pathlib import Path
+        import tempfile
+        import threading
+        from unittest.mock import patch
+        from rigbay.collectors.storage import (
+            DiskUsageScanner,
+            StorageCollector,
+            _dir_size_fast,
+            detect_old_kernels_from_dpkg_status,
+        )
+
+        sc = StorageCollector()
+        try:
+            sc.wait_initial(0.6)
+            snap = sc.sample()
+            self.assertIsInstance(snap.mounts, list)
+        finally:
+            sc.close()
+        self.assertIsNone(sc._mount_thread)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "blob.bin").write_bytes(b"a" * 8192)
+            with patch("rigbay.collectors.storage.SKIP_ROOT_DIRS", {str(root)}):
+                sz, _ = _dir_size_fast(str(root), threading.Event())
+            self.assertGreaterEqual(sz, 8192)
+
+        with tempfile.TemporaryDirectory(dir="/tmp") as td1, tempfile.TemporaryDirectory(dir="/tmp") as td2, tempfile.TemporaryDirectory() as td_home:
+            p1, p2 = Path(td1), Path(td2)
+            (p1 / "a.bin").write_bytes(b"x" * (1024 * 1024 + 64))
+            (p2 / "b.bin").write_bytes(b"y" * (1024 * 1024 + 64))
+            with (
+                patch("rigbay.collectors.storage.sys.platform", "linux"),
+                patch("rigbay.collectors.storage.Path.home", return_value=Path(td_home)),
+                patch(
+                    "rigbay.collectors.dcc.safe_glob_dirs",
+                    side_effect=lambda r, pat: [str(p1), str(p2)] if (r == "/tmp" and pat == "nuke*") else [],
+                ),
+            ):
+                items = DiskUsageScanner.scan_reclaimable(threading.Event())
+            nuke_item = next((it for it in items if it.label == "Nuke Disk Cache"), None)
+            self.assertIsNotNone(nuke_item)
+            assert nuke_item is not None
+            self.assertIn(str(p1), nuke_item.command)
+            self.assertIn(str(p2), nuke_item.command)
+
+        bpo_dpkg = (
+            "Package: linux-image-6.12.10~bpo12+1-amd64\nStatus: install ok installed\nInstalled-Size: 20000\n\n"
+            "Package: linux-image-6.12.10-amd64\nStatus: install ok installed\nInstalled-Size: 20000\n\n"
+        )
+        old_vers, _ = detect_old_kernels_from_dpkg_status(bpo_dpkg, "6.12.10-amd64")
+        self.assertEqual(old_vers, ["6.12.10~bpo12+1-amd64"])
+
+    def test_r2_hardware_theme_and_platform_os(self) -> None:
+        """nvme_count detects model name; Apple Silicon enables LLM preset; multi-battery aggregates; contrast & open_url guards."""
+        from pathlib import Path
+        import tempfile
+        from unittest.mock import MagicMock, patch
+        from rigbay.collectors.gpu import GpuMetrics
+        from rigbay.collectors.storage import DiskIoMetrics, StorageSnapshot
+        from rigbay.collectors.system import CpuMetrics, MemoryMetrics, SystemSnapshot
+        from rigbay.hardware import probe_hardware, read_linux_battery_summary
+        from rigbay.platform_os import open_url
+        from rigbay.theme import build_stylesheet, get_design, get_theme
+
+        # nvme_count on model + Apple Silicon unified-memory LLM preset
+        fake_gc = MagicMock()
+        fake_gc.sample.return_value = [GpuMetrics(index=0, name="Apple M3 Pro", short_name="M3 Pro", vram_total_mib=8192.0)]
+        fake_sc = MagicMock()
+        fake_sc.sample.return_value = SystemSnapshot(
+            hostname="macbook",
+            kernel="macOS 15",
+            uptime_s=100.0,
+            cpu=CpuMetrics("Apple M3 Pro", 10.0, [10.0], 3.5, 4.0, None, None, 0.5, 0.4, 0.3, 12, 12),
+            memory=MemoryMetrics(32.0, 12.0, 20.0, 10.0, 8.0, 1.0, 0.0, 0.0, 0.0),
+        )
+        fake_stc = MagicMock()
+        fake_stc.sample.return_value = StorageSnapshot(
+            disks=[DiskIoMetrics(device="PhysicalDrive0", model="WD_BLACK SN850X NVMe", size_gib=1000.0)]
+        )
+        fake_nc = MagicMock()
+        fake_nc.sample.return_value = MagicMock(interfaces=[], services=[])
+        with (
+            patch("rigbay.hardware.IS_MACOS", True),
+            patch("rigbay.hardware.IS_LINUX", False),
+            patch("rigbay.hardware._detect_battery", return_value=True),
+        ):
+            prof = probe_hardware(gpu_col=fake_gc, sys_col=fake_sc, sto_col=fake_stc, net_col=fake_nc)
+        self.assertEqual(prof.nvme_count, 1)
+        self.assertIn("LLM", prof.preset_views)
+
+        # Multi-battery aggregation
+        with tempfile.TemporaryDirectory() as td:
+            b0 = Path(td) / "BAT0"
+            b1 = Path(td) / "BAT1"
+            b0.mkdir()
+            b1.mkdir()
+            (b0 / "capacity").write_text("80\n", encoding="utf-8")
+            (b0 / "energy_full").write_text("60000000\n", encoding="utf-8")
+            (b0 / "status").write_text("Discharging\n", encoding="utf-8")
+            (b1 / "capacity").write_text("40\n", encoding="utf-8")
+            (b1 / "energy_full").write_text("20000000\n", encoding="utf-8")
+            (b1 / "status").write_text("Charging\n", encoding="utf-8")
+            res = read_linux_battery_summary(str(Path(td) / "BAT*"))
+        self.assertIsNotNone(res)
+        assert res is not None
+        self.assertAlmostEqual(res[1], 70.0, places=1)
+        self.assertEqual(res[2], "CHARGING")
+
+        # Dark vs bright --accent luminance contrast
+        qss_dark = build_stylesheet(get_theme("romulus-crt", accent_override="#112233"), get_design("romulus"))
+        qss_light = build_stylesheet(get_theme("romulus-crt", accent_override="#52ffa8"), get_design("romulus"))
+        self.assertIn("color: #f5f7fa;", qss_dark)
+        self.assertIn("color: #050806;", qss_light)
+
+        # open_url rejects missing hostname, whitespace, and control chars
+        self.assertFalse(open_url("http:///etc/passwd"))
+        self.assertFalse(open_url("http://127.0.0.1 /foo"))
+        self.assertFalse(open_url("http://127.0.0.1/\x07"))
+
+    def test_r2_ui_repaint_gating_lifecycle_profile_opacity_mode_and_clamping(self) -> None:
+        """Idle repaint gating, quit_app geometry guard, auto_fit height preservation, profile opacity_mode, pipboy_ticks, bounds checks, and clamping."""
+        from pathlib import Path
+        import tempfile
+        from unittest.mock import patch
+        from PyQt6.QtCore import QPointF, Qt
+        from PyQt6.QtGui import QMouseEvent
+        from PyQt6.QtWidgets import QApplication, QWidget
+        from rigbay.collectors.storage import DirEntryUsage, ReclaimItem
+        from rigbay.theme import DESIGNS, get_theme
+        from rigbay.ui.dock_bar import EdgeDockBar
+        from rigbay.ui.modules import _MountRow, _ReclaimRow, _UsageRow
+        from rigbay.ui.widgets import CommandPaletteOverlay, PhosphorScope, SegmentedMemBar, TerminalCursor
+
+        app = QApplication.instance() or QApplication([])
+        pal = get_theme("romulus-crt")
+
+        # 1) Idle repaint gating
+        cur = TerminalCursor(pal)
+        self.assertFalse(cur.step_animation(0.03, 0.0))  # stays 1.0 -> no repaint
+        self.assertTrue(cur.step_animation(0.03, 1.0))   # dims to 0.12 -> repaints
+        self.assertFalse(cur.step_animation(0.001, 1.001))  # stays 0.12 -> no repaint
+        cur.deleteLater()
+
+        scope = PhosphorScope(pal)
+        scope.push(50.0)
+        for _ in range(10):
+            scope.step_animation(0.5, 0.1)
+        self.assertFalse(scope.step_animation(0.03, 0.2))
+        scope.set_hover_index(0)
+        self.assertTrue(scope.step_animation(0.03, 0.3))
+        scope.deleteLater()
+
+        bar = EdgeDockBar(pal, DESIGNS["eink"], Qt.WindowType.FramelessWindowHint)
+        prev_beam = bar._beam_pos
+        bar.step_animation(0.05, 1.0)
+        self.assertEqual(bar._beam_pos, prev_beam)
+        bar.deleteLater()
+
+        # 2) SegmentedMemBar pipboy_ticks paints cleanly
+        mbar = SegmentedMemBar(pal, height=10, bar_style="pipboy_ticks")
+        mbar.resize(240, 12)
+        mbar.set_values(55.0, 20.0, animate=False)
+        self.assertFalse(mbar.grab().isNull())
+        mbar.deleteLater()
+
+        # 3) Click-drag-out bounds check on rows
+        out_pt = QPointF(999.0, 999.0)
+        rel_ev = QMouseEvent(
+            QMouseEvent.Type.MouseButtonRelease,
+            out_pt,
+            out_pt,
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        press_ev = QMouseEvent(
+            QMouseEvent.Type.MouseButtonPress,
+            QPointF(2.0, 2.0),
+            QPointF(2.0, 2.0),
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        mrow = _MountRow(pal)
+        mrow.resize(200, 30)
+        m_hits: list[str] = []
+        mrow.clicked.connect(m_hits.append)
+        mrow.mousePressEvent(press_ev)
+        mrow.mouseReleaseEvent(rel_ev)
+        self.assertEqual(m_hits, [])
+        mrow.deleteLater()
+
+        urow = _UsageRow(DirEntryUsage("d", "/tmp/d", 1024, True), 1024, 1024, pal)
+        urow.resize(200, 24)
+        u_hits: list[str] = []
+        urow.drill_requested.connect(u_hits.append)
+        urow.mousePressEvent(press_ev)
+        urow.mouseReleaseEvent(rel_ev)
+        self.assertEqual(u_hits, [])
+        urow.deleteLater()
+
+        rrow = _ReclaimRow(ReclaimItem("c", "CACHE", 1024, "d", "echo hi"), 1024, pal)
+        rrow.resize(200, 24)
+        r_hits: list[str] = []
+        rrow.command_copied.connect(r_hits.append)
+        rrow.mousePressEvent(press_ev)
+        rrow.mouseReleaseEvent(rel_ev)
+        self.assertEqual(r_hits, [])
+        rrow.deleteLater()
+
+        # 4) CommandPaletteOverlay clamps cleanly on short parent window
+        short_host = QWidget()
+        short_host.resize(400, 180)
+        ov = CommandPaletteOverlay(pal, short_host)
+        ov.set_commands([("design:romulus", "Romulus", "romulus")])
+        ov.open_palette()
+        self.assertLessEqual(ov.y() + ov.height(), short_host.height() - 6)
+        short_host.deleteLater()
+
+        # 5) quit_app skips minimized/never-shown coords, auto_fit preserves cfg.height, save_custom_profile preserves opacity_mode
+        with tempfile.TemporaryDirectory() as td:
+            cfg_p = Path(td) / "cfg.json"
+            cfg = RigbayConfig(
+                show_tray=False,
+                kwin_blur=False,
+                boot_animation=False,
+                x=111,
+                y=222,
+                height=777,
+                auto_fit=True,
+                opacity_mode="window",
+                opacity=0.66,
+            )
+            win = RigbayWindow(cfg)
+            try:
+                # auto_fit height change does NOT overwrite cfg.height
+                win._in_auto_fit = True
+                win.resize(win.width(), 420)
+                win._in_auto_fit = False
+                self.assertEqual(win._cfg.height, 777)
+
+                # save_custom_profile persists opacity_mode
+                win.save_custom_profile("OPS")
+                self.assertEqual(win._cfg.profiles["OPS"]["opacity_mode"], "window")
+                cfg.save(cfg_p)
+                loaded = RigbayConfig.load(cfg_p)
+                self.assertEqual(loaded.profiles["OPS"]["opacity_mode"], "window")
+
+                # quit_app() on never-shown window must NOT overwrite (111, 222)
+                win._was_ever_shown = False
+                win.move(900, 900)
+                with (
+                    patch.object(win._cfg, "save") as save_mock,
+                    patch.object(app, "quit"),
+                ):
+                    win.quit_app()
+                self.assertEqual((win._cfg.x, win._cfg.y), (111, 222))
+                save_mock.assert_called_once()
+            finally:
+                win._quitting = True
+                win.close()
+                app.processEvents()
+
+
 if __name__ == "__main__":
     unittest.main()

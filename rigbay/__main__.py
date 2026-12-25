@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import argparse
+import logging
 import os
 from pathlib import Path
+import shutil
 import signal
 import stat
 import sys
 import tempfile
+import time
 from typing import Any
 
 from . import __version__
@@ -16,6 +19,8 @@ from .config import RigbayConfig, config_dir
 from .desktop import bundled_icon_path, install_desktop_integration, uninstall_desktop_integration
 from .platform_os import IS_WINDOWS, current_user_tag
 from .theme import DESIGN_ORDER, PALETTE_ORDER, THEME_ALIASES
+
+logger = logging.getLogger(__name__)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -247,6 +252,75 @@ def _apply_post_profile_overrides(win: Any, cfg: RigbayConfig, args: argparse.Na
         win.set_dock_mode(True, persist=False)
 
 
+def _ensure_runtime_deps() -> bool:
+    """Verify required runtime dependencies with OS-specific install hints."""
+    try:
+        import PyQt6  # noqa: F401
+        import psutil  # noqa: F401
+        return True
+    except ImportError as exc:
+        print(f"Rigbay requires Python 3.10+, PyQt6, and psutil ({exc}).", file=sys.stderr)
+        if shutil.which("apt"):
+            print("  Ubuntu / Debian:  sudo apt install python3-pyqt6 python3-psutil", file=sys.stderr)
+        elif shutil.which("dnf"):
+            print("  Fedora:           sudo dnf install python3-pyqt6 python3-psutil", file=sys.stderr)
+        elif shutil.which("pacman"):
+            print("  Arch / CachyOS:   sudo pacman -S python-pyqt6 python-psutil", file=sys.stderr)
+        print("  Or via pip:       pip install PyQt6 psutil", file=sys.stderr)
+        return False
+
+
+def _probe_and_raise_existing(sock_name: str, timeout_ms: int = 150) -> bool:
+    from PyQt6.QtNetwork import QLocalSocket
+
+    probe = QLocalSocket()
+    probe.connectToServer(sock_name)
+    if probe.waitForConnected(timeout_ms):
+        probe.write(b"SHOW\n")
+        probe.flush()
+        probe.waitForBytesWritten(timeout_ms)
+        probe.disconnectFromServer()
+        return True
+    probe.abort()
+    return False
+
+
+def _acquire_single_instance_server(app: Any, sock_name: str) -> tuple[Any | None, bool]:
+    """Acquire QLockFile + QLocalServer without removeServer TOCTOU. Returns (server, exit_now)."""
+    from PyQt6.QtCore import QLockFile
+    from PyQt6.QtNetwork import QLocalServer
+
+    if IS_WINDOWS or not os.path.isabs(sock_name):
+        lock_dir = config_dir()
+        _ensure_private_subdir(lock_dir)
+        lock_path = str(lock_dir / f"{sock_name}.lock")
+    else:
+        lock_path = f"{sock_name}.lock"
+
+    ipc_lock = QLockFile(lock_path)
+    ipc_lock.setStaleLockTime(0)
+
+    if ipc_lock.tryLock(250):
+        if _probe_and_raise_existing(sock_name, timeout_ms=80):
+            ipc_lock.unlock()
+            return None, True
+        QLocalServer.removeServer(sock_name)
+        ipc_server = QLocalServer(app)
+        ipc_server.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
+        if ipc_server.listen(sock_name):
+            app._rigbay_ipc_lock = ipc_lock  # type: ignore[attr-defined]
+            app.aboutToQuit.connect(ipc_lock.unlock)
+            return ipc_server, False
+        ipc_lock.unlock()
+        return None, False
+
+    for _ in range(5):
+        if _probe_and_raise_existing(sock_name, timeout_ms=150):
+            return None, True
+        time.sleep(0.05)
+    return None, False
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     if args.uninstall_desktop:
@@ -262,6 +336,9 @@ def main(argv: list[str] | None = None) -> int:
         for p in written:
             print(f"Installed {p}")
         return 0
+
+    if not _ensure_runtime_deps():
+        return 1
 
     from PyQt6.QtGui import QIcon, QSurfaceFormat
     from PyQt6.QtWidgets import QApplication
@@ -289,25 +366,13 @@ def main(argv: list[str] | None = None) -> int:
     is_offscreen = os.environ.get("QT_QPA_PLATFORM", "").lower() in ("offscreen", "minimal")
     if not args.snapshot and not args.new_instance and not is_offscreen:
         try:
-            from PyQt6.QtNetwork import QLocalServer, QLocalSocket
-
             sock_name = _resolve_ipc_server_name()
             if sock_name:
-                probe = QLocalSocket()
-                probe.connectToServer(sock_name)
-                if probe.waitForConnected(150):
-                    probe.write(b"SHOW\n")
-                    probe.flush()
-                    probe.waitForBytesWritten(150)
-                    probe.disconnectFromServer()
+                ipc_server, should_exit = _acquire_single_instance_server(app, sock_name)
+                if should_exit:
                     return 0
-                probe.abort()
-                QLocalServer.removeServer(sock_name)
-                ipc_server = QLocalServer(app)
-                ipc_server.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
-                if not ipc_server.listen(sock_name):
-                    ipc_server = None
-        except Exception:
+        except (OSError, RuntimeError) as exc:
+            logger.debug("IPC single-instance setup skipped: %s", exc)
             ipc_server = None
 
     icon_candidates = [
@@ -335,13 +400,16 @@ def main(argv: list[str] | None = None) -> int:
 
     if ipc_server is not None:
         def _on_ipc_conn() -> None:
-            conn = ipc_server.nextPendingConnection()
-            if conn is not None:
+            while ipc_server.hasPendingConnections():
+                conn = ipc_server.nextPendingConnection()
+                if conn is None:
+                    break
                 if conn.waitForReadyRead(50):
                     conn.read(64)
                 conn.close()
                 conn.deleteLater()
             active_w = win.dock_bar if cfg.dock_mode else win
+            active_w.showNormal()
             active_w.show()
             active_w.raise_()
             active_w.activateWindow()

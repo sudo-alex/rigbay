@@ -6,11 +6,16 @@ Zero external Python dependencies; safely no-ops on Wayland or offscreen platfor
 
 from __future__ import annotations
 
+import atexit
 import ctypes
 from dataclasses import dataclass
+import logging
 import os
+import threading
 
 from PyQt6.QtGui import QImage
+
+logger = logging.getLogger(__name__)
 
 
 def active_qt_platform() -> str:
@@ -47,14 +52,127 @@ def _x11_active() -> bool:
     return bool(os.environ.get("DISPLAY"))
 
 
+_X11_LOCK = threading.RLock()
+_X11_LIB: ctypes.CDLL | None = None
+_X11_DPY: int = 0
+_X11_DPY_DISPLAY: str = ""
+_ATOM_CACHE: dict[bytes, int] = {}
+
+_X_ERROR_HANDLER_TYPE = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+
+
+@_X_ERROR_HANDLER_TYPE
+def _x11_nonfatal_error_handler(_dpy: int | None, _err: int | None) -> int:
+    """Ignore BadWindow/BadDrawable races so Xlib never aborts the process."""
+    return 0
+
+
+def _configure_x11_signatures(x11: ctypes.CDLL) -> None:
+    x11.XSetErrorHandler.argtypes = [ctypes.c_void_p]
+    x11.XSetErrorHandler.restype = ctypes.c_void_p
+    x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+    x11.XOpenDisplay.restype = ctypes.c_void_p
+    x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+    x11.XCloseDisplay.restype = ctypes.c_int
+    x11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+    x11.XInternAtom.restype = ctypes.c_ulong
+    x11.XDefaultScreen.argtypes = [ctypes.c_void_p]
+    x11.XDefaultScreen.restype = ctypes.c_int
+    x11.XRootWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    x11.XRootWindow.restype = ctypes.c_ulong
+    x11.XGetSelectionOwner.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+    x11.XGetSelectionOwner.restype = ctypes.c_ulong
+    x11.XChangeProperty.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_int,
+    ]
+    x11.XChangeProperty.restype = ctypes.c_int
+    x11.XDeleteProperty.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong]
+    x11.XDeleteProperty.restype = ctypes.c_int
+    x11.XFlush.argtypes = [ctypes.c_void_p]
+    x11.XFlush.restype = ctypes.c_int
+    x11.XGetWindowProperty.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+        ctypes.c_long,
+        ctypes.c_long,
+        ctypes.c_int,
+        ctypes.c_ulong,
+        ctypes.POINTER(ctypes.c_ulong),
+        ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_ulong),
+        ctypes.POINTER(ctypes.c_ulong),
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    x11.XGetWindowProperty.restype = ctypes.c_int
+    x11.XFree.argtypes = [ctypes.c_void_p]
+    x11.XFree.restype = ctypes.c_int
+    x11.XGetWindowAttributes.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(_XWindowAttributes)]
+    x11.XGetWindowAttributes.restype = ctypes.c_int
+    x11.XTranslateCoordinates.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_ulong),
+    ]
+    x11.XTranslateCoordinates.restype = ctypes.c_int
+    x11.XGetImage.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_ulong,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_uint,
+        ctypes.c_uint,
+        ctypes.c_ulong,
+        ctypes.c_int,
+    ]
+    x11.XGetImage.restype = ctypes.POINTER(_XImage)
+    x11.XDestroyImage.argtypes = [ctypes.POINTER(_XImage)]
+    x11.XDestroyImage.restype = ctypes.c_int
+
+
 def _load_x11() -> ctypes.CDLL | None:
     if not _x11_active():
         return None
-    try:
-        lib = ctypes.CDLL("libX11.so.6")
-    except OSError:
-        return None
-    return lib
+    global _X11_LIB
+    with _X11_LOCK:
+        if _X11_LIB is not None:
+            return _X11_LIB
+        try:
+            lib = ctypes.CDLL("libX11.so.6")
+        except OSError:
+            return None
+        _configure_x11_signatures(lib)
+        lib.XSetErrorHandler(_x11_nonfatal_error_handler)
+        _X11_LIB = lib
+        return lib
+
+
+def _close_cached_display() -> None:
+    global _X11_DPY, _X11_DPY_DISPLAY
+    with _X11_LOCK:
+        if _X11_DPY and _X11_LIB is not None:
+            try:
+                _X11_LIB.XCloseDisplay(ctypes.c_void_p(_X11_DPY))
+            except (OSError, ctypes.ArgumentError) as exc:
+                logger.debug("XCloseDisplay failed during cleanup: %s", exc)
+        _X11_DPY = 0
+        _X11_DPY_DISPLAY = ""
+        _ATOM_CACHE.clear()
+
+
+atexit.register(_close_cached_display)
 
 
 class _XWindowAttributes(ctypes.Structure):
@@ -117,17 +235,28 @@ class X11DiagInfo:
     note: str = ""
 
 
-def _open_display(x11: ctypes.CDLL) -> int:
-    x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
-    x11.XOpenDisplay.restype = ctypes.c_void_p
-    x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
-    return int(x11.XOpenDisplay(None) or 0)
+def _get_cached_display(x11: ctypes.CDLL) -> int:
+    """Return cached X11 Display pointer (caller must hold _X11_LOCK)."""
+    global _X11_DPY, _X11_DPY_DISPLAY
+    cur_disp = os.environ.get("DISPLAY", "")
+    if _X11_DPY and cur_disp != _X11_DPY_DISPLAY:
+        _close_cached_display()
+    if not _X11_DPY:
+        _X11_DPY = int(x11.XOpenDisplay(None) or 0)
+        _X11_DPY_DISPLAY = cur_disp
+        _ATOM_CACHE.clear()
+    return _X11_DPY
 
 
 def _intern(x11: ctypes.CDLL, dpy: int, name: bytes) -> int:
-    x11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
-    x11.XInternAtom.restype = ctypes.c_ulong
-    return int(x11.XInternAtom(ctypes.c_void_p(dpy), name, 0))
+    with _X11_LOCK:
+        cached = _ATOM_CACHE.get(name)
+        if cached:
+            return cached
+        atom = int(x11.XInternAtom(ctypes.c_void_p(dpy), name, 0))
+        if atom:
+            _ATOM_CACHE[name] = atom
+        return atom
 
 
 def is_compositor_active() -> tuple[bool, int]:
@@ -135,23 +264,19 @@ def is_compositor_active() -> tuple[bool, int]:
     x11 = _load_x11()
     if x11 is None:
         return False, 0
-    dpy = _open_display(x11)
-    if not dpy:
-        return False, 0
-    try:
-        x11.XDefaultScreen.argtypes = [ctypes.c_void_p]
-        x11.XDefaultScreen.restype = ctypes.c_int
-        x11.XGetSelectionOwner.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
-        x11.XGetSelectionOwner.restype = ctypes.c_ulong
-
-        scr = x11.XDefaultScreen(ctypes.c_void_p(dpy))
-        atom = _intern(x11, dpy, f"_NET_WM_CM_S{scr}".encode("ascii"))
-        owner = int(x11.XGetSelectionOwner(ctypes.c_void_p(dpy), ctypes.c_ulong(atom)))
-        return (owner != 0), owner
-    except Exception:
-        return False, 0
-    finally:
-        x11.XCloseDisplay(ctypes.c_void_p(dpy))
+    with _X11_LOCK:
+        dpy = _get_cached_display(x11)
+        if not dpy:
+            return False, 0
+        try:
+            scr = x11.XDefaultScreen(ctypes.c_void_p(dpy))
+            atom = _intern(x11, dpy, f"_NET_WM_CM_S{scr}".encode("ascii"))
+            owner = int(x11.XGetSelectionOwner(ctypes.c_void_p(dpy), ctypes.c_ulong(atom)))
+            return (owner != 0), owner
+        except (OSError, ctypes.ArgumentError, ValueError) as exc:
+            logger.debug("is_compositor_active failed: %s", exc)
+            _close_cached_display()
+            return False, 0
 
 
 def set_x11_window_opacity(win_id: int, opacity: float) -> bool:
@@ -161,46 +286,34 @@ def set_x11_window_opacity(win_id: int, opacity: float) -> bool:
     x11 = _load_x11()
     if x11 is None:
         return False
-    dpy = _open_display(x11)
-    if not dpy:
-        return False
-    try:
-        x11.XChangeProperty.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_ulong,
-            ctypes.c_ulong,
-            ctypes.c_ulong,
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.c_void_p,
-            ctypes.c_int,
-        ]
-        x11.XDeleteProperty.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong]
-        x11.XFlush.argtypes = [ctypes.c_void_p]
-
-        atom_op = _intern(x11, dpy, b"_NET_WM_WINDOW_OPACITY")
-        atom_card = _intern(x11, dpy, b"CARDINAL")
-        op = max(0.05, min(1.0, float(opacity)))
-        if op >= 0.995:
-            x11.XDeleteProperty(ctypes.c_void_p(dpy), ctypes.c_ulong(win_id), ctypes.c_ulong(atom_op))
-        else:
-            val = ctypes.c_ulong(int(round(op * 0xFFFFFFFF)))
-            x11.XChangeProperty(
-                ctypes.c_void_p(dpy),
-                ctypes.c_ulong(win_id),
-                ctypes.c_ulong(atom_op),
-                ctypes.c_ulong(atom_card),
-                32,
-                0,  # PropModeReplace
-                ctypes.byref(val),
-                1,
-            )
-        x11.XFlush(ctypes.c_void_p(dpy))
-        return True
-    except Exception:
-        return False
-    finally:
-        x11.XCloseDisplay(ctypes.c_void_p(dpy))
+    with _X11_LOCK:
+        dpy = _get_cached_display(x11)
+        if not dpy:
+            return False
+        try:
+            atom_op = _intern(x11, dpy, b"_NET_WM_WINDOW_OPACITY")
+            atom_card = _intern(x11, dpy, b"CARDINAL")
+            op = max(0.05, min(1.0, float(opacity)))
+            if op >= 0.995:
+                x11.XDeleteProperty(ctypes.c_void_p(dpy), ctypes.c_ulong(win_id), ctypes.c_ulong(atom_op))
+            else:
+                val = ctypes.c_ulong(int(round(op * 0xFFFFFFFF)))
+                x11.XChangeProperty(
+                    ctypes.c_void_p(dpy),
+                    ctypes.c_ulong(win_id),
+                    ctypes.c_ulong(atom_op),
+                    ctypes.c_ulong(atom_card),
+                    32,
+                    0,  # PropModeReplace
+                    ctypes.byref(val),
+                    1,
+                )
+            x11.XFlush(ctypes.c_void_p(dpy))
+            return True
+        except (OSError, ctypes.ArgumentError, ValueError) as exc:
+            logger.debug("set_x11_window_opacity failed: %s", exc)
+            _close_cached_display()
+            return False
 
 
 def set_kwin_blur(win_id: int, enabled: bool, width: int = 0, height: int = 0) -> bool:
@@ -210,77 +323,49 @@ def set_kwin_blur(win_id: int, enabled: bool, width: int = 0, height: int = 0) -
     x11 = _load_x11()
     if x11 is None:
         return False
-    dpy = _open_display(x11)
-    if not dpy:
-        return False
-    try:
-        x11.XChangeProperty.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_ulong,
-            ctypes.c_ulong,
-            ctypes.c_ulong,
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.c_void_p,
-            ctypes.c_int,
-        ]
-        x11.XDeleteProperty.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong]
-        x11.XFlush.argtypes = [ctypes.c_void_p]
-
-        atom_blur = _intern(x11, dpy, b"_KDE_NET_WM_BLUR_BEHIND_REGION")
-        atom_card = _intern(x11, dpy, b"CARDINAL")
-        if enabled:
-            if width > 8 and height > 8:
-                region = (ctypes.c_ulong * 4)(2, 2, width - 4, height - 4)
-                x11.XChangeProperty(
-                    ctypes.c_void_p(dpy),
-                    ctypes.c_ulong(win_id),
-                    ctypes.c_ulong(atom_blur),
-                    ctypes.c_ulong(atom_card),
-                    32,
-                    0,
-                    ctypes.byref(region),
-                    4,
-                )
+    with _X11_LOCK:
+        dpy = _get_cached_display(x11)
+        if not dpy:
+            return False
+        try:
+            atom_blur = _intern(x11, dpy, b"_KDE_NET_WM_BLUR_BEHIND_REGION")
+            atom_card = _intern(x11, dpy, b"CARDINAL")
+            if enabled:
+                if width > 8 and height > 8:
+                    region = (ctypes.c_ulong * 4)(2, 2, width - 4, height - 4)
+                    x11.XChangeProperty(
+                        ctypes.c_void_p(dpy),
+                        ctypes.c_ulong(win_id),
+                        ctypes.c_ulong(atom_blur),
+                        ctypes.c_ulong(atom_card),
+                        32,
+                        0,
+                        ctypes.byref(region),
+                        4,
+                    )
+                else:
+                    empty = (ctypes.c_ulong * 1)(0)
+                    x11.XChangeProperty(
+                        ctypes.c_void_p(dpy),
+                        ctypes.c_ulong(win_id),
+                        ctypes.c_ulong(atom_blur),
+                        ctypes.c_ulong(atom_card),
+                        32,
+                        0,
+                        ctypes.byref(empty),
+                        0,
+                    )
             else:
-                empty = (ctypes.c_ulong * 1)(0)
-                x11.XChangeProperty(
-                    ctypes.c_void_p(dpy),
-                    ctypes.c_ulong(win_id),
-                    ctypes.c_ulong(atom_blur),
-                    ctypes.c_ulong(atom_card),
-                    32,
-                    0,
-                    ctypes.byref(empty),
-                    0,
-                )
-        else:
-            x11.XDeleteProperty(ctypes.c_void_p(dpy), ctypes.c_ulong(win_id), ctypes.c_ulong(atom_blur))
-        x11.XFlush(ctypes.c_void_p(dpy))
-        return True
-    except Exception:
-        return False
-    finally:
-        x11.XCloseDisplay(ctypes.c_void_p(dpy))
+                x11.XDeleteProperty(ctypes.c_void_p(dpy), ctypes.c_ulong(win_id), ctypes.c_ulong(atom_blur))
+            x11.XFlush(ctypes.c_void_p(dpy))
+            return True
+        except (OSError, ctypes.ArgumentError, ValueError) as exc:
+            logger.debug("set_kwin_blur failed: %s", exc)
+            _close_cached_display()
+            return False
 
 
 def _get_cardinal_prop(x11: ctypes.CDLL, dpy: int, win_id: int, atom_name: bytes) -> int | None:
-    x11.XGetWindowProperty.argtypes = [
-        ctypes.c_void_p,
-        ctypes.c_ulong,
-        ctypes.c_ulong,
-        ctypes.c_long,
-        ctypes.c_long,
-        ctypes.c_int,
-        ctypes.c_ulong,
-        ctypes.POINTER(ctypes.c_ulong),
-        ctypes.POINTER(ctypes.c_int),
-        ctypes.POINTER(ctypes.c_ulong),
-        ctypes.POINTER(ctypes.c_ulong),
-        ctypes.POINTER(ctypes.c_void_p),
-    ]
-    x11.XFree.argtypes = [ctypes.c_void_p]
-
     atom = _intern(x11, dpy, atom_name)
     actual_type = ctypes.c_ulong(0)
     actual_fmt = ctypes.c_int(0)
@@ -302,7 +387,7 @@ def _get_cardinal_prop(x11: ctypes.CDLL, dpy: int, win_id: int, atom_name: bytes
         ctypes.byref(bytes_after),
         ctypes.byref(prop),
     )
-    if rc != 0 or nitems.value == 0 or not prop.value:
+    if rc != 0 or nitems.value == 0 or not prop.value or actual_fmt.value != 32:
         if prop.value:
             x11.XFree(prop)
         return None
@@ -339,62 +424,53 @@ def inspect_x11_window(win_id: int) -> X11DiagInfo:
             note=note,
         )
 
-    dpy = _open_display(x11)
-    if not dpy:
-        return X11DiagInfo(False, disp, False, 0, 0, None, 0, "XOpenDisplay failed")
-    try:
-        x11.XDefaultScreen.argtypes = [ctypes.c_void_p]
-        x11.XDefaultScreen.restype = ctypes.c_int
-        x11.XRootWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
-        x11.XRootWindow.restype = ctypes.c_ulong
-        x11.XGetSelectionOwner.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
-        x11.XGetSelectionOwner.restype = ctypes.c_ulong
-        x11.XGetWindowAttributes.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(_XWindowAttributes)]
-        x11.XGetWindowAttributes.restype = ctypes.c_int
+    with _X11_LOCK:
+        dpy = _get_cached_display(x11)
+        if not dpy:
+            return X11DiagInfo(False, disp, False, 0, 0, None, 0, "XOpenDisplay failed")
+        try:
+            scr = x11.XDefaultScreen(ctypes.c_void_p(dpy))
+            root = int(x11.XRootWindow(ctypes.c_void_p(dpy), scr))
+            cm_atom = _intern(x11, dpy, f"_NET_WM_CM_S{scr}".encode("ascii"))
+            cm_owner = int(x11.XGetSelectionOwner(ctypes.c_void_p(dpy), ctypes.c_ulong(cm_atom)))
 
-        scr = x11.XDefaultScreen(ctypes.c_void_p(dpy))
-        root = int(x11.XRootWindow(ctypes.c_void_p(dpy), scr))
-        cm_atom = _intern(x11, dpy, f"_NET_WM_CM_S{scr}".encode("ascii"))
-        cm_owner = int(x11.XGetSelectionOwner(ctypes.c_void_p(dpy), ctypes.c_ulong(cm_atom)))
+            depth = 0
+            op_pct: float | None = None
+            if win_id:
+                attrs = _XWindowAttributes()
+                if x11.XGetWindowAttributes(ctypes.c_void_p(dpy), ctypes.c_ulong(win_id), ctypes.byref(attrs)) != 0:
+                    depth = int(attrs.depth)
+                raw_op = _get_cardinal_prop(x11, dpy, win_id, b"_NET_WM_WINDOW_OPACITY")
+                if raw_op is not None:
+                    op_pct = round((raw_op / 0xFFFFFFFF) * 100.0, 1)
 
-        depth = 0
-        op_pct: float | None = None
-        if win_id:
-            attrs = _XWindowAttributes()
-            if x11.XGetWindowAttributes(ctypes.c_void_p(dpy), ctypes.c_ulong(win_id), ctypes.byref(attrs)) != 0:
-                depth = int(attrs.depth)
-            raw_op = _get_cardinal_prop(x11, dpy, win_id, b"_NET_WM_WINDOW_OPACITY")
-            if raw_op is not None:
-                op_pct = round((raw_op / 0xFFFFFFFF) * 100.0, 1)
+            root_pmap = (
+                _get_cardinal_prop(x11, dpy, root, b"_XROOTPMAP_ID")
+                or _get_cardinal_prop(x11, dpy, root, b"ESETROOT_PMAP_ID")
+                or 0
+            )
 
-        root_pmap = (
-            _get_cardinal_prop(x11, dpy, root, b"_XROOTPMAP_ID")
-            or _get_cardinal_prop(x11, dpy, root, b"ESETROOT_PMAP_ID")
-            or 0
-        )
+            notes: list[str] = []
+            if cm_owner == 0:
+                notes.append("X11 compositor is INACTIVE (_NET_WM_CM_S0 has no owner — e.g. Unreal/Game blocked KWin; press Alt+Shift+F12 in KDE)")
+            if depth and depth != 32:
+                notes.append(f"Window depth is {depth}-bit (not 32-bit ARGB)")
+            if cm_owner != 0 and depth == 32:
+                notes.append("X11 32-bit ARGB + active compositor OK")
 
-        notes: list[str] = []
-        if cm_owner == 0:
-            notes.append("X11 compositor is INACTIVE (_NET_WM_CM_S0 has no owner — e.g. Unreal/Game blocked KWin; press Alt+Shift+F12 in KDE)")
-        if depth and depth != 32:
-            notes.append(f"Window depth is {depth}-bit (not 32-bit ARGB)")
-        if cm_owner != 0 and depth == 32:
-            notes.append("X11 32-bit ARGB + active compositor OK")
-
-        return X11DiagInfo(
-            is_x11=True,
-            display=disp,
-            compositor_active=(cm_owner != 0),
-            compositor_owner_id=cm_owner,
-            window_depth=depth,
-            opacity_atom_pct=op_pct,
-            root_pixmap_id=root_pmap,
-            note="; ".join(notes),
-        )
-    except Exception as exc:
-        return X11DiagInfo(True, disp, False, 0, 0, None, 0, f"inspect error: {exc}")
-    finally:
-        x11.XCloseDisplay(ctypes.c_void_p(dpy))
+            return X11DiagInfo(
+                is_x11=True,
+                display=disp,
+                compositor_active=(cm_owner != 0),
+                compositor_owner_id=cm_owner,
+                window_depth=depth,
+                opacity_atom_pct=op_pct,
+                root_pixmap_id=root_pmap,
+                note="; ".join(notes),
+            )
+        except (OSError, ctypes.ArgumentError, ValueError) as exc:
+            _close_cached_display()
+            return X11DiagInfo(True, disp, False, 0, 0, None, 0, f"inspect error: {exc}")
 
 
 def resume_kwin_compositor() -> tuple[bool, str]:
@@ -435,52 +511,35 @@ def get_physical_window_rect(win_id: int) -> tuple[int, int, int, int] | None:
     x11 = _load_x11()
     if x11 is None:
         return None
-    dpy = _open_display(x11)
-    if not dpy:
-        return None
-    try:
-        x11.XDefaultScreen.argtypes = [ctypes.c_void_p]
-        x11.XDefaultScreen.restype = ctypes.c_int
-        x11.XRootWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
-        x11.XRootWindow.restype = ctypes.c_ulong
-        x11.XGetWindowAttributes.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(_XWindowAttributes)]
-        x11.XGetWindowAttributes.restype = ctypes.c_int
-        x11.XTranslateCoordinates.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_ulong,
-            ctypes.c_ulong,
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.POINTER(ctypes.c_int),
-            ctypes.POINTER(ctypes.c_int),
-            ctypes.POINTER(ctypes.c_ulong),
-        ]
-        x11.XTranslateCoordinates.restype = ctypes.c_int
-
-        scr = x11.XDefaultScreen(ctypes.c_void_p(dpy))
-        root = int(x11.XRootWindow(ctypes.c_void_p(dpy), scr))
-        attrs = _XWindowAttributes()
-        if x11.XGetWindowAttributes(ctypes.c_void_p(dpy), ctypes.c_ulong(win_id), ctypes.byref(attrs)) == 0:
+    with _X11_LOCK:
+        dpy = _get_cached_display(x11)
+        if not dpy:
             return None
-        dest_x = ctypes.c_int(0)
-        dest_y = ctypes.c_int(0)
-        child = ctypes.c_ulong(0)
-        if x11.XTranslateCoordinates(
-            ctypes.c_void_p(dpy),
-            ctypes.c_ulong(win_id),
-            ctypes.c_ulong(root),
-            0,
-            0,
-            ctypes.byref(dest_x),
-            ctypes.byref(dest_y),
-            ctypes.byref(child),
-        ) == 0:
+        try:
+            scr = x11.XDefaultScreen(ctypes.c_void_p(dpy))
+            root = int(x11.XRootWindow(ctypes.c_void_p(dpy), scr))
+            attrs = _XWindowAttributes()
+            if x11.XGetWindowAttributes(ctypes.c_void_p(dpy), ctypes.c_ulong(win_id), ctypes.byref(attrs)) == 0:
+                return None
+            dest_x = ctypes.c_int(0)
+            dest_y = ctypes.c_int(0)
+            child = ctypes.c_ulong(0)
+            if x11.XTranslateCoordinates(
+                ctypes.c_void_p(dpy),
+                ctypes.c_ulong(win_id),
+                ctypes.c_ulong(root),
+                0,
+                0,
+                ctypes.byref(dest_x),
+                ctypes.byref(dest_y),
+                ctypes.byref(child),
+            ) == 0:
+                return None
+            return (int(dest_x.value), int(dest_y.value), int(attrs.width), int(attrs.height))
+        except (OSError, ctypes.ArgumentError, ValueError) as exc:
+            logger.debug("get_physical_window_rect failed: %s", exc)
+            _close_cached_display()
             return None
-        return (int(dest_x.value), int(dest_y.value), int(attrs.width), int(attrs.height))
-    except Exception:
-        return None
-    finally:
-        x11.XCloseDisplay(ctypes.c_void_p(dpy))
 
 
 def grab_x11_root_region(x: int, y: int, width: int, height: int) -> QImage | None:
@@ -490,63 +549,56 @@ def grab_x11_root_region(x: int, y: int, width: int, height: int) -> QImage | No
     x11 = _load_x11()
     if x11 is None:
         return None
-    dpy = _open_display(x11)
-    if not dpy:
-        return None
-    try:
-        x11.XDefaultScreen.argtypes = [ctypes.c_void_p]
-        x11.XDefaultScreen.restype = ctypes.c_int
-        x11.XRootWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
-        x11.XRootWindow.restype = ctypes.c_ulong
-        x11.XGetWindowAttributes.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(_XWindowAttributes)]
-        x11.XGetWindowAttributes.restype = ctypes.c_int
-        x11.XGetImage.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_ulong,
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.c_uint,
-            ctypes.c_uint,
-            ctypes.c_ulong,
-            ctypes.c_int,
-        ]
-        x11.XGetImage.restype = ctypes.POINTER(_XImage)
-        x11.XDestroyImage.argtypes = [ctypes.POINTER(_XImage)]
-
-        scr = x11.XDefaultScreen(ctypes.c_void_p(dpy))
-        root = int(x11.XRootWindow(ctypes.c_void_p(dpy), scr))
-        rattrs = _XWindowAttributes()
-        if x11.XGetWindowAttributes(ctypes.c_void_p(dpy), ctypes.c_ulong(root), ctypes.byref(rattrs)) == 0:
-            return None
-
-        cx = max(0, min(int(rattrs.width) - 1, x))
-        cy = max(0, min(int(rattrs.height) - 1, y))
-        cw = max(1, min(width, int(rattrs.width) - cx))
-        ch = max(1, min(height, int(rattrs.height) - cy))
-
-        ximg_ptr = x11.XGetImage(
-            ctypes.c_void_p(dpy),
-            ctypes.c_ulong(root),
-            cx,
-            cy,
-            cw,
-            ch,
-            ctypes.c_ulong(0xFFFFFFFF),
-            2,  # ZPixmap
-        )
-        if not ximg_ptr:
+    with _X11_LOCK:
+        dpy = _get_cached_display(x11)
+        if not dpy:
             return None
         try:
-            ximg = ximg_ptr.contents
-            if ximg.bits_per_pixel != 32 or not ximg.data:
+            scr = x11.XDefaultScreen(ctypes.c_void_p(dpy))
+            root = int(x11.XRootWindow(ctypes.c_void_p(dpy), scr))
+            rattrs = _XWindowAttributes()
+            if x11.XGetWindowAttributes(ctypes.c_void_p(dpy), ctypes.c_ulong(root), ctypes.byref(rattrs)) == 0:
+                _close_cached_display()
+                dpy = _get_cached_display(x11)
+                if not dpy:
+                    return None
+                scr = x11.XDefaultScreen(ctypes.c_void_p(dpy))
+                root = int(x11.XRootWindow(ctypes.c_void_p(dpy), scr))
+                if x11.XGetWindowAttributes(ctypes.c_void_p(dpy), ctypes.c_ulong(root), ctypes.byref(rattrs)) == 0:
+                    return None
+
+            sx = max(0, x)
+            sy = max(0, y)
+            ex = min(int(rattrs.width), x + width)
+            ey = min(int(rattrs.height), y + height)
+            if ex <= sx or ey <= sy:
                 return None
-            nbytes = ximg.bytes_per_line * ximg.height
-            buf = ctypes.string_at(ximg.data, nbytes)
-            img = QImage(buf, ximg.width, ximg.height, ximg.bytes_per_line, QImage.Format.Format_RGB32)
-            return img.copy()
-        finally:
-            x11.XDestroyImage(ximg_ptr)
-    except Exception:
-        return None
-    finally:
-        x11.XCloseDisplay(ctypes.c_void_p(dpy))
+            cw = ex - sx
+            ch = ey - sy
+
+            ximg_ptr = x11.XGetImage(
+                ctypes.c_void_p(dpy),
+                ctypes.c_ulong(root),
+                sx,
+                sy,
+                cw,
+                ch,
+                ctypes.c_ulong(0xFFFFFFFF),
+                2,  # ZPixmap
+            )
+            if not ximg_ptr:
+                return None
+            try:
+                ximg = ximg_ptr.contents
+                if ximg.bits_per_pixel != 32 or not ximg.data:
+                    return None
+                nbytes = ximg.bytes_per_line * ximg.height
+                buf = ctypes.string_at(ximg.data, nbytes)
+                img = QImage(buf, ximg.width, ximg.height, ximg.bytes_per_line, QImage.Format.Format_RGB32)
+                return img.copy()
+            finally:
+                x11.XDestroyImage(ximg_ptr)
+        except (OSError, ctypes.ArgumentError, ValueError) as exc:
+            logger.debug("grab_x11_root_region failed: %s", exc)
+            _close_cached_display()
+            return None

@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
 import re
+import socket
+import struct
 import sys
 import time
 
@@ -117,11 +119,19 @@ def _decode_ipv4_hex(hex_ip: str) -> str:
     if len(hex_ip) != 8:
         return "0.0.0.0"
     try:
-        # Little-endian on x86 Linux
-        b = [int(hex_ip[i : i + 2], 16) for i in (6, 4, 2, 0)]
-        return ".".join(str(x) for x in b)
-    except ValueError:
+        return socket.inet_ntoa(struct.pack("=I", int(hex_ip, 16)))
+    except (ValueError, OSError, struct.error):
         return "0.0.0.0"
+
+
+def _decode_ipv6_hex(hex_ip: str) -> str:
+    if len(hex_ip) != 32:
+        return "::"
+    try:
+        words = struct.unpack(">4I", bytes.fromhex(hex_ip))
+        return socket.inet_ntop(socket.AF_INET6, struct.pack("=4I", *words))
+    except (ValueError, OSError, struct.error):
+        return "::"
 
 
 def parse_proc_net_tcp(text: str, ipv6: bool = False) -> list[tuple[int, str]]:
@@ -142,10 +152,7 @@ def parse_proc_net_tcp(text: str, ipv6: bool = False) -> list[tuple[int, str]]:
             port = int(port_hex, 16)
         except ValueError:
             continue
-        if ipv6:
-            addr = "::1" if ip_hex.upper() == "00000000000000000000000001000000" else "::"
-        else:
-            addr = _decode_ipv4_hex(ip_hex)
+        addr = _decode_ipv6_hex(ip_hex) if ipv6 else _decode_ipv4_hex(ip_hex)
         out.append((port, addr))
     return out
 
@@ -163,9 +170,11 @@ class NetworkCollector:
     def __init__(self) -> None:
         self._prev: dict[str, tuple[int, int]] = {}
         self._prev_ts: float = 0.0
-        self._last_svc_ts: float = 0.0
+        self._last_svc_ts: float = -10.0
+        self._svc_sampled: bool = False
         self._cached_svcs: list[ListeningService] = []
-        self._last_link_ts: float = 0.0
+        self._last_link_ts: float = -10.0
+        self._links_sampled: bool = False
         self._cached_links: dict[str, tuple[bool, int | None]] = {}
         self._prev = self._read_dev()
         self._prev_ts = time.monotonic()
@@ -190,9 +199,10 @@ class NetworkCollector:
 
     def _sample_services(self) -> list[ListeningService]:
         now = time.monotonic()
-        if (now - self._last_svc_ts) < 4.0 and self._cached_svcs is not None:
+        if self._svc_sampled and (now - self._last_svc_ts) < 4.0:
             return self._cached_svcs
         self._last_svc_ts = now
+        self._svc_sampled = True
 
         sockets: list[tuple[int, str]] = []
         if sys.platform.startswith("linux"):
@@ -232,7 +242,7 @@ class NetworkCollector:
         tot_rx = 0.0
         tot_tx = 0.0
 
-        if not self._last_link_ts or (now - self._last_link_ts) >= 4.0:
+        if not self._links_sampled or (now - self._last_link_ts) >= 4.0:
             links: dict[str, tuple[bool, int | None]] = {}
             if sys.platform.startswith("linux"):
                 for name in cur:
@@ -250,6 +260,7 @@ class NetworkCollector:
                     pass
             self._cached_links = links
             self._last_link_ts = now
+            self._links_sampled = True
 
         for name in sorted(cur.keys()):
             rx_b, tx_b = cur[name]

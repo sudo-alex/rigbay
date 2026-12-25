@@ -111,11 +111,23 @@ class ReclaimItem:
 
 _KERNEL_PKG_RE = re.compile(r"^linux-(?:image|modules|modules-extra|headers)-(\d+\.\d+\.\d+[^\s]*)$")
 _KERNEL_NUM_RE = re.compile(r"\d+")
+_KERNEL_PRE_SPLIT_RE = re.compile(r"(?=~|-rc\d+)", re.IGNORECASE)
 
 
-def _kernel_ver_tuple(ver: str) -> tuple[int, ...]:
-    """Extract numeric version tuple (e.g. '6.8.0-45-generic' -> (6, 8, 0, 45))."""
-    return tuple(int(tok) for tok in _KERNEL_NUM_RE.findall(ver)[:6])
+def _kernel_ver_tuple(ver: str) -> tuple[tuple[int, ...], int, tuple[int, ...]]:
+    """Extract comparable version key handling Debian ~bpo/-rc pre-releases below release."""
+    parts = _KERNEL_PRE_SPLIT_RE.split(ver, maxsplit=1)
+    base_part = parts[0]
+    if len(parts) > 1:
+        has_no_pre = 0
+        pre_nums = tuple(int(tok) for tok in _KERNEL_NUM_RE.findall(parts[1])[:4])
+    else:
+        has_no_pre = 1
+        pre_nums = ()
+    base_nums = [int(tok) for tok in _KERNEL_NUM_RE.findall(base_part)[:6]]
+    while len(base_nums) < 6:
+        base_nums.append(0)
+    return (tuple(base_nums), has_no_pre, pre_nums)
 
 
 def detect_old_kernels_from_dpkg_status(status_text: str, running_release: str) -> tuple[list[str], int]:
@@ -219,40 +231,115 @@ def _read_diskstats() -> dict[str, tuple[int, int, int, int, int]]:
 class StorageCollector:
     """Zero-subprocess live IOPS, throughput, and mounted filesystem collector."""
 
-    def __init__(self) -> None:
+    def __init__(self, auto_start: bool = True) -> None:
         self._prev_stats: dict[str, tuple[int, int, int, int, int]] = {}
         self._prev_ts: float = 0.0
         self._disk_meta: dict[str, tuple[str, float]] = {}
-        self._last_mount_ts: float = 0.0
+        self._last_meta_ts: float = -120.0
+        self._lock = threading.Lock()
         self._cached_mounts: list[MountMetrics] = []
+        self._mount_stop = threading.Event()
+        self._mount_wake = threading.Event()
+        self._mount_ready = threading.Event()
+        self._mount_interval: float = 4.0
+        self._mount_thread: threading.Thread | None = None
         self._discover_disk_meta()
         # Baseline read so first UI tick has clean deltas
         self._prev_stats = _read_diskstats()
         self._prev_ts = time.monotonic()
+        if auto_start:
+            self.start()
+
+    def start(self) -> None:
+        with self._lock:
+            if self._mount_thread is not None and self._mount_thread.is_alive():
+                return
+            self._mount_stop.clear()
+            self._mount_wake.clear()
+            self._mount_ready.clear()
+            self._mount_thread = threading.Thread(
+                target=self._mount_loop, name="rigbay-mount-poll", daemon=True
+            )
+            self._mount_thread.start()
+
+    def stop(self) -> None:
+        with self._lock:
+            self._mount_stop.set()
+            self._mount_wake.set()
+            self._mount_ready.set()
+            t = self._mount_thread
+            self._mount_thread = None
+        if t is not None and t.is_alive():
+            t.join(timeout=0.5)
+
+    def close(self) -> None:
+        self.stop()
+
+    def wait_initial(self, timeout_s: float = 0.6) -> None:
+        """Start mount poller if needed and wait briefly for initial mount scan."""
+        self.start()
+        self._mount_ready.wait(timeout=max(0.0, float(timeout_s)))
+
+    def set_mount_interval(self, interval_s: float) -> None:
+        with self._lock:
+            self._mount_interval = max(2.0, float(interval_s))
+        self._mount_wake.set()
+
+    def _mount_loop(self) -> None:
+        while not self._mount_stop.is_set():
+            try:
+                self._sample_mounts()
+            except Exception:
+                pass
+            self._mount_ready.set()
+            with self._lock:
+                wait_s = self._mount_interval
+            self._mount_wake.wait(wait_s)
+            if not self._mount_stop.is_set():
+                self._mount_wake.clear()
 
     def _discover_disk_meta(self) -> None:
-        self._disk_meta.clear()
-        sys_block = Path("/sys/block")
-        if not sys_block.exists():
+        self._last_meta_ts = time.monotonic()
+        if sys.platform.startswith("linux"):
+            sys_block = Path("/sys/block")
+            if not sys_block.exists():
+                return
+            for entry in sys_block.iterdir():
+                dev = entry.name
+                if not WHOLE_DISK_RE.match(dev):
+                    continue
+                model = _read_sys(f"/sys/block/{dev}/device/model") or dev
+                model = re.sub(r"\s+", " ", model).strip()
+                sectors_s = _read_sys(f"/sys/block/{dev}/size")
+                size_gib = (int(sectors_s) * 512.0 / (1024**3)) if sectors_s.isdigit() else 0.0
+                self._disk_meta[dev] = (model, size_gib)
             return
-        for entry in sys_block.iterdir():
-            dev = entry.name
-            if not WHOLE_DISK_RE.match(dev):
-                continue
-            model = _read_sys(f"/sys/block/{dev}/device/model")
-            if not model:
-                model = dev
-            model = re.sub(r"\s+", " ", model).strip()
-            sectors_s = _read_sys(f"/sys/block/{dev}/size")
-            size_gib = (int(sectors_s) * 512.0 / (1024**3)) if sectors_s.isdigit() else 0.0
-            self._disk_meta[dev] = (model, size_gib)
+        if sys.platform == "win32":
+            try:
+                import winreg  # type: ignore[import-not-found]
+
+                with winreg.OpenKey(
+                    winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Services\disk\Enum"
+                ) as key:
+                    cnt, _ = winreg.QueryValueEx(key, "Count")
+                    for idx in range(int(cnt)):
+                        try:
+                            pnp, _ = winreg.QueryValueEx(key, str(idx))
+                        except OSError:
+                            continue
+                        pnp_s = str(pnp)
+                        m_prod = re.search(r"Prod_([^&\\]+)", pnp_s, re.IGNORECASE)
+                        if m_prod:
+                            model = m_prod.group(1).replace("_", " ").strip()
+                        elif "\\" in pnp_s:
+                            model = pnp_s.split("\\")[1].replace("_", " ").strip()
+                        else:
+                            model = f"PhysicalDrive{idx}"
+                        self._disk_meta[f"PhysicalDrive{idx}"] = (model or f"PhysicalDrive{idx}", 0.0)
+            except Exception:
+                pass
 
     def _sample_mounts(self) -> list[MountMetrics]:
-        now = time.monotonic()
-        if now - self._last_mount_ts < 4.0 and self._cached_mounts:
-            return self._cached_mounts
-        self._last_mount_ts = now
-
         by_dev: dict[str, list[MountMetrics]] = {}
         for part in psutil.disk_partitions(all=False):
             if sys.platform == "win32":
@@ -297,8 +384,23 @@ class StorageCollector:
                 m.mountpoint,
             )
         )
-        self._cached_mounts = mounts
+        with self._lock:
+            self._cached_mounts = mounts
         return mounts
+
+    @staticmethod
+    def _match_nvme_temp(dev: str, model: str, nvme_temps: dict[str, float]) -> float | None:
+        if not nvme_temps:
+            return None
+        ctrl_key = re.sub(r"n\d+$", "", dev) if dev.startswith("nvme") else dev
+        if ctrl_key in nvme_temps:
+            return nvme_temps[ctrl_key]
+        model_norm = re.sub(r"[^a-z0-9]+", "", model.lower())
+        if len(model_norm) >= 4:
+            for k, val in nvme_temps.items():
+                if len(k) >= 4 and (k in model_norm or model_norm in k):
+                    return val
+        return None
 
     def sample(self, nvme_temps: dict[str, float] | None = None) -> StorageSnapshot:
         now = time.monotonic()
@@ -314,8 +416,10 @@ class StorageCollector:
 
         for dev in sorted(cur.keys()):
             if dev not in self._disk_meta:
-                self._discover_disk_meta()
-            model, size_gib = self._disk_meta.get(dev, (dev, 0.0))
+                if (now - self._last_meta_ts) >= 60.0:
+                    self._discover_disk_meta()
+                self._disk_meta.setdefault(dev, (dev, 0.0))
+            model, size_gib = self._disk_meta[dev]
             r, sr, w, sw, io_ms = cur[dev]
             prev = self._prev_stats.get(dev)
 
@@ -334,9 +438,7 @@ class StorageCollector:
                 w_mb = (dsw * 512.0) / (1024.0 * 1024.0) / dt
                 busy = min(100.0, (dio / (dt * 1000.0)) * 100.0)
 
-            # Match nvme0n1 -> nvme0 hwmon key
-            ctrl_key = re.sub(r"n\d+$", "", dev) if dev.startswith("nvme") else dev
-            temp_c = nvme_temps.get(ctrl_key)
+            temp_c = self._match_nvme_temp(dev, model, nvme_temps)
 
             disks.append(
                 DiskIoMetrics(
@@ -359,9 +461,12 @@ class StorageCollector:
         self._prev_stats = cur
         self._prev_ts = now
 
+        with self._lock:
+            mounts = list(self._cached_mounts)
+
         return StorageSnapshot(
             disks=disks,
-            mounts=self._sample_mounts(),
+            mounts=mounts,
             total_read_iops=tot_r_iops,
             total_write_iops=tot_w_iops,
             total_read_mb_s=tot_r_mb,
@@ -392,7 +497,7 @@ def _dir_size_fast(
             truncated = True
             break
         cur = stack.pop()
-        if cur in SKIP_ROOT_DIRS:
+        if cur != root_path and cur in SKIP_ROOT_DIRS:
             continue
         try:
             with os.scandir(cur) as it:
@@ -613,9 +718,25 @@ class DiskUsageScanner:
         # 2) Directory-backed safe cache buckets
         from .dcc import _is_link_or_reparse, _is_owned_by_current_user, safe_glob_dirs, safe_rm_command
 
+        def _multi_safe_rm(paths: list[Path], contents_only: bool = True) -> str:
+            targets = [p for p in paths if p.exists()] or list(paths)
+            cmds: list[str] = []
+            for p in targets:
+                c = safe_rm_command(p, contents_only=contents_only)
+                if c and c not in cmds:
+                    cmds.append(c)
+            if not cmds:
+                return ""
+            if sys.platform != "win32" and all(c.startswith("rm -rf ") for c in cmds):
+                return "rm -rf " + " ".join(c[len("rm -rf ") :] for c in cmds)
+            sep = "; " if sys.platform == "win32" else " && "
+            return sep.join(cmds)
+
         if sys.platform == "win32":
             local_app = Path(os.environ.get("LOCALAPPDATA") or (home / "AppData" / "Local"))
             temp_dir = Path(os.environ.get("TEMP") or (local_app / "Temp"))
+            nv_paths = [local_app / "NVIDIA" / "DXCache", local_app / "NVIDIA" / "GLCache"]
+            py_paths = [local_app / "pip" / "Cache", local_app / "uv" / "cache"]
             buckets: list[tuple[str, str, list[Path], str, str]] = [
                 (
                     "Windows User Temp",
@@ -627,16 +748,16 @@ class DiskUsageScanner:
                 (
                     "NVIDIA Shader DXCache",
                     "CACHE",
-                    [local_app / "NVIDIA" / "DXCache", local_app / "NVIDIA" / "GLCache"],
+                    nv_paths,
                     r"%LOCALAPPDATA%\NVIDIA\DXCache + GLCache",
-                    safe_rm_command(local_app / "NVIDIA" / "DXCache", contents_only=True) or "",
+                    _multi_safe_rm(nv_paths, contents_only=True),
                 ),
                 (
                     "Python Pip / UV Cache",
                     "PYTHON",
-                    [local_app / "pip" / "Cache", local_app / "uv" / "cache"],
+                    py_paths,
                     r"%LOCALAPPDATA%\pip\Cache + uv\cache",
-                    "pip cache purge",
+                    _multi_safe_rm(py_paths, contents_only=True),
                 ),
                 (
                     "Unreal Engine DDC",
@@ -760,9 +881,10 @@ class DiskUsageScanner:
         ):
             nuke_paths.insert(0, Path(os.path.realpath(nuke_env)))
         if nuke_paths:
-            ncmd = safe_rm_command(nuke_paths[0], contents_only=True)
+            ncmd = _multi_safe_rm(nuke_paths, contents_only=True)
             if ncmd:
-                buckets.append(("Nuke Disk Cache", "DCC", nuke_paths, str(nuke_paths[0]), ncmd))
+                ndetail = str(nuke_paths[0]) if len(nuke_paths) == 1 else f"{nuke_paths[0]} (+{len(nuke_paths) - 1} more)"
+                buckets.append(("Nuke Disk Cache", "DCC", nuke_paths, ndetail, ncmd))
 
         h_env_raw = os.environ.get("HOUDINI_TEMP_DIR", "").strip()
         h_env = os.path.expanduser(h_env_raw) if h_env_raw else ""
@@ -775,9 +897,14 @@ class DiskUsageScanner:
         ):
             houdini_paths.insert(0, Path(os.path.realpath(h_env)))
         if houdini_paths:
-            hcmd = safe_rm_command(houdini_paths[0], contents_only=True)
+            hcmd = _multi_safe_rm(houdini_paths, contents_only=True)
             if hcmd:
-                buckets.append(("Houdini Temp / Sim Cache", "DCC", houdini_paths, str(houdini_paths[0]), hcmd))
+                hdetail = (
+                    str(houdini_paths[0])
+                    if len(houdini_paths) == 1
+                    else f"{houdini_paths[0]} (+{len(houdini_paths) - 1} more)"
+                )
+                buckets.append(("Houdini Temp / Sim Cache", "DCC", houdini_paths, hdetail, hcmd))
 
         for label, cat, paths, detail, cmd in buckets:
             if cancel.is_set():

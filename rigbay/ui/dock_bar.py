@@ -23,9 +23,9 @@ from PyQt6.QtWidgets import (
 )
 
 from ..collectors import GpuMetrics, LlmMetrics, NetworkSnapshot, StorageSnapshot, SystemSnapshot
-from ..platform_os import IS_LINUX
+from ..platform_os import IS_LINUX, IS_WINDOWS, set_windows_dwm_blur
 from ..theme import DESIGNS, ThemePalette, UIDesignSpec, build_stylesheet, is_light_palette, thermal_color
-from ..x11_effects import is_wayland_platform, set_x11_window_opacity
+from ..x11_effects import is_wayland_platform, set_kwin_blur, set_x11_window_opacity
 from .widgets import mono_font, set_style_cached
 
 
@@ -189,6 +189,9 @@ class EdgeDockBar(QWidget):
         self._pulse = 0.5
         self._beam_pos = 0.2
         self._has_caution = False
+        self._x11_applied_op: tuple[int, float] | None = None
+        self._x11_applied_blur: tuple[int, bool, int, int] | None = None
+        self._dwm_applied_blur: tuple[int, bool] | None = None
 
         lay = QHBoxLayout(self)
         lay.setContentsMargins(10, 6, 8, 6)
@@ -245,7 +248,7 @@ class EdgeDockBar(QWidget):
         self._btn_edge.setText("▲" if self._edge == "top" else "▼")
         self.snap_to_edge()
 
-    def set_opacity(self, shell_alpha: float, win_opacity: float) -> None:
+    def set_opacity(self, shell_alpha: float, win_opacity: float, blur: bool = False) -> None:
         self._shell_alpha = max(0.18, min(1.0, float(shell_alpha)))
         self.setWindowOpacity(win_opacity)
         if IS_LINUX and not is_wayland_platform() and self.isVisible():
@@ -254,7 +257,28 @@ class EdgeDockBar(QWidget):
             except Exception:
                 wid = 0
             if wid:
-                set_x11_window_opacity(wid, win_opacity)
+                op_key = (wid, round(win_opacity, 3))
+                if op_key != self._x11_applied_op:
+                    set_x11_window_opacity(wid, win_opacity)
+                    self._x11_applied_op = op_key
+                want_blur = bool(blur)
+                blur_key = (wid, want_blur, self.width() if want_blur else 0, self.height() if want_blur else 0)
+                if blur_key != self._x11_applied_blur:
+                    if want_blur:
+                        set_kwin_blur(wid, True, self.width(), self.height())
+                    else:
+                        set_kwin_blur(wid, False)
+                    self._x11_applied_blur = blur_key
+        elif IS_WINDOWS and self.isVisible():
+            try:
+                wid = int(self.winId())
+            except Exception:
+                wid = 0
+            if wid:
+                dwm_key = (wid, bool(blur))
+                if dwm_key != self._dwm_applied_blur:
+                    set_windows_dwm_blur(wid, bool(blur))
+                    self._dwm_applied_blur = dwm_key
         self.update()
 
     def set_window_flags_clean(self, flags: Qt.WindowType, keep_visible: bool) -> None:
@@ -264,11 +288,14 @@ class EdgeDockBar(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
         if not is_wayland_platform():
             self.move(saved_pos)
+        self._x11_applied_op = None
+        self._x11_applied_blur = None
+        self._dwm_applied_blur = None
         if keep_visible:
             self.show()
 
     def snap_to_edge(self) -> None:
-        screen = QApplication.primaryScreen()
+        screen = self.screen() or QApplication.primaryScreen()
         if screen is None:
             return
         geo = screen.availableGeometry()
@@ -391,6 +418,8 @@ class EdgeDockBar(QWidget):
             set_style_cached(self._caution_dot, f"color: {pal.hot}; background: transparent;")
 
     def step_animation(self, dt: float, elapsed: float) -> None:
+        if not self._has_caution and self._design.frame_style not in ("bulkhead", "neon_glass", "nerv_chamfer"):
+            return
         self._pulse = 0.5 + 0.5 * math.sin(elapsed * 4.5)
         self._beam_pos = (self._beam_pos + dt * 0.22) % 1.4
         if self.isVisible():

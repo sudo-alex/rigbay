@@ -16,6 +16,7 @@ import threading
 import time
 
 from ..platform_os import NO_WINDOW_FLAGS
+from .dcc import _is_link_or_reparse
 
 
 @dataclass
@@ -63,6 +64,8 @@ def _parse_human_size_kb(raw: str) -> int:
         val = float(num_s)
     except ValueError:
         return 0
+    if val <= 0:
+        return 0
     unit = m.group(2).upper()
     if unit.startswith("T"):
         return int(val * 1024 * 1024 * 1024)
@@ -73,6 +76,30 @@ def _parse_human_size_kb(raw: str) -> int:
     if unit.startswith("K"):
         return int(val)
     return max(1, int(val / 1024))
+
+
+def _reap_proc(proc: subprocess.Popen[str]) -> None:
+    """Terminate/kill and wait for a Popen handle so no zombie processes remain."""
+    if proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=0.2)
+        return
+    except (subprocess.TimeoutExpired, OSError):
+        pass
+    if proc.poll() is None:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=0.2)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
 
 
 def _run_cmd_cancellable(
@@ -100,27 +127,11 @@ def _run_cmd_cancellable(
     try:
         while True:
             if cancel is not None and cancel.is_set():
-                proc.terminate()
-                try:
-                    proc.wait(timeout=0.2)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    try:
-                        proc.wait(timeout=0.2)
-                    except subprocess.TimeoutExpired:
-                        pass
+                _reap_proc(proc)
                 return -1, ""
             rem = deadline - time.monotonic()
             if rem <= 0:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=0.2)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    try:
-                        proc.wait(timeout=0.2)
-                    except subprocess.TimeoutExpired:
-                        pass
+                _reap_proc(proc)
                 return -1, ""
             try:
                 out, _ = proc.communicate(timeout=min(0.08, rem))
@@ -135,6 +146,7 @@ def _run_cmd_cancellable(
                 proc.stdout.close()
             except OSError:
                 pass
+        _reap_proc(proc)
 
 
 class PackageCollector:
@@ -471,7 +483,7 @@ class PackageCollector:
                     continue
                 cur = app_dir / "current"
                 ver = ""
-                if cur.is_symlink():
+                if cur.is_symlink() or _is_link_or_reparse(cur):
                     ver = os.path.basename(os.path.realpath(cur))
                 entries.append(
                     PackageEntry(
