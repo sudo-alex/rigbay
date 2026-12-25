@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field, fields
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -16,11 +17,12 @@ from typing import Any
 from urllib.parse import urlparse
 
 
-CONFIG_SCHEMA_VERSION = 2
+CONFIG_SCHEMA_VERSION = 3
 MAX_CONFIG_BYTES = 2 * 1024 * 1024
 VALID_DESIGNS = ("romulus", "fallout", "nerv", "lcars", "braun", "dotmatrix", "eink", "cyberdeck")
 VALID_OPACITY_MODES = ("glass", "window", "off")
 _HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+_log = logging.getLogger(__name__)
 
 
 def _safe_int(val: Any, default: int, lo: int, hi: int) -> int:
@@ -74,6 +76,47 @@ def _values_equivalent(before: Any, after: Any) -> bool:
         except OverflowError:
             return False
     return False
+
+
+def _canonical_raw_for_repair(k: str, v: Any, old_ver: int, raw: dict[str, Any]) -> tuple[bool, Any]:
+    """Return (skip_repair_check, canonical_value) so benign normalizations & schema migrations avoid spurious backups."""
+    if k == "config_version":
+        return True, v
+    if k in ("x", "y") and old_ver <= 2 and raw.get("x") == -1 and raw.get("y") == -1:
+        return True, v
+    if k == "theme" and old_ver <= 2:
+        return True, v
+    if k == "opacity_mode":
+        if v is None:
+            return True, v
+        if isinstance(v, str) and v.strip().lower() in (
+            "auto", "both", "pseudo", "solid", "none", "off", "glass", "window"
+        ):
+            return True, v
+        return False, v
+    if k == "background_image" and isinstance(v, str):
+        bi = v.strip()
+        if not bi:
+            return False, ""
+        if "\x00" not in bi and "\n" not in bi and "\r" not in bi and len(bi) <= 4096:
+            return False, os.path.abspath(os.path.expanduser(bi))
+        return False, v
+    if k == "llm_endpoint" and isinstance(v, str):
+        ep = v.strip().rstrip("/")
+        if not ep:
+            return False, ""
+        try:
+            parsed_ep = urlparse(ep)
+            scheme = (parsed_ep.scheme or "").lower()
+            _ = parsed_ep.port
+            if scheme in ("http", "https") and parsed_ep.hostname:
+                return False, parsed_ep._replace(scheme=scheme).geturl().rstrip("/")
+        except ValueError:
+            pass
+        return False, v
+    if k == "accent_override" and isinstance(v, str) and _HEX_COLOR_RE.match(v.strip()):
+        return False, v.strip()
+    return False, v
 
 
 def _sanitize_profile_spec(raw_spec: dict[str, Any]) -> dict[str, Any]:
@@ -334,7 +377,7 @@ class RigbayConfig:
             for k, v in filtered.items():
                 setattr(cfg, k, v)
 
-        # Migrate legacy schema fields cleanly (v0/v1 -> v2)
+        # Migrate legacy schema fields cleanly (v0/v1 -> v3)
         if "design" not in raw and isinstance(cfg.theme, str) and cfg.theme:
             if "vault" in cfg.theme or "pipboy" in cfg.theme:
                 cfg.design = "fallout"
@@ -345,26 +388,35 @@ class RigbayConfig:
             else:
                 cfg.design = "romulus"
 
-        # Migrate removed/legacy opacity modes cleanly ("auto", "both", "pseudo" -> "glass")
-        raw_om = str(raw.get("opacity_mode", cfg.opacity_mode)).strip().lower()
-        if raw_om in ("auto", "both", "pseudo"):
-            cfg.opacity_mode = "glass"
-        elif raw_om in ("solid", "none", "off"):
-            cfg.opacity_mode = "off"
+        # Migrate removed/legacy opacity modes cleanly (null / "solid" / "none" -> "off"; "auto" / "both" / "pseudo" -> "glass")
+        if "opacity_mode" in raw:
+            raw_om_val = raw["opacity_mode"]
+            if raw_om_val is None:
+                cfg.opacity_mode = "off"
+            elif isinstance(raw_om_val, str):
+                raw_om = raw_om_val.strip().lower()
+                if raw_om in ("auto", "both", "pseudo"):
+                    cfg.opacity_mode = "glass"
+                elif raw_om in ("solid", "none", "off"):
+                    cfg.opacity_mode = "off"
 
-        # Migrate legacy (-1, -1) unset window coordinate sentinel to (None, None)
-        if raw.get("x") == -1 and raw.get("y") == -1:
+        # Migrate legacy (-1, -1) unset window coordinate sentinel to (None, None) only when old_ver <= 2
+        if old_ver <= 2 and raw.get("x") == -1 and raw.get("y") == -1:
             cfg.x = None
             cfg.y = None
 
         cfg.config_version = CONFIG_SCHEMA_VERSION
         cfg.clamp()
-        if old_ver == CONFIG_SCHEMA_VERSION and not migrated_from_legacy_dir:
+        if not migrated_from_legacy_dir:
             after_map = {k: getattr(cfg, k) for k in filtered}
-            repaired = any(
-                not _values_equivalent(filtered[k], after_map[k])
-                for k in filtered
-            )
+            repaired = False
+            for k, raw_val in filtered.items():
+                skip, canon_val = _canonical_raw_for_repair(k, raw_val, old_ver, raw)
+                if skip:
+                    continue
+                if not _values_equivalent(canon_val, after_map[k]):
+                    repaired = True
+                    break
             if repaired:
                 cls._backup_file(target, f"repaired-{int(time.time())}.bak")
         return cfg
@@ -484,7 +536,7 @@ class RigbayConfig:
             self.llm_endpoint = ep
         else:
             self.llm_endpoint = ""
-        if not isinstance(self.llm_api_key, str) or len(self.llm_api_key) > 1024:
+        if not isinstance(self.llm_api_key, str) or len(self.llm_api_key) > 512:
             self.llm_api_key = ""
 
         self.warn_gpu_temp_c = _safe_float(self.warn_gpu_temp_c, 82.0, 55.0, 105.0)
@@ -493,10 +545,10 @@ class RigbayConfig:
         self.warn_nvme_temp_c = _safe_float(self.warn_nvme_temp_c, 68.0, 45.0, 95.0)
         self.warn_ram_avail_gib = _safe_float(self.warn_ram_avail_gib, 4.5, 0.5, 32.0)
 
-    def save(self, path: Path | None = None) -> None:
+    def save(self, path: Path | None = None) -> bool:
         self.clamp()
         if self._ephemeral and path is None:
-            return
+            return True
         target = path or config_path()
         data = {k: v for k, v in asdict(self).items() if not k.startswith("_")}
         payload = json.dumps(data, indent=2) + "\n"
@@ -511,7 +563,10 @@ class RigbayConfig:
                     pass
             tmp = target.with_name(f".{target.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp")
             if sys.platform == "win32":
-                tmp.write_text(payload, encoding="utf-8")
+                with open(tmp, "w", encoding="utf-8") as fh:
+                    fh.write(payload)
+                    fh.flush()
+                    os.fsync(fh.fileno())
             else:
                 fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                 try:
@@ -524,10 +579,23 @@ class RigbayConfig:
                     raise
                 with fh:
                     fh.write(payload)
+                    fh.flush()
+                    os.fsync(fh.fileno())
             tmp.replace(target)
             tmp = None
-        except OSError:
-            pass
+            if sys.platform != "win32":
+                try:
+                    dir_fd = os.open(str(target.parent), os.O_RDONLY)
+                    try:
+                        os.fsync(dir_fd)
+                    finally:
+                        os.close(dir_fd)
+                except OSError:
+                    pass
+            return True
+        except OSError as exc:
+            _log.warning("Failed to save config to %s: %s", target, exc)
+            return False
         finally:
             if tmp is not None:
                 try:

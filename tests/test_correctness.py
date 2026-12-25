@@ -458,7 +458,6 @@ class TestPhase2Correctness(unittest.TestCase):
 
     def test_prerelease_hardening_regressions(self) -> None:
         """Verify 400-digit JSON ints, malformed IPv6 URLs, CautionBanner subset dismiss, and blur cache sync."""
-        import json
         from pathlib import Path
         import tempfile
         from unittest.mock import patch
@@ -519,6 +518,418 @@ class TestPhase2Correctness(unittest.TestCase):
             win._quitting = True
             win.close()
             app.processEvents()
+
+
+class TestR1Regressions(unittest.TestCase):
+    def test_r1_bars_paint_across_all_designs(self) -> None:
+        """PhosphorBar and SegmentedMemBar paint cleanly across all 8 UI designs."""
+        from rigbay.theme import DESIGNS, get_theme
+        from rigbay.ui.widgets import PhosphorBar, SegmentedMemBar
+
+        app = QApplication.instance() or QApplication([])
+        self.assertEqual(len(DESIGNS), 8)
+        for did, des in DESIGNS.items():
+            pal = get_theme("auto", design_id=did)
+            pbar = PhosphorBar(pal, height=10, bar_style=des.bar_style)
+            mbar = SegmentedMemBar(pal, height=10, bar_style=des.bar_style)
+            try:
+                pbar.resize(260, 12)
+                mbar.resize(260, 12)
+                pbar.set_value(64.0, animate=False)
+                mbar.set_values(48.0, 22.0, animate=False)
+                pbar.apply_theme(pal, des.bar_style)
+                mbar.apply_theme(pal, des.bar_style)
+                pbar.step_animation(0.03, 0.1)
+                mbar.step_animation(0.03, 0.1)
+                self.assertFalse(pbar.grab().isNull(), f"PhosphorBar failed paint for {did}")
+                self.assertFalse(mbar.grab().isNull(), f"SegmentedMemBar failed paint for {did}")
+            finally:
+                pbar.deleteLater()
+                mbar.deleteLater()
+        app.processEvents()
+
+    def test_r1_command_palette_single_emit_on_click_and_activate(self) -> None:
+        """CommandPaletteOverlay emits command_chosen once when both itemClicked and itemActivated fire."""
+        from PyQt6.QtWidgets import QWidget
+        from rigbay.theme import get_theme
+        from rigbay.ui.widgets import CommandPaletteOverlay
+
+        app = QApplication.instance() or QApplication([])
+        host = QWidget()
+        host.resize(472, 420)
+        ov = CommandPaletteOverlay(get_theme("romulus-crt"), host)
+        chosen: list[tuple[str, str]] = []
+        ov.command_chosen.connect(lambda cid, q: chosen.append((cid, q)))
+        try:
+            ov.set_commands([("design:lcars", "UI Design -> LCARS", "lcars")])
+            ov.open_palette()
+            app.processEvents()
+            item = ov._list.item(0)
+            self.assertIsNotNone(item)
+            ov._list.itemClicked.emit(item)
+            ov._list.itemActivated.emit(item)
+            app.processEvents()
+            self.assertEqual(chosen, [("design:lcars", "")])
+        finally:
+            host.deleteLater()
+            app.processEvents()
+
+    def test_r1_tray_menu_rebuild_no_submenu_leak(self) -> None:
+        """Repeated win._tray_menu rebuilds do not accumulate leaked child QMenu objects."""
+        from unittest.mock import MagicMock
+        from PyQt6.QtWidgets import QMenu
+
+        app = QApplication.instance() or QApplication([])
+        cfg = RigbayConfig(show_tray=False, kwin_blur=False, boot_animation=False, _ephemeral=True)
+        win = RigbayWindow(cfg)
+        try:
+            mock_tray = MagicMock()
+            mock_tray.isVisible.return_value = True
+            persistent_menu = QMenu(win)
+            win._tray = mock_tray
+            win._tray_menu = persistent_menu
+            win._cfg.show_tray = True
+
+            win._rebuild_tray_menu()
+            app.processEvents()
+            baseline = len(persistent_menu.findChildren(QMenu))
+            self.assertGreater(baseline, 0)
+
+            for _ in range(15):
+                win._rebuild_tray_menu()
+                app.processEvents()
+
+            after = len(persistent_menu.findChildren(QMenu))
+            self.assertLessEqual(after, baseline, f"Child QMenus leaked: baseline={baseline}, after={after}")
+        finally:
+            win._tray = None
+            win._tray_menu = None
+            win._cfg.show_tray = False
+            win._quitting = True
+            win.close()
+            app.processEvents()
+
+    def test_r1_proc_row_confirm_kill_fail_closed_and_create_time(self) -> None:
+        """_ProcRow._confirm_kill fails closed on psutil.Error/OSError and aborts on create_time mismatch."""
+        import sys
+        from unittest.mock import MagicMock, patch
+        import psutil
+        from rigbay.collectors.dcc import TopProcessEntry
+        from rigbay.theme import get_theme
+        from rigbay.ui.modules import _ProcRow
+
+        _ = QApplication.instance() or QApplication([])
+        row = _ProcRow(get_theme("romulus-crt"))
+        try:
+            entry = TopProcessEntry(
+                99999, "Houdini FX", "/opt/hfs20.5/bin/houdinifx", 25.0, 4.0, 0.0, "DCC", create_time=1000.0
+            )
+            for exc in (psutil.NoSuchProcess(99999), psutil.AccessDenied(99999), OSError("proc gone")):
+                with (
+                    patch("rigbay.ui.modules.QMessageBox.question", return_value=16384),
+                    patch("rigbay.ui.modules.QMessageBox.warning") as warn_mock,
+                    patch("rigbay.ui.modules.os.kill") as kill_mock,
+                    patch("psutil.Process", side_effect=exc),
+                ):
+                    row._confirm_kill(entry)
+                    kill_mock.assert_not_called()
+                    warn_mock.assert_called_once()
+
+            mismatch_proc = MagicMock()
+            mismatch_proc.create_time.return_value = 2500.0
+            mismatch_proc.name.return_value = "houdinifx"
+            mismatch_proc.cmdline.return_value = ["/opt/hfs20.5/bin/houdinifx"]
+            with (
+                patch("rigbay.ui.modules.QMessageBox.question", return_value=16384),
+                patch("rigbay.ui.modules.QMessageBox.warning") as warn_mock,
+                patch("rigbay.ui.modules.os.kill") as kill_mock,
+                patch("psutil.Process", return_value=mismatch_proc),
+            ):
+                row._confirm_kill(entry)
+                kill_mock.assert_not_called()
+                mismatch_proc.terminate.assert_not_called()
+                warn_mock.assert_called_once()
+
+            match_proc = MagicMock()
+            match_proc.create_time.return_value = 1000.2
+            match_proc.name.return_value = "houdinifx"
+            match_proc.cmdline.return_value = ["/opt/hfs20.5/bin/houdinifx"]
+            with (
+                patch("rigbay.ui.modules.QMessageBox.question", return_value=16384),
+                patch("rigbay.ui.modules.QMessageBox.warning") as warn_mock,
+                patch("rigbay.ui.modules.os.kill") as kill_mock,
+                patch("psutil.Process", return_value=match_proc),
+            ):
+                row._confirm_kill(entry)
+                warn_mock.assert_not_called()
+                if sys.platform == "win32":
+                    match_proc.terminate.assert_called_once()
+                else:
+                    kill_mock.assert_called_once()
+        finally:
+            row.deleteLater()
+
+    def test_r1_llm_prometheus_ignores_non_finite(self) -> None:
+        """parse_prometheus_metrics and LlmCollector ignore +Inf/-Inf/NaN safely."""
+        import math
+        from rigbay.collectors.llm import LlmCollector, parse_prometheus_metrics
+
+        payload = (
+            'vllm:generation_tokens_total{model_name="Qwen/Qwen3-32B"} +Inf\n'
+            'vllm:prompt_tokens_total{model_name="Qwen/Qwen3-32B"} -Inf\n'
+            'vllm:gpu_cache_usage_perc{model_name="Qwen/Qwen3-32B"} NaN\n'
+            'vllm:num_requests_running{model_name="Qwen/Qwen3-32B"} +Inf\n'
+            'vllm:num_requests_waiting{model_name="Qwen/Qwen3-32B"} 3.0\n'
+        )
+        parsed, model = parse_prometheus_metrics(payload)
+        self.assertEqual(model, "Qwen/Qwen3-32B")
+        self.assertEqual(parsed, {"vllm:num_requests_waiting": 3.0})
+
+        col = LlmCollector(auto_start=False)
+        m = col._compute_metrics_from_prom(payload, "127.0.0.1:8001", "http://127.0.0.1:8001")
+        self.assertIsNotNone(m)
+        assert m is not None
+        self.assertTrue(math.isfinite(m.tok_per_s))
+        self.assertIsNone(m.kv_cache_pct)
+        self.assertEqual(m.requests_running, 0)
+        self.assertEqual(m.requests_waiting, 3)
+
+    def test_r1_verify_live_capture_failure_does_not_fallback(self) -> None:
+        """run_verify(live=True) fails cleanly with non-zero exit when live screen capture returns None."""
+        import json
+        from pathlib import Path
+        import tempfile
+        from unittest.mock import patch
+        from rigbay.tools import verify
+        from rigbay.x11_effects import X11DiagInfo
+
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td)
+            fake_diag = X11DiagInfo(True, ":0", True, 0, 32, None, 0, "ok")
+            with (
+                patch.object(verify, "is_wayland_platform", return_value=False),
+                patch.object(verify, "grab_x11_root_region", return_value=None),
+                patch.object(verify, "_capture_live_screen_region", return_value=None),
+                patch.object(verify, "get_physical_window_rect", return_value=None),
+                patch.object(verify, "inspect_x11_window", return_value=fake_diag),
+                patch.object(verify, "_probe_environment", return_value={"DISPLAY": ":0", "XDG_CURRENT_DESKTOP": ""}),
+                patch.object(verify.time, "sleep", return_value=None),
+            ):
+                rc = verify.run_verify(live=True, out_dir=out_dir)
+
+            self.assertNotEqual(rc, 0)
+            rep = json.loads((out_dir / "verify_live_report.json").read_text(encoding="utf-8"))
+            self.assertTrue(rep["capture_failed"])
+            self.assertTrue(all(r["passed"] is False for r in rep["results"]))
+
+    def test_r1_config_v3_migrations_and_no_spurious_backups(self) -> None:
+        """v2 (-1,-1) migrates to (None,None), v3 (-1,-1) persists, null opacity_mode->off, and valid tilde/slash skip .repaired."""
+        import json
+        import os
+        from pathlib import Path
+        import tempfile
+        from rigbay.config import CONFIG_SCHEMA_VERSION
+
+        self.assertEqual(CONFIG_SCHEMA_VERSION, 3)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            # v2 (-1, -1) -> (None, None) + v2.bak.json, no .repaired
+            p_v2 = root / "cfg_v2.json"
+            p_v2.write_text(json.dumps({"config_version": 2, "x": -1, "y": -1}), encoding="utf-8")
+            c_v2 = RigbayConfig.load(p_v2)
+            self.assertIsNone(c_v2.x)
+            self.assertIsNone(c_v2.y)
+            self.assertTrue((root / "cfg_v2.v2.bak.json").exists())
+            self.assertFalse(any(root.glob("cfg_v2.repaired-*.bak")))
+
+            # v3 (-1, -1) stays (-1, -1) with zero backups
+            p_v3 = root / "cfg_v3.json"
+            p_v3.write_text(json.dumps({"config_version": 3, "x": -1, "y": -1}), encoding="utf-8")
+            c_v3 = RigbayConfig.load(p_v3)
+            self.assertEqual((c_v3.x, c_v3.y), (-1, -1))
+            self.assertFalse(any(root.glob("cfg_v3*.bak*")))
+
+            # opacity_mode: null -> "off", tilde background_image, trailing-slash llm_endpoint -> no .repaired
+            p_norm = root / "cfg_norm.json"
+            p_norm.write_text(
+                json.dumps(
+                    {
+                        "config_version": 3,
+                        "opacity_mode": None,
+                        "background_image": "~/rigbay_wall.png",
+                        "llm_endpoint": "http://127.0.0.1:8000/",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            c_norm = RigbayConfig.load(p_norm)
+            self.assertEqual(c_norm.opacity_mode, "off")
+            self.assertEqual(c_norm.background_image, os.path.abspath(os.path.expanduser("~/rigbay_wall.png")))
+            self.assertEqual(c_norm.llm_endpoint, "http://127.0.0.1:8000")
+            self.assertFalse(any(root.glob("cfg_norm.repaired-*.bak")))
+
+    def test_r1_network_keeps_local_area_connection_drops_loopback(self) -> None:
+        """network.py keeps 'Local Area Connection*' while dropping 'lo' and 'lo0'."""
+        from rigbay.collectors.network import _is_skipped_iface, parse_proc_net_dev
+
+        self.assertFalse(_is_skipped_iface("Local Area Connection"))
+        self.assertFalse(_is_skipped_iface("Local Area Connection 2"))
+        self.assertTrue(_is_skipped_iface("lo"))
+        self.assertTrue(_is_skipped_iface("lo0"))
+        self.assertTrue(_is_skipped_iface("Loopback Pseudo-Interface 1"))
+
+        fake_dev = (
+            "Inter-|   Receive | Transmit\n"
+            " face |bytes packets errs drop fifo frame compressed multicast|bytes packets\n"
+            "    lo: 100 1 0 0 0 0 0 0 100 1 0 0 0 0 0 0\n"
+            "   lo0: 200 1 0 0 0 0 0 0 200 1 0 0 0 0 0 0\n"
+            "Local Area Connection: 4096 10 0 0 0 0 0 0 2048 5 0 0 0 0 0 0\n"
+        )
+        parsed = parse_proc_net_dev(fake_dev)
+        self.assertNotIn("lo", parsed)
+        self.assertNotIn("lo0", parsed)
+        self.assertEqual(parsed["Local Area Connection"], (4096, 2048))
+
+    def test_r1_unified_process_classifier(self) -> None:
+        """Classifier ignores editors/grep arguments while detecting python -m vllm and houdinifx."""
+        from rigbay.collectors.dcc import classify_dcc_app
+        from rigbay.collectors.gpu import classify_process_tag
+
+        self.assertEqual(classify_process_tag("vim", ["vim", "/tmp/blender_notes.txt"]), "")
+        self.assertEqual(classify_dcc_app("vim", ["vim", "/tmp/blender_notes.txt"]), ("", ""))
+        self.assertEqual(classify_process_tag("grep", ["grep", "vllm"]), "")
+        self.assertEqual(classify_dcc_app("grep", ["grep", "vllm"]), ("", ""))
+
+        self.assertEqual(classify_process_tag("python3", ["python3", "-m", "vllm.entrypoints.openai.api_server"]), "LLM")
+        self.assertEqual(classify_process_tag("houdinifx", ["/opt/hfs20.5/bin/houdinifx", "shot.hip"]), "DCC")
+        self.assertEqual(
+            classify_dcc_app("houdinifx", ["/opt/hfs20.5/bin/houdinifx", "shot.hip"]),
+            ("Houdini FX", "SIM/COOK"),
+        )
+
+    def test_r1_auto_profile_pause_and_dock_exit_refresh(self) -> None:
+        """Manual UI tweaks pause Auto-Profile until toggle_auto_profile(); exiting dock mode refreshes main widgets."""
+        app = QApplication.instance() or QApplication([])
+        cfg = RigbayConfig(
+            show_tray=False,
+            kwin_blur=False,
+            boot_animation=False,
+            design="romulus",
+            palette="auto",
+            auto_profile=True,
+            _ephemeral=True,
+        )
+        win = RigbayWindow(cfg)
+        try:
+            win.show()
+            app.processEvents()
+
+            win._handle_auto_profile("DCC")
+            win._handle_auto_profile("DCC")
+            self.assertEqual(win._cfg.active_view, "DCC")
+
+            # Manual UI tweak pauses Auto-Profile override for session
+            win.set_design("lcars")
+            self.assertTrue(win._auto_profile_paused)
+            for _ in range(6):
+                win._handle_auto_profile("IDLE")
+            self.assertEqual(win._design.id, "lcars")
+
+            # Toggling auto_profile off & back on resets pause
+            win.toggle_auto_profile()
+            self.assertFalse(win._cfg.auto_profile)
+            win.toggle_auto_profile()
+            self.assertTrue(win._cfg.auto_profile)
+            self.assertFalse(win._auto_profile_paused)
+
+            win._handle_auto_profile("DCC")
+            win._handle_auto_profile("DCC")
+            self.assertEqual(win._cfg.design, "braun")
+            win._cfg.auto_profile = False
+
+            # Entering dock mode skips hidden main-window updates; exiting dock mode refreshes stale telemetry
+            win.set_dock_mode(True)
+            app.processEvents()
+            self.assertFalse(win.isVisible())
+            win.set_caution_override(["GPU0 91°C"], "gpu:0")
+            win.tick()
+            app.processEvents()
+            self.assertFalse(win._caution.isVisible())
+
+            win.set_dock_mode(False)
+            app.processEvents()
+            self.assertTrue(win.isVisible())
+            self.assertTrue(win._caution.isVisible())
+            win.set_caution_override(None)
+        finally:
+            win._quitting = True
+            win.close()
+            app.processEvents()
+
+    def test_r1_cli_session_only_profile_precedence_and_unknown_profile(self) -> None:
+        """CLI overrides never overwrite config.json, --profile respects explicit CLI flags, and unknown --profile fails."""
+        import json
+        from pathlib import Path
+        import tempfile
+        from unittest.mock import patch
+        from rigbay.__main__ import main as cli_main
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as td:
+            cfg_file = Path(td) / "config.json"
+            original = {
+                "config_version": 3,
+                "design": "romulus",
+                "palette": "romulus-crt",
+                "opacity": 0.82,
+                "window_mode": "top",
+                "show_tray": False,
+                "kwin_blur": False,
+                "boot_animation": False,
+            }
+            cfg_file.write_text(json.dumps(original, indent=2) + "\n", encoding="utf-8")
+
+            captured_wins: list[RigbayWindow] = []
+            orig_show = RigbayWindow.show
+
+            def _capture_show(self_win: RigbayWindow) -> None:
+                captured_wins.append(self_win)
+                orig_show(self_win)
+
+            def _fake_exec() -> int:
+                for w in captured_wins:
+                    w.quit_app()
+                return 0
+
+            with (
+                patch("rigbay.config.config_path", return_value=cfg_file),
+                patch("PyQt6.QtWidgets.QApplication", return_value=app),
+                patch.object(app, "exec", side_effect=_fake_exec),
+                patch.object(app, "quit"),
+                patch.object(RigbayWindow, "show", _capture_show),
+            ):
+                rc = cli_main(["--design", "nerv", "--opacity", "0.60", "--profile", "LCARS BRIDGE"])
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(captured_wins), 1)
+            win = captured_wins[0]
+            self.assertEqual(win._design.id, "nerv")
+            self.assertAlmostEqual(win._cfg.opacity, 0.60, places=2)
+            # Disk config must retain original values (session-only CLI overrides!)
+            on_disk = json.loads(cfg_file.read_text(encoding="utf-8"))
+            self.assertEqual(on_disk["design"], "romulus")
+            self.assertAlmostEqual(on_disk["opacity"], 0.82, places=2)
+            self.assertEqual(on_disk["window_mode"], "top")
+
+            with (
+                patch("rigbay.config.config_path", return_value=cfg_file),
+                patch("PyQt6.QtWidgets.QApplication", return_value=app),
+            ):
+                bad_rc = cli_main(["--profile", "NO_SUCH_PROFILE_XYZ"])
+            self.assertNotEqual(bad_rc, 0)
+            on_disk_after = json.loads(cfg_file.read_text(encoding="utf-8"))
+            self.assertEqual(on_disk_after["design"], "romulus")
 
 
 if __name__ == "__main__":

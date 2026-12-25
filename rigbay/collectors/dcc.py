@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 import glob
 import os
@@ -16,7 +17,7 @@ import time
 
 import psutil
 
-from .gpu import GpuMetrics, classify_process_tag
+from .gpu import GpuMetrics, classify_process_tag, extract_process_targets
 from .llm import LlmMetrics
 from .storage import _dir_size_fast
 
@@ -30,6 +31,7 @@ class TopProcessEntry:
     ram_gib: float
     vram_mib: float = 0.0
     tag: str = ""  # "DCC" | "LLM" | "GAME" | ""
+    create_time: float = 0.0
 
 
 @dataclass
@@ -88,14 +90,25 @@ _DCC_RULES: list[tuple[re.Pattern[str], str, str]] = [
 ]
 
 
-def classify_dcc_app(comm: str, cmdline: str = "") -> tuple[str, str]:
-    """Identify VFX/3D DCC app and pipeline role from process comm + cmdline."""
-    clean_comm = comm[:-4] if comm.lower().endswith(".exe") else comm
-    hay = f"{clean_comm} {cmdline}".strip()
-    if not hay:
+_ARNOLD_KICK_RE = re.compile(r"^kick$", re.IGNORECASE)
+_ARNOLD_HINT_RE = re.compile(r"arnold|\.ass(?:\b|$)", re.IGNORECASE)
+
+
+def classify_dcc_app(comm: str, cmdline: str | Sequence[str] = "") -> tuple[str, str]:
+    """Identify VFX/3D DCC app and pipeline role from executable basename + interpreter target."""
+    targets = extract_process_targets(comm, cmdline)
+    candidates = [c for c in (targets.comm_base, targets.argv0_base, targets.interp_base, targets.interp_target) if c]
+    if not candidates:
         return "", ""
+    cmdline_str = cmdline if isinstance(cmdline, str) else " ".join(str(a) for a in cmdline)
     for rx, app_name, role in _DCC_RULES:
-        if rx.search(clean_comm) or rx.search(hay):
+        if app_name == "Arnold":
+            if any(_ARNOLD_KICK_RE.match(c) for c in (targets.comm_base, targets.argv0_base, targets.interp_base)) and (
+                _ARNOLD_HINT_RE.search(targets.argv0) or _ARNOLD_HINT_RE.search(cmdline_str)
+            ):
+                return app_name, role
+            continue
+        if any(rx.search(c) for c in candidates):
             return app_name, role
     return "", ""
 
@@ -497,17 +510,23 @@ class ProcessDccCollector:
             if ram_gib < 0.03 and cpu_pct < 0.8 and vram_mib < 25.0:
                 continue
 
-            cmdline = ""
+            cmdline_list: list[str] = []
             try:
-                cmdline_list = proc.cmdline() or []
-                cmdline = " ".join(str(a) for a in cmdline_list[:6])
+                cmdline_list = [str(a) for a in (proc.cmdline() or [])[:6] if a]
             except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
-                cmdline = ""
+                cmdline_list = []
+            cmdline = " ".join(cmdline_list)
 
-            dcc_app, dcc_role = classify_dcc_app(comm, cmdline)
+            ct_fn = getattr(proc, "create_time", None)
+            try:
+                create_time = float(ct_fn() or 0.0) if callable(ct_fn) else 0.0
+            except (psutil.Error, OSError, TypeError, ValueError):
+                create_time = 0.0
+
+            dcc_app, dcc_role = classify_dcc_app(comm, cmdline_list)
             tag = gpu_tag_by_pid.get(pid, "")
             if not tag:
-                tag = "DCC" if dcc_app else classify_process_tag(comm, cmdline)
+                tag = "DCC" if dcc_app else classify_process_tag(comm, cmdline_list)
 
             if tag == "GAME" and (vram_mib >= 128.0 or cpu_pct >= 6.0):
                 has_game = True
@@ -545,6 +564,7 @@ class ProcessDccCollector:
                     ram_gib=round(ram_gib, 2),
                     vram_mib=round(vram_mib, 0),
                     tag=tag,
+                    create_time=create_time,
                 )
             )
 

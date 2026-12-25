@@ -326,7 +326,7 @@ def run_verify(live: bool, out_dir: Path, opacity: float = 0.55) -> int:
     fmt.setAlphaBufferSize(8)
     QSurfaceFormat.setDefaultFormat(fmt)
 
-    app = QApplication([sys.argv[0]])
+    app = QApplication.instance() or QApplication([sys.argv[0]])
     app.setStyle("Fusion")
 
     from ..ui.main_window import RigbayWindow
@@ -429,6 +429,7 @@ def run_verify(live: bool, out_dir: Path, opacity: float = 0.55) -> int:
     results: list[ModeResult] = []
     sheet_panels: list[tuple[str, QImage]] = []
     primary_saved = False
+    any_capture_failed = False
 
     for mode in modes:
         win.set_opacity_mode(mode)
@@ -457,6 +458,7 @@ def run_verify(live: bool, out_dir: Path, opacity: float = 0.55) -> int:
         win_op_expected = opacity if mode == "window" else 1.0
         sim_img = _composite_reference(backdrop_img, qt_grab, win_op_expected)
 
+        capture_failed = False
         if live:
             raw_live = grab_x11_root_region(cpx, cpy, cpw, cph) or _capture_live_screen_region(
                 cpx, cpy, cpw, cph, out_dir / f"_tmp_live_{mode}.png"
@@ -464,30 +466,40 @@ def run_verify(live: bool, out_dir: Path, opacity: float = 0.55) -> int:
             if raw_live is not None:
                 live_img = raw_live.scaled(gw, gh, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
             else:
-                live_img = sim_img
+                capture_failed = True
+                any_capture_failed = True
+                live_img = QImage(gw, gh, QImage.Format.Format_ARGB32)
+                live_img.fill(QColor(32, 0, 0, 255))
         else:
             live_img = sim_img
 
-        bleed = _measure_checkerboard_bleed(live_img)
-        mae, heat = _image_mae_and_heatmap(sim_img, live_img)
-
-        if mode == "off":
-            passed = internal_alpha >= 250.0 and bleed <= 2.0
-            reason = (
-                f"PASS: 100% solid opaque (alpha={internal_alpha:.0f}, bleed={bleed:.1f}%)"
-                if passed
-                else f"FAIL: expected solid opaque in off mode (alpha={internal_alpha:.0f}, bleed={bleed:.1f}%)"
-            )
+        if capture_failed:
+            bleed = 0.0
+            mae = 255.0
+            heat = live_img
+            passed = False
+            reason = "FAIL: live screen capture failed (no compositor/capture tool available)"
         else:
-            passed = bleed >= 12.0
-            if passed:
-                reason = f"PASS: real backdrop bleed={bleed:.1f}% (MAE vs ref={mae})"
-            elif live and diag.is_x11 and not diag.compositor_active:
-                reason = "INFO: X11 compositor is OFF — Glass/Window require KDE Compositor or Wayland (use Mode: Off for solid)"
-            elif live and diag.is_x11 and diag.window_depth != 32 and mode == "glass":
-                reason = f"FAIL: X11 assigned {diag.window_depth}-bit opaque visual instead of 32-bit ARGB"
+            bleed = _measure_checkerboard_bleed(live_img)
+            mae, heat = _image_mae_and_heatmap(sim_img, live_img)
+
+            if mode == "off":
+                passed = internal_alpha >= 250.0 and bleed <= 2.0
+                reason = (
+                    f"PASS: 100% solid opaque (alpha={internal_alpha:.0f}, bleed={bleed:.1f}%)"
+                    if passed
+                    else f"FAIL: expected solid opaque in off mode (alpha={internal_alpha:.0f}, bleed={bleed:.1f}%)"
+                )
             else:
-                reason = f"FAIL: backdrop bleed={bleed:.1f}% (<12% threshold); check compositor / KWin window rules"
+                passed = bleed >= 12.0
+                if passed:
+                    reason = f"PASS: real backdrop bleed={bleed:.1f}% (MAE vs ref={mae})"
+                elif live and diag.is_x11 and not diag.compositor_active:
+                    reason = "INFO: X11 compositor is OFF — Glass/Window require KDE Compositor or Wayland (use Mode: Off for solid)"
+                elif live and diag.is_x11 and diag.window_depth != 32 and mode == "glass":
+                    reason = f"FAIL: X11 assigned {diag.window_depth}-bit opaque visual instead of 32-bit ARGB"
+                else:
+                    reason = f"FAIL: backdrop bleed={bleed:.1f}% (<12% threshold); check compositor / KWin window rules"
 
         results.append(
             ModeResult(
@@ -511,7 +523,10 @@ def run_verify(live: bool, out_dir: Path, opacity: float = 0.55) -> int:
             sheet_panels = [
                 ("1. CALIBRATION BACKDROP", backdrop_img),
                 ("2. SIMULATED REFERENCE (QT)", sim_img),
-                (f"3. ACTUAL LIVE ({mode.upper()})" if live else "3. OFFLINE COMPOSITE", live_img),
+                (
+                    "3. LIVE CAPTURE FAILED" if capture_failed else (f"3. ACTUAL LIVE ({mode.upper()})" if live else "3. OFFLINE COMPOSITE"),
+                    live_img,
+                ),
                 (f"4. DIFF x3 (MAE={mae})", heat),
             ]
 
@@ -545,6 +560,7 @@ def run_verify(live: bool, out_dir: Path, opacity: float = 0.55) -> int:
         "mode": "live" if live else "offline",
         "environment": env_info,
         "click_collapse_passed": click_collapse_ok,
+        "capture_failed": any_capture_failed,
         "results": [asdict(r) for r in results],
         "xprop_test_window": xprop_dump,
         "comparison_sheet": str(sheet_path),
@@ -567,7 +583,7 @@ def run_verify(live: bool, out_dir: Path, opacity: float = 0.55) -> int:
         r for r in results
         if not (live and is_x11_live and not r.x11_compositor_active and r.mode != "off")
     ]
-    all_ok = click_collapse_ok and bool(expected_results) and all(r.passed for r in expected_results)
+    all_ok = click_collapse_ok and not any_capture_failed and bool(expected_results) and all(r.passed for r in expected_results)
     return 0 if all_ok else 2
 
 

@@ -77,6 +77,8 @@ class GpuModuleBody(QWidget):
         self._palette = palette
         self._last_llm_endpoint = ""
         self._last_llm_engine = ""
+        self._last_gpu: GpuMetrics | None = None
+        self._last_llm: LlmMetrics | None = None
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
 
         lay = QVBoxLayout(self)
@@ -211,6 +213,14 @@ class GpuModuleBody(QWidget):
 
     def update_gpu(self, g: GpuMetrics, llm: LlmMetrics | None = None, animate: bool = True) -> tuple[str, str | None]:
         """Update widgets and return (collapsed_header_summary, optional_alert_color)."""
+        self._last_gpu = g
+        self._last_llm = llm
+        self._scope.push(g.util_gpu_pct, g.vram_pct)
+        if llm is not None and llm.active:
+            self._llm_scope.push(llm.tok_per_s, llm.prompt_tok_per_s)
+        return self._render_gpu(g, llm, animate=animate)
+
+    def _render_gpu(self, g: GpuMetrics, llm: LlmMetrics | None = None, animate: bool = True) -> tuple[str, str | None]:
         pal = self._palette
 
         # Core
@@ -242,8 +252,6 @@ class GpuModuleBody(QWidget):
         p_col = pal.hot if pwr_pct >= 94 else (pal.warn if pwr_pct >= 82 else pal.text_secondary)
         self._b_pwr.set_value(pwr_pct, color_start=pal.text_secondary, color_end=p_col, animate=animate)
         set_style_cached(self._v_pwr, f"color: {p_col};")
-
-        self._scope.push(g.util_gpu_pct, vpct)
 
         # Active LLM / Game / Process banner — monochrome phosphor frame
         banner_txt = ""
@@ -281,7 +289,6 @@ class GpuModuleBody(QWidget):
         if llm is not None and llm.active:
             self._last_llm_endpoint = llm.endpoint
             self._last_llm_engine = llm.engine
-            self._llm_scope.push(llm.tok_per_s, llm.prompt_tok_per_s)
             if llm.status == "AUTH":
                 ltxt = f"⚡ {llm.engine} · RMB → SET API KEY FOR TOK/S"
                 lcol = pal.warn
@@ -354,6 +361,8 @@ class GpuModuleBody(QWidget):
         self._scope.set_colors(palette.accent, palette.accent2)
         self._llm_scope.apply_theme(palette, min(4.0, srad))
         self._llm_scope.set_colors(palette.accent2, palette.accent)
+        if self._last_gpu is not None:
+            self._render_gpu(self._last_gpu, self._last_llm, animate=False)
 
     def apply_theme(self, palette: ThemePalette) -> None:
         self.apply_design_and_theme(DESIGNS["romulus"], palette)
@@ -526,6 +535,7 @@ class ThermalsModuleBody(QWidget):
     def __init__(self, palette: ThemePalette, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._palette = palette
+        self._last_avail_gib: float | None = None
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self._grid = QGridLayout(self)
         self._grid.setContentsMargins(0, 0, 0, 0)
@@ -533,8 +543,10 @@ class ThermalsModuleBody(QWidget):
         self._grid.setVerticalSpacing(3)
         self._row_sig: tuple = ()
         self._cells: list[tuple[QLabel, QLabel]] = []
+        self._last_sys_snap: SystemSnapshot | None = None
 
     def update_thermals(self, sys_snap: SystemSnapshot) -> tuple[str, str | None]:
+        self._last_sys_snap = sys_snap
         pal = self._palette
         rows: list[tuple[str, str, str]] = []
 
@@ -593,9 +605,16 @@ class ThermalsModuleBody(QWidget):
             bits.append(f"{len(sys_snap.fans)} FAN" + ("S" if len(sys_snap.fans) != 1 else ""))
         return " · ".join(bits) or "NOMINAL", None
 
-    def apply_theme(self, palette: ThemePalette) -> None:
+    def apply_design_and_theme(self, design: UIDesignSpec, palette: ThemePalette) -> None:
         self._palette = palette
-        self._row_sig = ()
+        if self._last_sys_snap is not None:
+            self.update_thermals(self._last_sys_snap)
+        else:
+            for lk, _lv in self._cells:
+                set_style_cached(lk, f"color: {palette.text_muted};")
+
+    def apply_theme(self, palette: ThemePalette) -> None:
+        self.apply_design_and_theme(DESIGNS["romulus"], palette)
 
 
 # ==============================================================================
@@ -609,6 +628,7 @@ class MemoryModuleBody(QWidget):
     def __init__(self, palette: ThemePalette, has_swap: bool = True, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._palette = palette
+        self._last_avail_gib: float | None = None
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
 
         lay = QVBoxLayout(self)
@@ -654,6 +674,7 @@ class MemoryModuleBody(QWidget):
         pal = self._palette
 
         self._used.setText(f"USED {mem.used_app_gib:.1f} / {mem.total_gib:.1f} GiB ({mem.used_pct:.0f}%)")
+        self._last_avail_gib = mem.available_gib
         av_col = pal.hot if mem.available_gib < 4.0 else (pal.warn if mem.available_gib < 10.0 else pal.ok)
         self._avail.setText(f"AVAIL {mem.available_gib:.1f} GiB")
         set_style_cached(self._avail, f"color: {av_col};")
@@ -690,6 +711,9 @@ class MemoryModuleBody(QWidget):
         self._sw_val.setStyleSheet(f"color: {palette.text_secondary};")
         self._bar.apply_theme(palette, bs)
         self._sw_bar.apply_theme(palette, bs)
+        if self._last_avail_gib is not None:
+            av_col = palette.hot if self._last_avail_gib < 4.0 else (palette.warn if self._last_avail_gib < 10.0 else palette.ok)
+            set_style_cached(self._avail, f"color: {av_col};")
 
     def apply_theme(self, palette: ThemePalette) -> None:
         self.apply_design_and_theme(DESIGNS["romulus"], palette)
@@ -706,6 +730,7 @@ class BatteryModuleBody(QWidget):
     def __init__(self, palette: ThemePalette, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._palette = palette
+        self._last_avail_gib: float | None = None
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -845,6 +870,7 @@ class StorageIoModuleBody(QWidget):
         super().__init__(parent)
         self._palette = palette
         self._bar_style = "blocks"
+        self._last_sto: StorageSnapshot | None = None
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self._disk_rows: list[tuple[QLabel, QLabel, QLabel]] = []
         self._mount_rows: list[_MountRow] = []
@@ -885,12 +911,16 @@ class StorageIoModuleBody(QWidget):
         self.apply_theme(palette)
 
     def update_storage(self, sto: StorageSnapshot, animate: bool = True) -> tuple[str, str | None]:
+        self._last_sto = sto
+        self._scope.push(sto.total_read_iops, sto.total_write_iops)
+        return self._render_storage(sto, animate=animate)
+
+    def _render_storage(self, sto: StorageSnapshot, animate: bool = True) -> tuple[str, str | None]:
         pal = self._palette
         tot_iops = sto.total_read_iops + sto.total_write_iops
         self._r_iops.setText(f"R {sto.total_read_iops:5.0f} IOPS")
         self._w_iops.setText(f"W {sto.total_write_iops:5.0f} IOPS")
         self._tput.setText(f"R {sto.total_read_mb_s:.1f} · W {sto.total_write_mb_s:.1f} MB/s")
-        self._scope.push(sto.total_read_iops, sto.total_write_iops)
 
         # Physical disks
         if len(self._disk_rows) != len(sto.disks):
@@ -972,6 +1002,8 @@ class StorageIoModuleBody(QWidget):
         self._scope.set_colors(palette.accent, palette.accent2)
         for r in self._mount_rows:
             r.apply_theme(palette, design.bar_style)
+        if self._last_sto is not None:
+            self._render_storage(self._last_sto, animate=False)
 
     def apply_theme(self, palette: ThemePalette) -> None:
         self.apply_design_and_theme(DESIGNS["romulus"], palette)
@@ -989,6 +1021,8 @@ class NetworkModuleBody(QWidget):
         super().__init__(parent)
         self._palette = palette
         self._svc_sig: tuple = ()
+        self._svc_tags: list[tuple[StatusTag, str]] = []
+        self._empty_svc_lbl: QLabel | None = None
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
 
         lay = QVBoxLayout(self)
@@ -1044,10 +1078,12 @@ class NetworkModuleBody(QWidget):
         else:
             self._nic_lbl.setText("NO NIC")
 
-        # Update local listening service badges only when list or palette changes
-        sig = tuple((s.port, s.label, s.category, pal.accent, pal.accent2) for s in net.services)
+        # Update local listening service badges only when list changes
+        sig = tuple((s.port, s.label, s.category) for s in net.services)
         if sig != self._svc_sig:
             self._svc_sig = sig
+            self._svc_tags.clear()
+            self._empty_svc_lbl = None
             while self._svc_lay.count():
                 it = self._svc_lay.takeAt(0)
                 w = it.widget()
@@ -1058,17 +1094,20 @@ class NetworkModuleBody(QWidget):
             if not net.services:
                 empty = QLabel("NO KNOWN LOCAL SERVICES LISTENING")
                 empty.setFont(mono_font(7))
-                empty.setStyleSheet(f"color: {pal.text_muted}; background: transparent;")
+                set_style_cached(empty, f"color: {pal.text_muted}; background: transparent;")
+                self._empty_svc_lbl = empty
                 self._svc_lay.addWidget(empty)
             else:
                 for svc in net.services[:5]:
                     col = pal.accent2 if svc.category == "LLM" else (pal.accent if svc.category in ("DEV", "WEB") else pal.text_secondary)
                     tag = StatusTag(f":{svc.port} {svc.label}", col)
                     tag.setToolTip(f"Listening on {svc.addr}:{svc.port} [{svc.category}]")
+                    self._svc_tags.append((tag, svc.category))
                     self._svc_lay.addWidget(tag)
                 if len(net.services) > 5:
                     more = StatusTag(f"+{len(net.services) - 5}", pal.text_muted)
                     more.setToolTip("\n".join(f"{s.addr}:{s.port} {s.label}" for s in net.services[5:]))
+                    self._svc_tags.append((more, "MORE"))
                     self._svc_lay.addWidget(more)
             self._svc_lay.addStretch(1)
 
@@ -1082,13 +1121,24 @@ class NetworkModuleBody(QWidget):
 
     def apply_design_and_theme(self, design: UIDesignSpec, palette: ThemePalette) -> None:
         self._palette = palette
-        self._svc_sig = ()
         srad = min(6.0, float(design.card_radius) * 0.7)
         self._rx_lbl.setStyleSheet(f"color: {palette.accent};")
         self._tx_lbl.setStyleSheet(f"color: {palette.accent2};")
         self._nic_lbl.setStyleSheet(f"color: {palette.text_muted};")
         self._scope.apply_theme(palette, srad)
         self._scope.set_colors(palette.accent, palette.accent2)
+        if self._empty_svc_lbl is not None:
+            set_style_cached(self._empty_svc_lbl, f"color: {palette.text_muted}; background: transparent;")
+        for tag, cat in self._svc_tags:
+            if cat == "LLM":
+                col = palette.accent2
+            elif cat in ("DEV", "WEB"):
+                col = palette.accent
+            elif cat == "MORE":
+                col = palette.text_muted
+            else:
+                col = palette.text_secondary
+            tag.set_tag_color(col)
 
     def apply_theme(self, palette: ThemePalette) -> None:
         self.apply_design_and_theme(DESIGNS["romulus"], palette)
@@ -1214,40 +1264,71 @@ class _ProcRow(QFrame):
             QMessageBox.StandardButton.Cancel,
         )
         if ans == QMessageBox.StandardButton.Yes:
-            # Guard against PID reuse while the confirmation dialog was open
+            # Guard against PID reuse while the confirmation dialog was open; fail CLOSED on inspection errors.
             try:
                 import psutil
 
                 proc = psutil.Process(entry.pid)
-                live_name = (proc.name() or "").lower()
+                exp_ct = float(getattr(entry, "create_time", 0.0) or 0.0)
+                if exp_ct > 0.0:
+                    live_ct = float(proc.create_time())
+                    if abs(live_ct - exp_ct) >= 1.0:
+                        QMessageBox.warning(
+                            self,
+                            "Process Changed",
+                            f"PID {entry.pid} start time changed (PID reused); aborting SIGTERM.",
+                        )
+                        return
+                live_name = (proc.name() or "").strip().lower()
                 try:
-                    live_cmd = " ".join(proc.cmdline() or []).lower()
-                except Exception:
-                    live_cmd = live_name
-                exp_name = entry.name.lower()
-                exp_cmd = entry.cmd_short.lower()
-                matches = (
-                    (live_name and live_name == exp_name)
-                    or (live_name and live_name in exp_cmd)
-                    or (exp_cmd and exp_cmd[:24] in live_cmd)
+                    live_argv = [str(a) for a in (proc.cmdline() or []) if a]
+                except psutil.AccessDenied:
+                    live_argv = []
+            except (psutil.Error, OSError) as exc:
+                QMessageBox.warning(self, "Terminate Failed", f"Could not verify PID {entry.pid}: {exc}")
+                return
+
+            live_exe = os.path.basename(live_argv[0]).lower() if live_argv else ""
+            live_cmd = " ".join(live_argv).lower() if live_argv else live_name
+            exp_name = entry.name.strip().lower()
+            exp_cmd = entry.cmd_short.strip().lower()
+            exp_parts = exp_cmd.split() if exp_cmd else []
+            exp_exe = os.path.basename(exp_parts[0]).lower() if exp_parts else ""
+
+            def _strip_exe(s: str) -> str:
+                return s[:-4] if s.endswith(".exe") else s
+
+            exp_base = _strip_exe(exp_exe)
+            live_base = _strip_exe(live_exe)
+            live_name_base = _strip_exe(live_name)
+            interp_names = {"python", "python3", "bash", "sh", "zsh", "dash", "env", "node", "ruby", "perl", "wine", "wine64"}
+            is_interp = exp_base in interp_names or exp_base.startswith("python3.")
+
+            if is_interp and exp_cmd:
+                matches = bool(
+                    live_cmd == exp_cmd
+                    or live_cmd.startswith(exp_cmd + " ")
+                    or (len(exp_cmd) >= 40 and live_cmd.startswith(exp_cmd))
                 )
-                if not matches:
-                    QMessageBox.warning(
-                        self,
-                        "Process Changed",
-                        f"PID {entry.pid} is now '{proc.name()}' instead of '{entry.name}'; aborting SIGTERM.",
-                    )
-                    return
-            except Exception:
-                pass
+            else:
+                matches = bool(
+                    (live_name and live_name == exp_name)
+                    or (exp_base and (exp_base == live_name_base or exp_base == live_base))
+                    or (exp_cmd and (live_cmd == exp_cmd or live_cmd.startswith(exp_cmd + " ")))
+                )
+            if not matches:
+                QMessageBox.warning(
+                    self,
+                    "Process Changed",
+                    f"PID {entry.pid} is now '{live_name}' instead of '{entry.name}'; aborting SIGTERM.",
+                )
+                return
             try:
                 if IS_WINDOWS:
-                    import psutil
-
-                    psutil.Process(entry.pid).terminate()
+                    proc.terminate()
                 else:
                     os.kill(entry.pid, signal.SIGTERM)
-            except Exception as exc:
+            except (psutil.Error, OSError) as exc:
                 QMessageBox.warning(self, "Terminate Failed", f"Could not signal PID {entry.pid}: {exc}")
 
 
@@ -1407,6 +1488,14 @@ class TopProcessesDccModuleBody(QWidget):
         for r in self._rows:
             r.apply_theme(palette, design.bar_style)
         if self._last_snap is not None:
+            if self._last_snap.active_dccs:
+                set_style_cached(
+                    self._dcc_bar,
+                    f"color: {palette.ok}; background: {hex_rgba(palette.ok, 0.13)};"
+                    f"border-left: 3px solid {palette.ok}; padding: 2px 6px;",
+                )
+            if self._last_snap.shader_workers > 0:
+                self._shader_tag.set_tag_color(palette.warn)
             self._render_rows(self._last_snap, animate=False)
 
     def apply_theme(self, palette: ThemePalette) -> None:

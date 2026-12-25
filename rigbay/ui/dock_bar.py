@@ -385,8 +385,10 @@ class EdgeDockBar(QWidget):
         self._has_caution = bool(caution_alerts)
         self._caution_dot.setVisible(self._has_caution)
         if self._has_caution:
-            self._caution_dot.setToolTip("CAUTION: " + " · ".join(caution_alerts))
-            self._caution_dot.setStyleSheet(f"color: {pal.hot}; background: transparent;")
+            tip = "CAUTION: " + " · ".join(caution_alerts)
+            if tip != self._caution_dot.toolTip():
+                self._caution_dot.setToolTip(tip)
+            set_style_cached(self._caution_dot, f"color: {pal.hot}; background: transparent;")
 
     def step_animation(self, dt: float, elapsed: float) -> None:
         self._pulse = 0.5 + 0.5 * math.sin(elapsed * 4.5)

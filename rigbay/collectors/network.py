@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
+import re
 import sys
 import time
 
@@ -11,7 +12,6 @@ import psutil
 
 
 SKIP_IFACE_PREFIXES = (
-    "lo",
     "docker",
     "veth",
     "br-",
@@ -81,8 +81,13 @@ class NetworkSnapshot:
     services: list[ListeningService] = field(default_factory=list)
 
 
+_LO_NUM_RE = re.compile(r"^lo\d+$")
+
+
 def _is_skipped_iface(name: str) -> bool:
-    low = name.lower()
+    low = name.strip().lower()
+    if low == "lo" or _LO_NUM_RE.match(low) or "loopback" in low:
+        return True
     return any(low == p or low.startswith(p) for p in SKIP_IFACE_PREFIXES)
 
 

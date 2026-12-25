@@ -273,9 +273,12 @@ class TestCollectors(unittest.TestCase):
         self.assertEqual(classify_dcc_app("bash", "/bin/bash"), ("", ""))
 
         pc = ProcessDccCollector(poll_interval_s=1.0, scan_caches=False)
-        snap = pc.sample(gpus=[], llm=None, force=True)
-        self.assertIsInstance(snap.top_ram, list)
-        self.assertIn(snap.workload_mode, ("DCC", "GAME", "LLM", "IDLE"))
+        try:
+            snap = pc.sample(gpus=[], llm=None, force=True)
+            self.assertIsInstance(snap.top_ram, list)
+            self.assertIn(snap.workload_mode, ("DCC", "GAME", "LLM", "IDLE"))
+        finally:
+            pc.stop()
 
         gc = GpuCollector()
         sc = SystemCollector()
@@ -312,6 +315,10 @@ class TestHeadlessModularUI(unittest.TestCase):
             palette="auto",
             opacity=0.68,
             opacity_mode="window",
+            warn_gpu_temp_c=105.0,
+            warn_cpu_temp_c=110.0,
+            warn_vram_pct=100.0,
+            warn_nvme_temp_c=95.0,
             warn_ram_avail_gib=0.5,
             _ephemeral=True,
         )
@@ -511,6 +518,7 @@ class TestHeadlessModularUI(unittest.TestCase):
             self.assertNotIn("MYRIG", win._cfg.custom_views)
 
             # 5) Verify single-letter shortcuts do NOT steal typing when QLineEdit has focus
+            from unittest.mock import patch
             from PyQt6.QtGui import QShortcut
             win.set_design("romulus")
             win.activateWindow()
@@ -520,10 +528,20 @@ class TestHeadlessModularUI(unittest.TestCase):
             self.assertTrue(win._cmd_palette.isVisible())
             d_shortcuts = [sc for sc in win.findChildren(QShortcut) if sc.key().toString() == "D"]
             self.assertTrue(len(d_shortcuts) >= 1)
+            if QApplication.activeWindow() is win:
+                self.assertTrue(
+                    win._cmd_palette._input.hasFocus(),
+                    "Command palette QLineEdit must hold focus when window is active",
+                )
             if win._cmd_palette._input.hasFocus():
                 d_shortcuts[0].activated.emit()
                 app.processEvents()
                 self.assertEqual(win._design.id, "romulus", "Shortcut must not fire while QLineEdit has focus")
+            else:
+                with patch.object(QApplication, "focusWidget", return_value=win._cmd_palette._input):
+                    d_shortcuts[0].activated.emit()
+                    app.processEvents()
+                    self.assertEqual(win._design.id, "romulus", "Shortcut must not fire while QLineEdit has focus")
             win._cmd_palette.close_palette()
             app.processEvents()
 
@@ -1061,7 +1079,7 @@ class TestHeadlessModularUI(unittest.TestCase):
         from rigbay.collectors.llm import LlmCollector
         from rigbay.collectors.network import parse_proc_net_tcp
         from rigbay.desktop import _quote_desktop_arg
-        from rigbay.theme import get_design, get_theme
+        from rigbay.theme import get_theme
         from rigbay.ui.modules import GpuModuleBody, _ProcRow
 
         # 1) SSRF guard: LlmCollector blocks file:// and ftp:// schemes
@@ -1414,22 +1432,50 @@ class TestHeadlessModularUI(unittest.TestCase):
             app.processEvents()
             snap = win._last_sample
             assert snap is not None
-            # 4) Steady-state UI tick triggers zero redundant setStyleSheet calls on any child widget!
+            # 4) Steady-state UI tick triggers zero redundant setStyleSheet calls on any child widget,
+            # including top-level win._dock_bar and its children (both normal and dock_mode=True + caution)!
             # Patch per-instance (never QWidget class) so PyQt6 SIP descriptors remain untouched.
             calls: list[str] = []
-            widgets = [win, *win.findChildren(QWidget)]
-            for w in widgets:
-                orig_bound = w.setStyleSheet
+            patched_orig: list[tuple[QWidget, object]] = []
 
-                def _make_spy(wname: str, fn):
-                    def _spy(css):
-                        calls.append(wname)
-                        return fn(css)
-                    return _spy
+            def _install_spy(root_widgets: list[QWidget]) -> None:
+                seen_ids = {id(w) for w, _ in patched_orig}
+                for w in root_widgets:
+                    if id(w) in seen_ids:
+                        continue
+                    seen_ids.add(id(w))
+                    orig_bound = w.setStyleSheet
+                    patched_orig.append((w, orig_bound))
 
-                w.setStyleSheet = _make_spy(type(w).__name__, orig_bound)  # type: ignore[method-assign]
+                    def _make_spy(wname: str, fn):
+                        def _spy(css):
+                            calls.append(wname)
+                            return fn(css)
+                        return _spy
+
+                    w.setStyleSheet = _make_spy(type(w).__name__, orig_bound)  # type: ignore[method-assign]
+
+            _install_spy([win, *win.findChildren(QWidget), win._dock_bar, *win._dock_bar.findChildren(QWidget)])
             win._apply_telemetry(*snap, animate=False)
             self.assertEqual(len(calls), 0, f"Expected 0 redundant setStyleSheet calls on steady tick, got {calls}")
+
+            win.set_caution_override(["GPU0 88°C"], "gpu:0")
+            win.set_dock_mode(True)
+            win.tick()
+            win.tick()
+            app.processEvents()
+            dock_snap = win._last_sample
+            assert dock_snap is not None
+            calls.clear()
+            _install_spy([win, *win.findChildren(QWidget), win._dock_bar, *win._dock_bar.findChildren(QWidget)])
+            win._apply_telemetry(*dock_snap, animate=False)
+            self.assertEqual(
+                len(calls),
+                0,
+                f"Expected 0 redundant setStyleSheet calls in dock_mode with active caution, got {calls}",
+            )
+            win.set_caution_override(None)
+            win.set_dock_mode(False)
         finally:
             win.close()
             app.processEvents()

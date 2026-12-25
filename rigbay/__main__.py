@@ -9,6 +9,7 @@ import signal
 import stat
 import sys
 import tempfile
+from typing import Any
 
 from . import __version__
 from .config import RigbayConfig, config_dir
@@ -134,28 +135,49 @@ def _resolve_ipc_server_name() -> str:
     return ""
 
 
-def main(argv: list[str] | None = None) -> int:
-    args = parse_args(argv)
-    if args.uninstall_desktop:
-        removed = uninstall_desktop_integration()
-        if removed:
-            for p in removed:
-                print(f"Removed {p}")
-        else:
-            print("No user desktop entries found for Rigbay.")
-        return 0
-    if args.install_desktop:
-        written = install_desktop_integration(autostart=args.autostart)
-        for p in written:
-            print(f"Installed {p}")
-        return 0
+def _collect_cli_baseline(cfg: RigbayConfig, args: argparse.Namespace) -> dict[str, Any]:
+    """Capture original disk config values for fields overridden by CLI flags."""
+    overridden: set[str] = set()
+    if args.profile:
+        overridden.update(
+            ("active_profile", "design", "palette", "active_view", "expanded", "opacity", "window_mode", "dock_mode")
+        )
+    if args.view:
+        overridden.update(("active_view", "expanded"))
+    flag_map = (
+        (bool(args.design), ("design",)),
+        (bool(args.palette), ("palette",)),
+        (bool(args.accent), ("accent_override",)),
+        (bool(args.mode), ("window_mode",)),
+        (bool(args.dock_edge), ("dock_edge",)),
+        (bool(args.bar), ("dock_mode",)),
+        (bool(args.cpu_view), ("cpu_view",)),
+        (bool(args.peaks), ("show_peaks",)),
+        (args.opacity is not None, ("opacity", "opacity_mode")),
+        (bool(args.opacity_mode), ("opacity_mode",)),
+        (bool(args.opaque), ("opacity_mode", "opacity")),
+        (bool(args.llm_endpoint), ("llm_endpoint",)),
+        (args.refresh_ms is not None, ("refresh_ms",)),
+        (bool(args.no_animations), ("animations",)),
+        (bool(args.no_boot), ("boot_animation",)),
+        (bool(args.no_scanlines), ("scanlines",)),
+        (bool(args.tray or args.no_tray), ("show_tray",)),
+        (bool(args.no_blur), ("kwin_blur",)),
+        (args.bg_image is not None, ("background_image",)),
+        (bool(args.bg_preset), ("background_preset",)),
+    )
+    for active, keys in flag_map:
+        if active:
+            overridden.update(keys)
+    baseline: dict[str, Any] = {}
+    for key in overridden:
+        val = getattr(cfg, key)
+        baseline[key] = dict(val) if isinstance(val, dict) else val
+    return baseline
 
-    from PyQt6.QtGui import QIcon, QSurfaceFormat
-    from PyQt6.QtWidgets import QApplication
-    from .ui.main_window import RigbayWindow
 
-    cfg = RigbayConfig.load()
-
+def _apply_cli_to_cfg(cfg: RigbayConfig, args: argparse.Namespace) -> None:
+    """Apply explicit CLI flags onto cfg before RigbayWindow construction."""
     if args.design:
         cfg.design = args.design
     if args.palette:
@@ -174,6 +196,8 @@ def main(argv: list[str] | None = None) -> int:
         cfg.show_peaks = True
     if args.opacity is not None:
         cfg.opacity = args.opacity
+        if args.opacity < 0.99 and cfg.opacity_mode == "off":
+            cfg.opacity_mode = "glass"
     if args.opacity_mode:
         cfg.opacity_mode = args.opacity_mode
     if args.opaque:
@@ -204,11 +228,57 @@ def main(argv: list[str] | None = None) -> int:
         cfg._ephemeral = True
     cfg.clamp()
 
+
+def _apply_post_profile_overrides(win: Any, cfg: RigbayConfig, args: argparse.Namespace) -> None:
+    """Re-apply explicit CLI flags after --profile so --profile never clobbers explicit flags."""
+    if args.design:
+        win.set_design(args.design, persist=False)
+    if args.palette:
+        win.set_palette(args.palette, persist=False)
+    if args.mode:
+        win.set_window_mode(args.mode, persist=False)
+    if args.opacity_mode:
+        win.set_opacity_mode(args.opacity_mode, persist=False)
+    if args.opacity is not None:
+        win.set_opacity(args.opacity, persist=False)
+    if args.opaque:
+        win.set_opacity_mode("off", persist=False)
+    if args.bar and not cfg.dock_mode:
+        win.set_dock_mode(True, persist=False)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    if args.uninstall_desktop:
+        removed = uninstall_desktop_integration()
+        if removed:
+            for p in removed:
+                print(f"Removed {p}")
+        else:
+            print("No user desktop entries found for Rigbay.")
+        return 0
+    if args.install_desktop:
+        written = install_desktop_integration(autostart=args.autostart)
+        for p in written:
+            print(f"Installed {p}")
+        return 0
+
+    from PyQt6.QtGui import QIcon, QSurfaceFormat
+    from PyQt6.QtWidgets import QApplication
+    from .ui.main_window import RigbayWindow
+
+    cfg = RigbayConfig.load()
+    cli_baseline = {} if args.snapshot else _collect_cli_baseline(cfg, args)
+    was_ephemeral = cfg._ephemeral
+    cfg._ephemeral = True
+    _apply_cli_to_cfg(cfg, args)
+
     fmt = QSurfaceFormat.defaultFormat()
     fmt.setAlphaBufferSize(8)
     QSurfaceFormat.setDefaultFormat(fmt)
 
-    app = QApplication(sys.argv)
+    qt_argv = sys.argv if argv is None else [sys.argv[0], *argv]
+    app = QApplication(qt_argv)
     app.setStyle("Fusion")
     app.setApplicationName("Rigbay")
     app.setDesktopFileName("rigbay")
@@ -258,6 +328,11 @@ def main(argv: list[str] | None = None) -> int:
         pass
 
     win = RigbayWindow(cfg)
+    if cli_baseline:
+        win._cli_baseline = cli_baseline  # type: ignore[attr-defined]
+        win._cli_overridden = set(cli_baseline.keys())  # type: ignore[attr-defined]
+        cfg._cli_baseline = cli_baseline  # type: ignore[attr-defined]
+
     if ipc_server is not None:
         def _on_ipc_conn() -> None:
             conn = ipc_server.nextPendingConnection()
@@ -272,10 +347,22 @@ def main(argv: list[str] | None = None) -> int:
             active_w.activateWindow()
 
         ipc_server.newConnection.connect(_on_ipc_conn)
+
     if args.profile:
-        win.apply_profile(args.profile, animate=False)
+        if not win.apply_profile(args.profile, animate=False, persist=False):
+            valid_profiles = ", ".join(win.all_profiles().keys())
+            print(f"Error: unknown profile {args.profile!r}. Valid profiles: {valid_profiles}", file=sys.stderr)
+            win._quitting = True
+            win.close()
+            return 2
+        _apply_post_profile_overrides(win, cfg, args)
+
     if args.view:
-        win.apply_view(args.view.upper(), animate=False)
+        win.apply_view(args.view.upper(), animate=False, persist=False)
+
+    win._save_debounce_timer.stop()
+    if not args.snapshot:
+        cfg._ephemeral = was_ephemeral
 
     if args.snapshot:
         for _ in range(8):
@@ -288,12 +375,18 @@ def main(argv: list[str] | None = None) -> int:
         target_w.show()
         app.processEvents()
         pm = target_w.grab()
-        pm.save(args.snapshot)
+        if not pm.save(args.snapshot):
+            print(f"Error: failed to write snapshot to {args.snapshot}", file=sys.stderr)
+            win._quitting = True
+            win.close()
+            return 1
+        win._quitting = True
         win.close()
         return 0
 
     if cfg.dock_mode:
-        win.set_dock_mode(True)
+        if not win.dock_bar.isVisible():
+            win.set_dock_mode(True, persist=False)
     else:
         win.show()
     return app.exec()

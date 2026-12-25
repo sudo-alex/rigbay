@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -12,6 +13,8 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+
+from .gpu import extract_process_targets
 
 
 @dataclass
@@ -84,7 +87,7 @@ def parse_prometheus_metrics(text: str) -> tuple[dict[str, float], str]:
             val = float(val_s)
         except ValueError:
             continue
-        if val != val:  # NaN
+        if not math.isfinite(val):
             continue
         if name in ratio_keys:
             metrics[name] = max(metrics.get(name, 0.0), val)
@@ -103,6 +106,40 @@ def _extract_model_from_args(args: list[str]) -> str:
             return shorten_model_name(tok.split("=", 1)[1])
         if tok == "serve" and i + 1 < len(args) and not args[i + 1].startswith("-"):
             return shorten_model_name(args[i + 1])
+    return ""
+
+
+_LLAMA_SERVER_RE = re.compile(r"(?<![a-z0-9_-])llama[-_]?server(?![a-z0-9_-])", re.IGNORECASE)
+_LLAMA_SWAP_RE = re.compile(r"(?<![a-z0-9_-])llama[-_]?swap(?![a-z0-9_-])", re.IGNORECASE)
+_VLLM_EXEC_RE = re.compile(r"(?<![a-z0-9_-])vllm(?![a-z0-9_-])", re.IGNORECASE)
+
+
+def _safe_int_round(val: float | None) -> int:
+    if val is None or not math.isfinite(val):
+        return 0
+    return int(round(val))
+
+
+def _classify_llm_engine_from_args(args: list[str]) -> str:
+    """Identify local LLM server engine from executable basename / interpreter target only."""
+    targets = extract_process_targets("", args)
+    exec_parts = " ".join(p for p in (targets.argv0_base, targets.interp_target, targets.interp_base) if p)
+    if not exec_parts:
+        return ""
+    low_args = [a.lower() for a in args]
+    if _VLLM_EXEC_RE.search(exec_parts) and (
+        "vllm::enginecore" in targets.argv0_base.lower()
+        or any(k in low_args for k in ("serve",))
+        or "api_server" in exec_parts.lower()
+        or "enginecore" in exec_parts.lower()
+    ):
+        return "vLLM"
+    if _LLAMA_SERVER_RE.search(exec_parts):
+        return "llama.cpp"
+    if _LLAMA_SWAP_RE.search(exec_parts):
+        return "llama-swap"
+    if (targets.argv0_base.lower() == "ollama" or targets.interp_base.lower() == "ollama") and "serve" in low_args[1:4]:
+        return "Ollama"
     return ""
 
 
@@ -141,16 +178,7 @@ def _discover_llm_ports_from_proc() -> list[tuple[int, str, str]]:
             return found
 
     for args in arg_lists:
-        joined = " ".join(args).lower()
-        engine = ""
-        if "vllm" in joined and ("serve" in joined or "api_server" in joined or "enginecore" in joined):
-            engine = "vLLM"
-        elif "llama-server" in joined:
-            engine = "llama.cpp"
-        elif "llama-swap" in joined:
-            engine = "llama-swap"
-        elif "ollama" in joined and "serve" in joined:
-            engine = "Ollama"
+        engine = _classify_llm_engine_from_args(args)
         if not engine:
             continue
 
@@ -335,19 +363,26 @@ class LlmCollector:
             gen_total = parsed.get("vllm:generation_tokens_total", parsed.get("vllm:generation_tokens"))
             prompt_total = parsed.get("vllm:prompt_tokens_total", parsed.get("vllm:prompt_tokens"))
             kv_raw = parsed.get("vllm:kv_cache_usage_perc", parsed.get("vllm:gpu_cache_usage_perc"))
-            req_run = int(round(parsed.get("vllm:num_requests_running", 0.0)))
-            req_wait = int(round(parsed.get("vllm:num_requests_waiting", 0.0)))
+            req_run = _safe_int_round(parsed.get("vllm:num_requests_running", 0.0))
+            req_wait = _safe_int_round(parsed.get("vllm:num_requests_waiting", 0.0))
             direct_tps = None
         else:
             gen_total = parsed.get("llamacpp:tokens_predicted_total")
             prompt_total = parsed.get("llamacpp:prompt_tokens_total")
             kv_raw = parsed.get("llamacpp:kv_cache_usage_ratio")
-            req_run = int(round(parsed.get("llamacpp:requests_processing", 0.0)))
-            req_wait = int(round(parsed.get("llamacpp:requests_deferred", 0.0)))
+            req_run = _safe_int_round(parsed.get("llamacpp:requests_processing", 0.0))
+            req_wait = _safe_int_round(parsed.get("llamacpp:requests_deferred", 0.0))
             direct_tps = parsed.get("llamacpp:predicted_tokens_seconds")
 
+        if gen_total is not None and not math.isfinite(gen_total):
+            gen_total = None
+        if prompt_total is not None and not math.isfinite(prompt_total):
+            prompt_total = None
+        if direct_tps is not None and not math.isfinite(direct_tps):
+            direct_tps = None
+
         kv_pct: float | None = None
-        if kv_raw is not None:
+        if kv_raw is not None and math.isfinite(kv_raw):
             kv_pct = max(0.0, min(100.0, kv_raw * 100.0 if kv_raw <= 1.05 else kv_raw))
 
         # Reset counter baseline if endpoint switched
@@ -358,7 +393,7 @@ class LlmCollector:
             self._prev_ts = now
             self._cached_model = ""
             self._cached_model_ts = 0.0
-            tok_s = float(direct_tps) if (direct_tps and req_run > 0) else 0.0
+            tok_s = float(direct_tps) if (direct_tps is not None and direct_tps > 0 and req_run > 0) else 0.0
             ptok_s = 0.0
         else:
             dt = max(0.1, now - self._prev_ts)
@@ -366,9 +401,11 @@ class LlmCollector:
             ptok_s = 0.0
             if gen_total is not None and self._prev_gen_tokens is not None:
                 d_gen = gen_total - self._prev_gen_tokens
-                if d_gen >= 0:
-                    tok_s = d_gen / dt
-                    self._session_total_tokens += int(round(d_gen))
+                if math.isfinite(d_gen) and d_gen >= 0:
+                    cand_tps = d_gen / dt
+                    if math.isfinite(cand_tps):
+                        tok_s = cand_tps
+                    self._session_total_tokens += _safe_int_round(d_gen)
             elif direct_tps is not None and req_run > 0:
                 tok_s = max(0.0, float(direct_tps))
 
@@ -377,8 +414,10 @@ class LlmCollector:
 
             if prompt_total is not None and self._prev_prompt_tokens is not None:
                 d_pr = prompt_total - self._prev_prompt_tokens
-                if d_pr >= 0:
-                    ptok_s = d_pr / dt
+                if math.isfinite(d_pr) and d_pr >= 0:
+                    cand_ptps = d_pr / dt
+                    if math.isfinite(cand_ptps):
+                        ptok_s = cand_ptps
 
             self._prev_gen_tokens = gen_total
             self._prev_prompt_tokens = prompt_total

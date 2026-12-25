@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 import ctypes
 from dataclasses import dataclass, field
 import glob
@@ -91,22 +92,166 @@ _IDLE_GAME_CLIENTS = frozenset({
     "steam-runtime-launcher-service",
 })
 
+_INTERPRETER_RE = re.compile(
+    r"^(?:python(?:\d+(?:\.\d+)*)?|node|nodejs|ruby|perl|bash|sh|env|wine|wine64)$",
+    re.IGNORECASE,
+)
+_WIN_EXE_CMD_RE = re.compile(
+    r'^([A-Za-z]:[\\/][^\n"]*?\.exe|\\\\[^\n"]*?\.exe)(?=\s|$)(.*)$',
+    re.IGNORECASE,
+)
+_STEAM_GAME_PATH_RE = re.compile(r"steamapps[/\\]common[/\\]", re.IGNORECASE)
+_PYTHON_SKIP_ARG_FLAGS = frozenset({"-W", "-X", "--check-hash-based-pycs"})
+_INTERP_STOP_FLAGS = frozenset({"-c", "-e"})
+_FRIENDLY_PROCESS_LABELS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"^vllm(?:\b|::|$)", re.IGNORECASE), "vLLM Engine"),
+    (re.compile(r"unrealeditor", re.IGNORECASE), "Unreal Editor"),
+    (re.compile(r"shadercompilewo", re.IGNORECASE), "ShaderCompiler"),
+    (re.compile(r"^houdinifx$", re.IGNORECASE), "Houdini FX"),
+    (re.compile(r"^(?:houdinicore|houdini)$", re.IGNORECASE), "Houdini"),
+    (re.compile(r"^hindie$", re.IGNORECASE), "Houdini Indie"),
+    (re.compile(r"^hython$", re.IGNORECASE), "Hython"),
+    (re.compile(r"^karma$", re.IGNORECASE), "Karma XPU"),
+    (re.compile(r"^husk$", re.IGNORECASE), "Husk USD"),
+    (re.compile(r"^nuke\d*(?:\.\d+)?$|^nukex$|^nukestudio$", re.IGNORECASE), "Nuke"),
+    (re.compile(r"^resolve$", re.IGNORECASE), "DaVinci Resolve"),
+    (re.compile(r"^blender$", re.IGNORECASE), "Blender"),
+    (re.compile(r"^maya(?:\.bin|batch)?$", re.IGNORECASE), "Maya"),
+)
 
-def classify_process_tag(comm: str, cmdline: str = "") -> str:
-    """Classify a process as 'LLM', 'DCC', 'GAME', or '' without false substring matches or idle Steam."""
-    clean_comm = (comm or "").strip().lower()
-    if clean_comm.endswith(".exe"):
-        clean_comm = clean_comm[:-4]
-    hay = f"{comm} {cmdline}".strip()
+
+@dataclass(frozen=True)
+class ProcessTargets:
+    comm_base: str
+    argv0: str
+    argv0_base: str
+    interp_target: str
+    interp_base: str
+    args: tuple[str, ...]
+    exec_hay: str
+
+
+def _basename_no_ext(tok: str) -> str:
+    s = (tok or "").strip().strip("\"'")
+    if not s:
+        return ""
+    base = s.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+    if base.lower().endswith(".exe"):
+        base = base[:-4]
+    return base
+
+
+def _split_cmdline(cmdline: str | Sequence[str]) -> list[str]:
+    if not cmdline:
+        return []
+    if not isinstance(cmdline, str):
+        return [str(a) for a in cmdline if a]
+    s = cmdline.strip()
+    if not s:
+        return []
+    if s[0] in ('"', "'"):
+        end = s.find(s[0], 1)
+        if end > 0:
+            return [s[1:end], *s[end + 1 :].split()]
+    m = _WIN_EXE_CMD_RE.match(s)
+    if m:
+        return [m.group(1), *m.group(2).split()]
+    return s.split()
+
+
+def is_known_interpreter(name: str) -> bool:
+    return bool(name and _INTERPRETER_RE.match(name))
+
+
+def _extract_interp_target(args: list[str]) -> tuple[str, str]:
+    """Extract target module/script when argv[0] is a known interpreter."""
+    if not args:
+        return "", ""
+    idx = 0
+    interp = _basename_no_ext(args[0]).lower()
+    if not is_known_interpreter(interp):
+        return "", ""
+    if interp == "env":
+        idx = 1
+        while idx < len(args):
+            tok = args[idx]
+            if tok == "--":
+                idx += 1
+                break
+            if tok.startswith("-") or ("=" in tok and not tok.startswith(("/", "\\"))):
+                idx += 1
+                continue
+            break
+        if idx >= len(args):
+            return "", ""
+        cmd_tok = args[idx]
+        cmd_base = _basename_no_ext(cmd_tok)
+        if not is_known_interpreter(cmd_base):
+            return cmd_tok, cmd_base
+        interp = cmd_base.lower()
+        idx += 1
+    else:
+        idx = 1
+
+    is_py = interp.startswith("python")
+    j = idx
+    while j < len(args):
+        tok = args[j]
+        if tok == "--":
+            if j + 1 < len(args):
+                return args[j + 1], _basename_no_ext(args[j + 1])
+            return "", ""
+        if is_py and tok == "-m" and j + 1 < len(args):
+            return args[j + 1], _basename_no_ext(args[j + 1])
+        if is_py and tok in _PYTHON_SKIP_ARG_FLAGS:
+            j += 2
+            continue
+        if tok in _INTERP_STOP_FLAGS:
+            return "", ""
+        if tok.startswith("-"):
+            j += 1
+            continue
+        return tok, _basename_no_ext(tok)
+    return "", ""
+
+
+def extract_process_targets(comm: str, cmdline: str | Sequence[str] = "") -> ProcessTargets:
+    """Extract executable basenames and interpreter-only target from process comm + cmdline."""
+    comm_base = _basename_no_ext(comm)
+    args = _split_cmdline(cmdline)
+    argv0 = args[0] if args else ""
+    argv0_base = _basename_no_ext(argv0)
+    interp_target, interp_base = _extract_interp_target(args)
+    parts: list[str] = []
+    for p in (comm_base, argv0_base, interp_target, interp_base):
+        if p and p not in parts:
+            parts.append(p)
+    return ProcessTargets(
+        comm_base=comm_base,
+        argv0=argv0,
+        argv0_base=argv0_base,
+        interp_target=interp_target,
+        interp_base=interp_base,
+        args=tuple(args),
+        exec_hay=" ".join(parts),
+    )
+
+
+def classify_process_tag(comm: str, cmdline: str | Sequence[str] = "") -> str:
+    """Classify a process as 'LLM', 'DCC', 'GAME', or '' without matching arbitrary args or idle Steam."""
+    targets = extract_process_targets(comm, cmdline)
+    hay = targets.exec_hay
     if not hay:
         return ""
     if LLM_PATTERNS.search(hay):
         return "LLM"
     if DCC_PATTERNS.search(hay):
         return "DCC"
-    if clean_comm in _IDLE_GAME_CLIENTS:
+    if targets.comm_base.lower() in _IDLE_GAME_CLIENTS or targets.argv0_base.lower() in _IDLE_GAME_CLIENTS:
         return ""
     if GAME_PATTERNS.search(hay):
+        return "GAME"
+    if _STEAM_GAME_PATH_RE.search(targets.argv0) or _STEAM_GAME_PATH_RE.search(targets.interp_target):
         return "GAME"
     return ""
 
@@ -122,20 +267,41 @@ def shorten_gpu_name(name: str) -> str:
 
 
 _PROC_CLASS_CACHE: dict[int, tuple[str, str, float]] = {}
+_PROC_CLASS_LOCK = threading.Lock()
+
+
+def _friendly_process_label(targets: ProcessTargets, tag: str, pid: int) -> str:
+    """Map classified executable basename / interpreter target to a clean HUD display label."""
+    base = targets.comm_base or targets.argv0_base or f"pid:{pid}"
+    if tag in ("LLM", "DCC"):
+        for cand in (targets.comm_base, targets.argv0_base, targets.interp_base):
+            if not cand:
+                continue
+            for rx, friendly in _FRIENDLY_PROCESS_LABELS:
+                if rx.search(cand):
+                    return friendly
+        if tag == "LLM" and targets.interp_target:
+            m = LLM_PATTERNS.search(targets.interp_target)
+            if m:
+                return "vLLM Engine" if m.group(1).lower() == "vllm" else m.group(1)
+    if is_known_interpreter(base) and targets.interp_target:
+        return (_basename_no_ext(targets.interp_target) or targets.interp_target)[:24]
+    return base
 
 
 def _classify_process(pid: int) -> tuple[str, str]:
     """Read process name and cmdline cleanly across Linux (/proc), Windows, and macOS (psutil), cached 5s per PID."""
     now = time.monotonic()
-    hit = _PROC_CLASS_CACHE.get(pid)
-    if hit is not None and hit[2] > now:
-        return hit[0], hit[1]
-    if len(_PROC_CLASS_CACHE) > 128:
-        expired = [k for k, v in _PROC_CLASS_CACHE.items() if v[2] <= now]
-        for k in expired:
-            del _PROC_CLASS_CACHE[k]
+    with _PROC_CLASS_LOCK:
+        hit = _PROC_CLASS_CACHE.get(pid)
+        if hit is not None and hit[2] > now:
+            return hit[0], hit[1]
+        if len(_PROC_CLASS_CACHE) > 128:
+            expired = [k for k, v in _PROC_CLASS_CACHE.items() if v[2] <= now]
+            for k in expired:
+                del _PROC_CLASS_CACHE[k]
     comm = ""
-    cmdline = ""
+    cmdline_args: list[str] = []
     if sys.platform.startswith("linux"):
         try:
             comm = Path(f"/proc/{pid}/comm").read_text(encoding="utf-8", errors="ignore").strip()
@@ -143,7 +309,7 @@ def _classify_process(pid: int) -> tuple[str, str]:
             pass
         try:
             raw = Path(f"/proc/{pid}/cmdline").read_bytes()
-            cmdline = raw.replace(b"\x00", b" ").decode("utf-8", errors="ignore").strip()
+            cmdline_args = [a for a in raw.decode("utf-8", errors="ignore").split("\x00") if a]
         except OSError:
             pass
     else:
@@ -153,70 +319,17 @@ def _classify_process(pid: int) -> tuple[str, str]:
             p = psutil.Process(pid)
             comm = (p.name() or "").strip()
             try:
-                cmdline = " ".join(p.cmdline() or []).strip()
+                cmdline_args = [str(a) for a in (p.cmdline() or []) if a]
             except Exception:
-                cmdline = comm
+                cmdline_args = [comm] if comm else []
         except Exception:
             pass
 
-    tag = classify_process_tag(comm, cmdline)
-
-    label = comm or f"pid:{pid}"
-    low_lbl = label.lower()
-    if low_lbl.endswith(".exe"):
-        low_lbl = low_lbl[:-4]
-        label = label[:-4]
-    # Expand Linux 15-char truncated /proc/comm names (e.g. VLLM::EngineCor -> vLLM Engine)
-    if low_lbl.startswith("vllm"):
-        label = "vLLM Engine"
-        tag = "LLM"
-    elif "unrealeditor" in low_lbl:
-        label = "Unreal Editor"
-        tag = "DCC"
-    elif "shadercompilewo" in low_lbl:
-        label = "ShaderCompiler"
-        tag = "DCC"
-    elif low_lbl.startswith("houdinifx"):
-        label = "Houdini FX"
-        tag = "DCC"
-    elif low_lbl.startswith("houdinicore") or low_lbl == "houdini":
-        label = "Houdini"
-        tag = "DCC"
-    elif low_lbl.startswith("hindie"):
-        label = "Houdini Indie"
-        tag = "DCC"
-    elif low_lbl.startswith("hython"):
-        label = "Hython"
-        tag = "DCC"
-    elif low_lbl.startswith("karma"):
-        label = "Karma XPU"
-        tag = "DCC"
-    elif low_lbl.startswith("husk"):
-        label = "Husk USD"
-        tag = "DCC"
-    elif low_lbl.startswith("nuke"):
-        label = "Nuke"
-        tag = "DCC"
-    elif low_lbl == "resolve":
-        label = "DaVinci Resolve"
-        tag = "DCC"
-    elif low_lbl.startswith("blender"):
-        label = "Blender"
-        tag = "DCC"
-    elif low_lbl.startswith("maya"):
-        label = "Maya"
-        tag = "DCC"
-    elif label.startswith("python") and cmdline:
-        m = LLM_PATTERNS.search(cmdline)
-        if m:
-            label = m.group(1)
-        else:
-            parts = cmdline.split()
-            for tok in parts[1:4]:
-                if not tok.startswith("-"):
-                    label = os.path.basename(tok)[:24]
-                    break
-    _PROC_CLASS_CACHE[pid] = (label, tag, now + 5.0)
+    targets = extract_process_targets(comm, cmdline_args)
+    tag = classify_process_tag(comm, cmdline_args)
+    label = _friendly_process_label(targets, tag, pid)
+    with _PROC_CLASS_LOCK:
+        _PROC_CLASS_CACHE[pid] = (label, tag, now + 5.0)
     return label, tag
 
 

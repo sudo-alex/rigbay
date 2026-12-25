@@ -661,6 +661,8 @@ class CommandPaletteOverlay(QFrame):
             self._list.setCurrentRow(0)
 
     def _run_selected(self) -> None:
+        if self.isHidden():
+            return
         it = self._list.currentItem()
         q = self._input.text().strip()
         self.close_palette()
@@ -2194,50 +2196,6 @@ class PhosphorBar(QWidget):
                     p.drawPolygon(poly)
             return
 
-        if self._bar_style == "lcars_pills":
-            segs = max(10, min(20, int(w // 12)))
-            gap = 2.5
-            cell_w = (w - gap * (segs - 1)) / segs
-            rad = h * 0.48
-            used_n = int(round((self._used_disp / 100.0) * segs))
-            cache_n = int(round((self._cache_disp / 100.0) * segs))
-            c_app1 = QColor(self._palette.accent)
-            c_app2 = QColor(self._palette.hot if self._used_disp >= 90 else self._palette.accent2)
-            c_cache = QColor(self._palette.ok)
-            c_cache.setAlpha(155)
-            c_off = QColor(self._palette.border_subtle)
-            c_off.setAlpha(65)
-            p.setPen(Qt.PenStyle.NoPen)
-            for i in range(segs):
-                x = i * (cell_w + gap)
-                rect = QRectF(x, 0.5, cell_w, h - 1.0)
-                if i < used_n:
-                    p.setBrush(_lerp_color(c_app1, c_app2, i / max(1, used_n - 1)))
-                elif i < used_n + cache_n:
-                    p.setBrush(c_cache)
-                else:
-                    p.setBrush(c_off)
-                p.drawRoundedRect(rect, rad, rad)
-            return
-
-        if self._bar_style == "eink_hairline":
-            p.setPen(QPen(QColor(self._palette.border_subtle), 0.9))
-            p.setBrush(QColor(self._palette.bg_track))
-            p.drawRect(QRectF(0.5, 0.5, w - 1.0, h - 1.0))
-            uw = (w - 2.0) * (self._used_disp / 100.0)
-            cw = (w - 2.0) * (self._cache_disp / 100.0)
-            p.setPen(Qt.PenStyle.NoPen)
-            if uw > 0.8:
-                p.setBrush(QColor(self._palette.hot if self._used_disp >= 90 else self._palette.text_primary))
-                p.drawRect(QRectF(1.0, 1.0, uw, h - 2.0))
-            if cw > 0.8:
-                p.setBrush(QColor(self._palette.accent2))
-                p.drawRect(QRectF(1.0 + uw + 1.0, 1.0, max(0.0, cw - 1.0), h - 2.0))
-            p.setPen(QPen(QColor(self._palette.bg_shell), 0.9))
-            for frac in (0.25, 0.50, 0.75):
-                p.drawLine(QPointF(w * frac, 1.0), QPointF(w * frac, h - 1.0))
-            return
-
         if self._bar_style == "dot_circles":
             # Nothing OS crisp circular LED dot meter (●●●●●○○○○)
             rad = max(1.8, min(3.4, (h - 1.2) * 0.5))
@@ -2493,59 +2451,6 @@ class SegmentedMemBar(QWidget):
                 else:
                     p.setBrush(c_off)
                     p.drawEllipse(QPointF(cx, cy), rad * 0.8, rad * 0.8)
-            return
-
-        if self._bar_style == "lcars_pills":
-            segs = max(6, min(14, int(w // 12)))
-            gap = 2.5
-            cell_w = (w - gap * (segs - 1)) / segs
-            rad = h * 0.48
-            c_off = QColor(self._palette.border_subtle)
-            c_off.setAlpha(70)
-            lit_float = (self._display / 100.0) * segs
-            lit_full = int(lit_float)
-            frac_tail = lit_float - lit_full
-            p.setPen(Qt.PenStyle.NoPen)
-            for i in range(segs):
-                x = i * (cell_w + gap)
-                rect = QRectF(x, 0.4, cell_w, h - 0.8)
-                col = _lerp_color(c_start, c_end, i / max(1, segs - 1))
-                if i < lit_full:
-                    p.setBrush(col)
-                    p.drawRoundedRect(rect, rad, rad)
-                elif i == lit_full and frac_tail > 0.14:
-                    p.setBrush(c_off)
-                    p.drawRoundedRect(rect, rad, rad)
-                    dim = QColor(col)
-                    dim.setAlpha(int(235 * frac_tail))
-                    p.setBrush(dim)
-                    p.drawRoundedRect(rect, rad, rad)
-                else:
-                    p.setBrush(c_off)
-                    p.drawRoundedRect(rect, rad, rad)
-            return
-
-        if self._bar_style == "eink_hairline":
-            track = QColor(self._palette.bg_track)
-            track.setAlpha(210)
-            p.setPen(QPen(QColor(self._palette.border_subtle), 0.9))
-            p.setBrush(track)
-            p.drawRect(QRectF(0.5, 0.5, w - 1.0, h - 1.0))
-
-            fw = max(0.0, (w - 2.0) * (self._display / 100.0))
-            if fw > 0.8:
-                fill_c = QColor(c_end if self._display >= 78.0 else self._palette.text_primary)
-                p.setPen(Qt.PenStyle.NoPen)
-                p.setBrush(fill_c)
-                p.drawRect(QRectF(1.0, 1.0, fw, h - 2.0))
-            p.setPen(QPen(QColor(self._palette.bg_shell), 0.9))
-            for frac in (0.25, 0.50, 0.75):
-                tx = w * frac
-                p.drawLine(QPointF(tx, 1.0), QPointF(tx, h - 1.0))
-            if self._peak > 4.0:
-                px = max(1.5, min(w - 1.5, w * (self._peak / 100.0)))
-                p.setPen(QPen(QColor(self._palette.accent), 1.6))
-                p.drawLine(QPointF(px, 0.0), QPointF(px, h))
             return
 
         if self._bar_style == "nerv_slant":

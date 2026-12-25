@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import time
 
@@ -42,6 +43,7 @@ from PyQt6.QtWidgets import (
 
 from ..collectors import (
     GpuCollector,
+    GpuMetrics,
     LlmCollector,
     LlmMetrics,
     NetworkCollector,
@@ -51,6 +53,7 @@ from ..collectors import (
     SessionPeakTracker,
     StorageCollector,
     SystemCollector,
+    SystemSnapshot,
 )
 from ..collectors.llm import _normalize_explicit_endpoint
 from ..collectors.system import set_hwmon_poll_interval, stop_hwmon_readers
@@ -267,6 +270,7 @@ class RigbayWindow(QWidget):
         self._auto_pending_workload = "IDLE"
         self._auto_pending_ticks = 0
         self._auto_saved_baseline: dict | None = None
+        self._auto_profile_paused = False
 
         # Collectors + Hardware Auto-Discovery (ProcessDccCollector handles process scanning)
         self._gpu_col = GpuCollector()
@@ -655,9 +659,18 @@ class RigbayWindow(QWidget):
         menu.deleteLater()
 
     def apply_view(self, name: str, animate: bool | None = None, persist: bool = True) -> None:
+        if not self._apply_view_state(name, animate=animate):
+            return
+        if persist:
+            self._pause_auto_profile_on_manual_tweak()
+            self._clear_cli_baseline("active_view", "expanded")
+            self._cfg.save()
+        self._rebuild_tray_menu()
+
+    def _apply_view_state(self, name: str, animate: bool | None = None) -> bool:
         views = self._all_views()
         if name not in views:
-            return
+            return False
         use_anim = self._cfg.animations if animate is None else animate
         mapping = views[name]
         self._cfg.active_view = name
@@ -672,9 +685,7 @@ class RigbayWindow(QWidget):
             btn.setChecked(vname == name)
         if not use_anim and self._cfg.auto_fit:
             self.fit_height_to_content()
-        if persist:
-            self._cfg.save()
-        self._rebuild_tray_menu()
+        return True
 
     def save_custom_view(self, name: str) -> None:
         clean = name.strip().upper()[:10]
@@ -959,6 +970,7 @@ class RigbayWindow(QWidget):
 
     def toggle_auto_profile(self) -> None:
         self._cfg.auto_profile = not self._cfg.auto_profile
+        self._auto_profile_paused = False
         self._auto_active_workload = "IDLE"
         self._auto_pending_workload = "IDLE"
         self._auto_pending_ticks = 0
@@ -976,6 +988,17 @@ class RigbayWindow(QWidget):
             self._auto_saved_baseline = None
         self._cfg.save()
         self._rebuild_tray_menu()
+
+    def _pause_auto_profile_on_manual_tweak(self) -> None:
+        if self._cfg.auto_profile:
+            self._auto_profile_paused = True
+            self._auto_saved_baseline = None
+
+    def _clear_cli_baseline(self, *keys: str) -> None:
+        cli_base = getattr(self, "_cli_baseline", None)
+        if isinstance(cli_base, dict):
+            for k in keys:
+                cli_base.pop(k, None)
 
     # ---------------- Fuzzy Command Palette (/ or Ctrl+K) & Help (?) ----------------
 
@@ -1131,24 +1154,40 @@ class RigbayWindow(QWidget):
     def dock_bar(self) -> EdgeDockBar:
         return self._dock_bar
 
+    def _enter_dock_mode_ui(self) -> None:
+        if self._last_sample is not None:
+            gpus, sys_snap, sto_snap, net_snap, llm_snap, proc_snap = self._last_sample
+            llm_gpu_idx = self._pick_llm_gpu_index(gpus, llm_snap)
+            caution_alerts, _target, _keys = self._evaluate_cautions(gpus, sys_snap, sto_snap, proc_snap)
+            self._dock_bar.update_telemetry(
+                gpus, sys_snap, sto_snap, net_snap, llm_snap, llm_gpu_idx, caution_alerts
+            )
+        self._dock_bar.set_edge(self._cfg.dock_edge)
+        self._dock_bar.apply_design_and_theme(self._design, self._palette)
+        self._dock_bar.show()
+        self._dock_bar.raise_()
+        self.hide()
+        if self._cfg.animations and not self._anim_timer.isActive():
+            self._last_anim_ts = time.monotonic()
+            self._anim_timer.start()
+
+    def _exit_dock_mode_ui(self) -> None:
+        self.show()
+        self.raise_()
+        self._dock_bar.hide()
+        if self._last_sample is not None:
+            self._apply_telemetry(*self._last_sample, animate=False)
+
     def set_dock_mode(self, enabled: bool, persist: bool = True) -> None:
         self._cfg.dock_mode = bool(enabled)
+        if persist:
+            self._pause_auto_profile_on_manual_tweak()
+            self._clear_cli_baseline("dock_mode")
         if self._cfg.dock_mode:
-            self._dock_bar.set_edge(self._cfg.dock_edge)
-            self._dock_bar.apply_design_and_theme(self._design, self._palette)
-            self._apply_transparency()
-            if self._last_sample is not None:
-                self._apply_telemetry(*self._last_sample, animate=False)
-            self.hide()
-            self._dock_bar.show()
-            self._dock_bar.raise_()
-            if self._cfg.animations and not self._anim_timer.isActive():
-                self._last_anim_ts = time.monotonic()
-                self._anim_timer.start()
+            self._enter_dock_mode_ui()
         else:
-            self._dock_bar.hide()
-            self.show()
-            self.raise_()
+            self._exit_dock_mode_ui()
+        self._apply_transparency()
         if persist:
             self._cfg.save()
         self._rebuild_tray_menu()
@@ -1200,9 +1239,12 @@ class RigbayWindow(QWidget):
         if "window_mode" in spec and spec["window_mode"] in ("top", "float", "desktop"):
             self._cfg.window_mode = str(spec["window_mode"])
 
+        prev_dock = self._cfg.dock_mode
+        if "dock_mode" in spec:
+            self._cfg.dock_mode = bool(spec["dock_mode"])
+
         self._sync_mode_buttons()
         self._apply_design_and_theme()
-        self._apply_transparency()
         use_anim = False if animate is None else animate
         if expanded_override is not None:
             self._cfg.active_view = str(spec.get("view", self._cfg.active_view))
@@ -1214,13 +1256,18 @@ class RigbayWindow(QWidget):
                 btn.setChecked(vname == self._cfg.active_view)
             if not use_anim and self._cfg.auto_fit:
                 self.fit_height_to_content()
-        elif "view" in spec and str(spec["view"]) in self._all_views():
-            self.apply_view(str(spec["view"]), animate=use_anim, persist=persist)
-        self._apply_window_flags()
-        if "dock_mode" in spec:
-            want_dock = bool(spec["dock_mode"])
-            if want_dock != self._cfg.dock_mode:
-                self.set_dock_mode(want_dock, persist=persist)
+        elif "view" in spec:
+            self._apply_view_state(str(spec["view"]), animate=use_anim)
+
+        if self._cfg.dock_mode != prev_dock:
+            self._apply_window_flags(apply_transparency=False)
+            if self._cfg.dock_mode:
+                self._enter_dock_mode_ui()
+            else:
+                self._exit_dock_mode_ui()
+            self._apply_transparency()
+        else:
+            self._apply_window_flags(apply_transparency=True)
         if persist:
             self._cfg.save()
         self._rebuild_tray_menu()
@@ -1237,7 +1284,18 @@ class RigbayWindow(QWidget):
         if matched is None:
             return False
         if persist:
+            self._pause_auto_profile_on_manual_tweak()
             self._auto_saved_baseline = None
+            self._clear_cli_baseline(
+                "active_profile",
+                "design",
+                "palette",
+                "active_view",
+                "expanded",
+                "opacity",
+                "window_mode",
+                "dock_mode",
+            )
         pname, spec = matched
         self._apply_profile_spec(pname, spec, animate=animate, persist=persist)
         return True
@@ -1412,15 +1470,18 @@ class RigbayWindow(QWidget):
             self._cfg.save()
             self._rebuild_tray_menu()
 
-    def set_opacity(self, val: float) -> None:
+    def set_opacity(self, val: float, persist: bool = True) -> None:
         clamped = max(0.25, min(1.0, round(val, 2)))
         self._cfg.opacity = clamped
         if clamped < 0.99 and self._cfg.opacity_mode == "off":
             self._cfg.opacity_mode = "glass"
         self._apply_transparency()
-        self._save_debounce_timer.start()
+        if persist:
+            self._pause_auto_profile_on_manual_tweak()
+            self._clear_cli_baseline("opacity", "opacity_mode")
+            self._save_debounce_timer.start()
 
-    def set_opacity_mode(self, mode: str) -> None:
+    def set_opacity_mode(self, mode: str, persist: bool = True) -> None:
         if mode in ("auto", "both", "pseudo"):
             mode = "glass"
         elif mode in ("solid", "none"):
@@ -1433,12 +1494,16 @@ class RigbayWindow(QWidget):
         elif self._cfg.opacity >= 0.99:
             self._cfg.opacity = 0.78
         self._apply_transparency()
-        self._cfg.save()
+        if persist:
+            self._pause_auto_profile_on_manual_tweak()
+            self._clear_cli_baseline("opacity_mode", "opacity")
+            self._save_debounce_timer.stop()
+            self._cfg.save()
         self._rebuild_tray_menu()
 
     # ---------------- UI Design & Independent Color Palette ----------------
 
-    def set_design(self, design_id: str) -> None:
+    def set_design(self, design_id: str, persist: bool = True) -> None:
         self._cfg.design = design_id
         self._design = get_design(design_id)
         # Re-resolve palette (auto-picks new design's signature palette if palette=='auto')
@@ -1446,18 +1511,24 @@ class RigbayWindow(QWidget):
         self._apply_design_and_theme()
         if self._cfg.auto_fit:
             self.fit_height_to_content()
-        self._cfg.save()
+        if persist:
+            self._pause_auto_profile_on_manual_tweak()
+            self._clear_cli_baseline("design")
+            self._cfg.save()
         self._rebuild_tray_menu()
 
     def cycle_design(self) -> None:
         cur = self._cfg.design if self._cfg.design in DESIGN_ORDER else DESIGN_ORDER[0]
         self.set_design(DESIGN_ORDER[(DESIGN_ORDER.index(cur) + 1) % len(DESIGN_ORDER)])
 
-    def set_palette(self, palette_id: str) -> None:
+    def set_palette(self, palette_id: str, persist: bool = True) -> None:
         self._cfg.palette = palette_id
         self._palette = get_theme(palette_id, self._cfg.accent_override, self._cfg.design)
         self._apply_design_and_theme()
-        self._cfg.save()
+        if persist:
+            self._pause_auto_profile_on_manual_tweak()
+            self._clear_cli_baseline("palette")
+            self._cfg.save()
         self._rebuild_tray_menu()
 
     def cycle_palette(self) -> None:
@@ -1466,8 +1537,8 @@ class RigbayWindow(QWidget):
         self.set_palette(nxt)
 
     # Backwards-compatible alias for tests/CLI
-    def set_theme(self, palette_id: str) -> None:
-        self.set_palette(palette_id)
+    def set_theme(self, palette_id: str, persist: bool = True) -> None:
+        self.set_palette(palette_id, persist=persist)
 
     def cycle_theme(self) -> None:
         self.cycle_palette()
@@ -1540,8 +1611,6 @@ class RigbayWindow(QWidget):
         self._rebuild_views_bar()
         for sec in self._sections.values():
             sec.apply_design_and_theme(des, pal)
-        if self._last_sample is not None:
-            self._apply_telemetry(*self._last_sample, animate=False)
         self._update_footer()
         self.update()
 
@@ -1553,7 +1622,6 @@ class RigbayWindow(QWidget):
             return
         if self._cfg.x is not None and self._cfg.y is not None:
             # Guard against unplugged monitors / changed display layouts leaving window off-screen
-            from PyQt6.QtCore import QRect
             cand = QRect(self._cfg.x, self._cfg.y, self._cfg.width, min(120, self._cfg.height))
             screens = QApplication.screens()
             if not screens or any(s.availableGeometry().intersects(cand) for s in screens):
@@ -1564,7 +1632,7 @@ class RigbayWindow(QWidget):
             geo = screen.availableGeometry()
             self.move(max(geo.left(), geo.right() - self.width() - 22), max(geo.top(), geo.top() + 24))
 
-    def _apply_window_flags(self) -> None:
+    def _apply_window_flags(self, apply_transparency: bool = True) -> None:
         was_visible = self.isVisible()
         saved_pos = self.pos()
         flags = _flags_for_mode(self._cfg.window_mode, self._ghost_mode)
@@ -1592,7 +1660,8 @@ class RigbayWindow(QWidget):
         self._x11_applied_blur = None
         self._dwm_applied_blur = None
         self._invalidate_shell_cache()
-        self._apply_transparency()
+        if apply_transparency:
+            self._apply_transparency()
         QTimer.singleShot(60, self._probe_x11_state)
 
     def _bind_shortcut(
@@ -1844,11 +1913,13 @@ class RigbayWindow(QWidget):
 
     # ---------------- Actions ----------------
 
-    def set_window_mode(self, mode: str) -> None:
+    def set_window_mode(self, mode: str, persist: bool = True) -> None:
         self._cfg.window_mode = mode
         self._sync_mode_buttons()
         self._apply_window_flags()
-        self._cfg.save()
+        if persist:
+            self._clear_cli_baseline("window_mode")
+            self._cfg.save()
         self._rebuild_tray_menu()
 
     def cycle_window_mode(self) -> None:
@@ -2138,7 +2209,7 @@ class RigbayWindow(QWidget):
         self._apply_telemetry(gpus, sys_snap, sto_snap, net_snap, llm_snap, proc_snap, animate=self._cfg.animations)
 
     def _handle_auto_profile(self, workload: str) -> None:
-        if not self._cfg.auto_profile:
+        if not self._cfg.auto_profile or self._auto_profile_paused:
             return
         if workload == self._auto_active_workload:
             self._auto_pending_workload = workload
@@ -2742,7 +2813,22 @@ class RigbayWindow(QWidget):
         self._populate_context_menu(menu, include_show_hide=include_show_hide)
         return menu
 
+    @staticmethod
+    def _cleanup_menu_children(menu: QMenu) -> None:
+        for act in list(menu.actions()):
+            sub = act.menu()
+            if sub is not None:
+                RigbayWindow._cleanup_menu_children(sub)
+                act.setMenu(None)
+                sub.clear()
+                sub.setParent(None)
+                sub.deleteLater()
+            menu.removeAction(act)
+            act.setParent(None)
+            act.deleteLater()
+
     def _populate_context_menu(self, menu: QMenu, include_show_hide: bool = False) -> None:
+        self._cleanup_menu_children(menu)
         menu.clear()
         menu.setStyleSheet(build_stylesheet(self._palette, self._design))
 
@@ -3113,7 +3199,14 @@ class RigbayWindow(QWidget):
             pos = self.pos()
             self._cfg.x = pos.x()
             self._cfg.y = pos.y()
-        self._cfg.save()
+        cli_base = getattr(self, "_cli_baseline", None)
+        if isinstance(cli_base, dict) and cli_base and not self._cfg._ephemeral:
+            field_names = {f.name for f in dataclasses.fields(self._cfg)}
+            overrides = {k: v for k, v in cli_base.items() if k in field_names}
+            save_cfg = dataclasses.replace(self._cfg, **overrides) if overrides else self._cfg
+            save_cfg.save()
+        else:
+            self._cfg.save()
         self._shutdown_workers()
         if self._tray is not None:
             self._tray.hide()

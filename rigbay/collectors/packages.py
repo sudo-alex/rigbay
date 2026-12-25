@@ -317,7 +317,7 @@ class PackageCollector:
             cols = line.split()
             if len(cols) < 4:
                 continue
-            name, ver, _rev, tracking = cols[0], cols[1], cols[2], cols[3]
+            name, ver, tracking = cols[0], cols[1], cols[3]
             pub = cols[4] if len(cols) > 4 else ""
             entries.append(
                 PackageEntry(
