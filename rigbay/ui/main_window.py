@@ -2,27 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import dataclasses
+import logging
 import os
 import time
 
 from PyQt6.QtCore import QPoint, QPointF, QRect, QRectF, Qt, QTimer
-from PyQt6.QtGui import (
-    QAction,
-    QBrush,
-    QColor,
-    QIcon,
-    QImage,
-    QKeySequence,
-    QLinearGradient,
-    QPainter,
-    QPainterPath,
-    QPen,
-    QPixmap,
-    QPolygonF,
-    QRadialGradient,
-    QShortcut,
-)
+from PyQt6.QtGui import QImage, QKeySequence, QPainter, QPixmap, QShortcut
 from PyQt6.QtWidgets import (
     QApplication,
     QFileDialog,
@@ -57,7 +44,7 @@ from ..collectors import (
 )
 from ..collectors.llm import _normalize_explicit_endpoint
 from ..collectors.system import set_hwmon_poll_interval, stop_hwmon_readers
-from ..config import BUILTIN_PROFILES, RigbayConfig
+from ..config import BUILTIN_PROFILES, AlertThresholds, RigbayConfig
 from ..hardware import HardwareProfile, ModuleSpec, probe_hardware
 from ..platform_os import (
     IS_LINUX,
@@ -75,7 +62,6 @@ from ..theme import (
     build_stylesheet,
     get_design,
     get_theme,
-    is_light_palette,
 )
 from ..x11_effects import (
     X11DiagInfo,
@@ -87,6 +73,7 @@ from ..x11_effects import (
     set_x11_window_opacity,
 )
 from .dock_bar import EdgeDockBar
+from .menus import LHM_RELEASES_URL, _cleanup_menu_children, _make_tray_icon, populate_context_menu
 from .modules import (
     BatteryModuleBody,
     CpuModuleBody,
@@ -98,6 +85,14 @@ from .modules import (
     StorageIoModuleBody,
     ThermalsModuleBody,
     TopProcessesDccModuleBody,
+)
+from .shell_painter import (
+    _CrtBootOverlay,
+    build_static_shell_pixmap,
+    load_bg_image,
+    paint_procedural_backdrop,
+    paint_reactive_aura,
+    paint_top_comet,
 )
 from .widgets import (
     CautionBanner,
@@ -112,82 +107,28 @@ from .widgets import (
     schedule_once,
 )
 
-LHM_RELEASES_URL = "https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/releases"
+__all__ = [
+    "IS_LINUX",
+    "IS_MACOS",
+    "IS_WINDOWS",
+    "LHM_RELEASES_URL",
+    "QApplication",
+    "QInputDialog",
+    "QMessageBox",
+    "QSystemTrayIcon",
+    "RigbayWindow",
+    "_CrtBootOverlay",
+    "_flags_for_mode",
+    "_format_uptime",
+    "_make_tray_icon",
+    "is_wayland_platform",
+    "open_url",
+    "set_kwin_blur",
+    "set_windows_dwm_blur",
+    "set_x11_window_opacity",
+]
 
-
-class _CrtBootOverlay(QWidget):
-    """Lightweight 380ms CRT power-on horizontal beam expansion overlay (click-to-skip)."""
-
-    def __init__(self, palette: ThemePalette, parent: QWidget) -> None:
-        super().__init__(parent)
-        self._palette = palette
-        self._progress = 1.0
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self.setVisible(False)
-
-    def start(self, palette: ThemePalette) -> None:
-        self._palette = palette
-        self._progress = 0.0
-        self.setGeometry(self.parentWidget().rect())
-        self.raise_()
-        self.setVisible(True)
-        self.update()
-        # Hard failsafe: boot veil can never get stuck covering the HUD
-        schedule_once(self, 600, self.skip)
-
-    def skip(self) -> None:
-        self._progress = 1.0
-        self.setVisible(False)
-
-    def step(self, dt: float) -> bool:
-        if not self.isVisible():
-            return False
-        self._progress = min(1.0, self._progress + dt / 0.38)
-        if self._progress >= 1.0:
-            self.setVisible(False)
-            return False
-        self.update()
-        return True
-
-    def mousePressEvent(self, event) -> None:  # noqa: N802
-        self.skip()
-        event.accept()
-
-    def paintEvent(self, event) -> None:  # noqa: N802
-        if self._progress >= 1.0:
-            return
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        r = QRectF(self.rect())
-        t = self._progress
-        pal = self._palette
-
-        # Phase 1 (0..0.45): horizontal bright phosphor beam expands rapidly vertically
-        # Phase 2 (0.45..1.0): bright flash fades smoothly into transparent live HUD
-        veil_alpha = max(0.0, 1.0 - t * 1.15)
-        if veil_alpha > 0.01:
-            veil = QColor(pal.bg_shell)
-            veil.setAlphaF(min(0.92, veil_alpha))
-            p.fillRect(r, veil)
-
-        beam_h = max(2.0, r.height() * min(1.0, (t / 0.55) ** 1.6))
-        beam_w = r.width() * min(1.0, t / 0.25) if t < 0.25 else r.width()
-        cx = r.center().x()
-        cy = r.center().y()
-        glow_alpha = max(0.0, 1.0 - abs(t - 0.30) / 0.70)
-
-        acc = QColor(pal.accent)
-        acc.setAlphaF(min(0.65, glow_alpha * 0.55))
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(acc)
-        p.drawRect(QRectF(cx - beam_w * 0.5, cy - beam_h * 0.5, beam_w, beam_h))
-
-        # Crisp white-hot center raster line
-        line_a = max(0.0, 1.0 - t * 1.55)
-        if line_a > 0.02:
-            c_line = QColor(255, 255, 255)
-            c_line.setAlphaF(line_a)
-            p.fillRect(QRectF(cx - beam_w * 0.5, cy - 1.5, beam_w, 3.0), c_line)
+_LOG = logging.getLogger(__name__)
 
 
 def _format_uptime(seconds: float) -> str:
@@ -197,20 +138,6 @@ def _format_uptime(seconds: float) -> str:
     if days > 0:
         return f"UP {days}d{hours:02d}h"
     return f"UP {hours}h{mins:02d}m"
-
-
-def _make_tray_icon(palette: ThemePalette) -> QIcon:
-    pm = QPixmap(64, 64)
-    pm.fill(Qt.GlobalColor.transparent)
-    p = QPainter(pm)
-    p.setBrush(QColor(palette.bg_shell))
-    p.setPen(QPen(QColor(palette.accent), 3.0))
-    p.drawRect(6, 6, 52, 52)
-    p.fillRect(16, 36, 8, 12, QColor(palette.accent))
-    p.fillRect(28, 22, 8, 26, QColor(palette.accent))
-    p.fillRect(40, 28, 8, 20, QColor(palette.accent2))
-    p.end()
-    return QIcon(pm)
 
 
 def _flags_for_mode(mode: str, ghost: bool = False) -> Qt.WindowType:
@@ -224,6 +151,40 @@ def _flags_for_mode(mode: str, ghost: bool = False) -> Qt.WindowType:
     return flags
 
 
+def _safe_win_id(widget: QWidget) -> int:
+    try:
+        return int(widget.winId())
+    except (RuntimeError, ValueError, TypeError) as exc:
+        _LOG.debug("winId lookup failed: %s", exc)
+        return 0
+
+
+_PALETTE_SIMPLE_ACTS: dict[str, Callable[["RigbayWindow"], None]] = {
+    "act:bar": lambda w: w.toggle_dock_mode(),
+    "act:peaks": lambda w: w.toggle_peaks(),
+    "act:copy_peaks": lambda w: w.copy_peak_report(),
+    "act:reset_peaks": lambda w: w.reset_peaks(),
+    "act:reclaim": lambda w: w._jump_to_reclaim(),
+    "act:procs_ram": lambda w: w._jump_to_processes("ram"),
+    "act:procs_vram": lambda w: w._jump_to_processes("vram"),
+    "act:procs_cpu": lambda w: w._jump_to_processes("cpu"),
+    "act:cpu_htop": lambda w: (w.set_cpu_view("htop"), w._jump_to_module("cpu")),
+    "act:cpu_heat": lambda w: (w.set_cpu_view("heat"), w._jump_to_module("cpu")),
+    "act:cpu_eq": lambda w: (w.set_cpu_view("eq"), w._jump_to_module("cpu")),
+    "act:auto_profile": lambda w: w.toggle_auto_profile(),
+    "act:aura": lambda w: w.toggle_reactive_aura(),
+    "act:tray": lambda w: w.toggle_tray(),
+    "act:trans_off": lambda w: w.set_opacity_mode("off"),
+    "act:trans_glass": lambda w: w._activate_glass_from_palette(),
+    "act:bg_choose": lambda w: w.choose_background_image(),
+    "act:bg_clear": lambda w: w.set_background_image(""),
+    "act:bg_blur": lambda w: w.toggle_background_blur(),
+    "act:llm_key": lambda w: w.set_llm_api_key_prompt(),
+    "act:win_lhm": lambda w: w.show_windows_lhm_setup(),
+    "act:help": lambda w: w.toggle_help_overlay(),
+}
+
+
 class RigbayWindow(QWidget):
     """
     Auto-generated, collapsible modular HUD supporting 8 architectural UI Designs
@@ -234,7 +195,29 @@ class RigbayWindow(QWidget):
         super().__init__(None, _flags_for_mode(config.window_mode, ghost=False))
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        self.setWindowTitle("Rigbay")
+        self.setMinimumSize(360, 180)
 
+        self._init_window_state(config)
+        self._init_collectors_and_profile(config)
+        self._build_root_layout()
+        self._init_dock_and_overlays()
+
+        self._restore_geometry()
+        self._sync_mode_buttons()
+        self._sync_scope_intervals()
+        self._apply_design_and_theme()
+        self._apply_transparency()
+        self._setup_shortcuts()
+        if self._cfg.show_tray:
+            self._setup_tray()
+
+        self._init_timers()
+        self.tick()
+        if self._cfg.auto_fit:
+            schedule_once(self, 30, self.fit_height_to_content)
+
+    def _init_window_state(self, config: RigbayConfig) -> None:
         self._cfg = config
         self._design: UIDesignSpec = get_design(config.design)
         self._palette: ThemePalette = get_theme(config.palette, config.accent_override, config.design)
@@ -259,7 +242,6 @@ class RigbayWindow(QWidget):
         self._shell_cache_pm: QPixmap | None = None
         self._in_auto_fit = False
 
-        # Centralized 30 FPS animation clock & reactive telemetry aura
         self._start_ts = time.monotonic()
         self._last_anim_ts = self._start_ts
         self._beam_pos = 0.2
@@ -267,14 +249,13 @@ class RigbayWindow(QWidget):
         self._live_tok_s = 0.0
         self._thermal_aura = 0.0
 
-        # Workload auto-profile switching state
         self._auto_active_workload = "IDLE"
         self._auto_pending_workload = "IDLE"
         self._auto_pending_ticks = 0
         self._auto_saved_baseline: dict | None = None
         self._auto_profile_paused = False
 
-        # Collectors + Hardware Auto-Discovery (ProcessDccCollector handles process scanning)
+    def _init_collectors_and_profile(self, config: RigbayConfig) -> None:
         self._gpu_col = GpuCollector()
         self._sys_col = SystemCollector(scan_processes=False)
         self._sto_col = StorageCollector()
@@ -294,7 +275,6 @@ class RigbayWindow(QWidget):
             self._gpu_col, self._sys_col, self._sto_col, self._net_col
         )
 
-        # Module registries
         self._specs: dict[str, ModuleSpec] = {}
         self._sections: dict[str, TerminalSection] = {}
         self._gpu_bodies: dict[int, GpuModuleBody] = {}
@@ -309,23 +289,50 @@ class RigbayWindow(QWidget):
         self._packages_body: PackagesModuleBody | None = None
         self._view_btns: dict[str, QPushButton] = {}
 
-        self.setWindowTitle("Rigbay")
-        self.setMinimumSize(360, 180)
-
-        # ---- Root Layout ----
+    def _build_root_layout(self) -> None:
         root = QVBoxLayout(self)
         root.setContentsMargins(11, 11, 11, 8)
         root.setSpacing(5)
 
-        # 1) Design-Specific Hero Banner (Romulus Hatch / Pip-Boy Rail / Braun 3-Dials / Cyber Pulse)
-        self._hero = DesignHeroBanner(self._palette, self._design, self)
+        self._hero = DesignHeroBanner(
+            self._palette, self._design, self, thresholds=self._cfg.thresholds()
+        )
         root.addWidget(self._hero)
+        root.addLayout(self._build_header_bar())
 
-        # 2) Command & Opacity Bar
+        self._host_meta = QLabel("")
+        self._host_meta.setFont(mono_font(8))
+        self._host_meta.setMinimumWidth(0)
+        root.addWidget(self._host_meta)
+
+        self._caution = CautionBanner(self._palette, self)
+        self._caution.clicked.connect(self._jump_to_module)
+        self._caution.dismissed.connect(self._on_caution_vis_changed)
+        root.addWidget(self._caution)
+
+        self._peak_strip = SessionPeakStrip(self._palette, self)
+        self._peak_strip.copy_requested.connect(self.copy_peak_report)
+        self._peak_strip.reset_requested.connect(self.reset_peaks)
+        self._peak_strip.setVisible(self._cfg.show_peaks)
+        root.addWidget(self._peak_strip)
+
+        self._views_bar = QHBoxLayout()
+        self._views_bar.setContentsMargins(0, 0, 0, 0)
+        self._views_bar.setSpacing(4)
+        self._views_wrap = QWidget()
+        self._views_wrap.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self._views_wrap.setLayout(self._views_bar)
+        root.addWidget(self._views_wrap)
+
+        root.addWidget(self._build_scroll_area(), 1)
+        self._build_hardware_modules()
+        self._rebuild_views_bar()
+        root.addLayout(self._build_footer_bar())
+
+    def _build_header_bar(self) -> QHBoxLayout:
         hdr = QHBoxLayout()
         hdr.setSpacing(4)
-
-        self._glyph = QLabel("■")
+        self._glyph = QLabel(self._design.brand_glyph)
         self._glyph.setFont(mono_font(9, bold=True))
         self._brand = QLabel("RIGBAY")
         self._brand.setFont(mono_font(10, bold=True))
@@ -367,37 +374,9 @@ class RigbayWindow(QWidget):
 
         for b in (self._btn_design, self._btn_bar, self._btn_mode, self._btn_lock, self._opacity_bar, self._btn_close):
             hdr.addWidget(b)
-        root.addLayout(hdr)
+        return hdr
 
-        # 3) Auto-Detected Hardware Manifest
-        self._host_meta = QLabel("")
-        self._host_meta.setFont(mono_font(8))
-        self._host_meta.setMinimumWidth(0)
-        root.addWidget(self._host_meta)
-
-        # 3B) Thermal / Memory / VRAM / DCC Caution Banner (auto-appears when thresholds trip)
-        self._caution = CautionBanner(self._palette, self)
-        self._caution.clicked.connect(self._jump_to_module)
-        self._caution.dismissed.connect(self._on_caution_vis_changed)
-        root.addWidget(self._caution)
-
-        # 3C) Toggleable Session Benchmark Peak-Hold Strip (Shortcut: P)
-        self._peak_strip = SessionPeakStrip(self._palette, self)
-        self._peak_strip.copy_requested.connect(self.copy_peak_report)
-        self._peak_strip.reset_requested.connect(self.reset_peaks)
-        self._peak_strip.setVisible(self._cfg.show_peaks)
-        root.addWidget(self._peak_strip)
-
-        # 4) Custom Views Bar
-        self._views_bar = QHBoxLayout()
-        self._views_bar.setContentsMargins(0, 0, 0, 0)
-        self._views_bar.setSpacing(4)
-        self._views_wrap = QWidget()
-        self._views_wrap.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        self._views_wrap.setLayout(self._views_bar)
-        root.addWidget(self._views_wrap)
-
-        # 5) Scrollable Auto-Generated Collapsible Modules Stack
+    def _build_scroll_area(self) -> QScrollArea:
         self._scroll = QScrollArea()
         self._scroll.setWidgetResizable(True)
         self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -413,12 +392,9 @@ class RigbayWindow(QWidget):
         self._modules_lay.setContentsMargins(0, 0, 3, 2)
         self._modules_lay.setSpacing(5)
         self._scroll.setWidget(self._stack_host)
-        root.addWidget(self._scroll, 1)
+        return self._scroll
 
-        self._build_hardware_modules()
-        self._rebuild_views_bar()
-
-        # 6) Footer + Resize Grip
+    def _build_footer_bar(self) -> QHBoxLayout:
         foot = QHBoxLayout()
         foot.setContentsMargins(2, 0, 0, 0)
         foot.setSpacing(6)
@@ -433,14 +409,15 @@ class RigbayWindow(QWidget):
         foot.addStretch(1)
         foot.addWidget(self._foot_right)
         foot.addWidget(self._grip, 0, Qt.AlignmentFlag.AlignBottom | Qt.AlignmentFlag.AlignRight)
-        root.addLayout(foot)
+        return foot
 
-        # Slim Horizontal Edge Dock Bar (created once, shown when dock_mode=True)
+    def _init_dock_and_overlays(self) -> None:
         self._dock_bar = EdgeDockBar(
             self._palette,
             self._design,
             _flags_for_mode(self._cfg.window_mode, self._ghost_mode),
             edge=self._cfg.dock_edge,
+            thresholds=self._cfg.thresholds(),
         )
         self._dock_bar.set_locked(self._cfg.locked)
         self._dock_bar.restore_full_requested.connect(lambda: self.set_dock_mode(False))
@@ -451,22 +428,13 @@ class RigbayWindow(QWidget):
         self._dock_bar.close_requested.connect(self._on_close_button)
         self._dock_bar.visibility_changed.connect(lambda _v: self._sync_hidden_state())
 
-        # CRT Power-on Boot Sequence Overlay + Inline Fuzzy Command Palette (/) + Help Overlay (?)
         self._boot_overlay = _CrtBootOverlay(self._palette, self)
         self._cmd_palette = CommandPaletteOverlay(self._palette, self)
         self._cmd_palette.command_chosen.connect(self._execute_palette_command)
         self._help_overlay = HelpOverlay(self._palette, self)
         self._refresh_command_palette()
 
-        self._restore_geometry()
-        self._sync_mode_buttons()
-        self._sync_scope_intervals()
-        self._apply_design_and_theme()
-        self._apply_transparency()
-        self._setup_shortcuts()
-        if self._cfg.show_tray:
-            self._setup_tray()
-
+    def _init_timers(self) -> None:
         self._timer = QTimer(self)
         self._timer.timeout.connect(self.tick)
         self._timer.start(self._cfg.refresh_ms)
@@ -482,61 +450,74 @@ class RigbayWindow(QWidget):
         self._save_debounce_timer.setInterval(350)
         self._save_debounce_timer.timeout.connect(self._flush_debounced_save)
 
-        self.tick()
-        if self._cfg.auto_fit:
-            schedule_once(self, 30, self.fit_height_to_content)
-
     # ---------------- Hardware Auto-Generation ----------------
 
+    def _create_module_body(
+        self, spec: ModuleSpec, pal: ThemePalette, hist: int, thr: AlertThresholds
+    ) -> QWidget | None:
+        if spec.kind == "gpu":
+            gb = GpuModuleBody(pal, history_points=hist, thresholds=thr)
+            gb.llm_api_key_requested.connect(self.set_llm_api_key_prompt)
+            gb.processes_requested.connect(lambda: self._jump_to_processes("vram"))
+            self._gpu_bodies[spec.gpu_index] = gb
+            return gb
+        if spec.kind == "cpu":
+            self._cpu_body = CpuModuleBody(pal, history_points=hist, view_mode=self._cfg.cpu_view, thresholds=thr)
+            self._cpu_body.view_mode_changed.connect(self.set_cpu_view)
+            return self._cpu_body
+        if spec.kind == "thermals":
+            self._thermals_body = ThermalsModuleBody(pal, thresholds=thr)
+            return self._thermals_body
+        if spec.kind == "memory":
+            self._memory_body = MemoryModuleBody(pal, has_swap=self._profile.has_swap, thresholds=thr)
+            return self._memory_body
+        if spec.kind == "battery":
+            self._battery_body = BatteryModuleBody(pal)
+            return self._battery_body
+        if spec.kind == "storage":
+            self._storage_body = StorageIoModuleBody(pal, history_points=hist, thresholds=thr)
+            self._storage_body.mount_clicked.connect(self._jump_to_mount)
+            return self._storage_body
+        if spec.kind == "network":
+            self._network_body = NetworkModuleBody(pal, history_points=hist)
+            return self._network_body
+        if spec.kind == "processes":
+            self._processes_body = TopProcessesDccModuleBody(pal)
+            self._processes_body.reclaim_requested.connect(self._jump_to_reclaim)
+            return self._processes_body
+        if spec.kind == "diskmap":
+            self._diskmap_body = DiskBreakdownModuleBody(pal)
+            return self._diskmap_body
+        if spec.kind == "packages":
+            self._packages_body = PackagesModuleBody(pal, sources=self._profile.pkg_sources)
+            return self._packages_body
+        return None
+
+    def _wire_lazy_module(self, spec: ModuleSpec, sec: TerminalSection, exp: bool) -> None:
+        if spec.kind == "diskmap" and self._diskmap_body is not None:
+            sec.set_summary("HOTSPOTS & FOLDERS")
+            self._diskmap_body.summary_changed.connect(lambda txt, s=sec: s.set_summary(txt))
+            if exp:
+                self._diskmap_body.ensure_loaded()
+        elif spec.kind == "packages" and self._packages_body is not None:
+            uniq_srcs = list(dict.fromkeys(k.split("-")[0].upper() for k in self._profile.pkg_sources))
+            sec.set_summary(" · ".join(uniq_srcs[:4]))
+            self._packages_body.summary_changed.connect(lambda txt, s=sec: s.set_summary(txt))
+            if exp:
+                self._packages_body.ensure_loaded()
+
     def _build_hardware_modules(self) -> None:
-        pal = self._palette
-        des = self._design
+        pal, des = self._palette, self._design
         hist = self._cfg.history_points
+        thr = self._cfg.thresholds()
         hidden = set(self._cfg.hidden_modules)
         preset_map = self._all_views().get(self._cfg.active_view, {})
 
         for spec in self._profile.modules:
             self._specs[spec.id] = spec
-            body: QWidget
-            if spec.kind == "gpu":
-                gb = GpuModuleBody(pal, history_points=hist)
-                gb.llm_api_key_requested.connect(self.set_llm_api_key_prompt)
-                gb.processes_requested.connect(lambda: self._jump_to_processes("vram"))
-                self._gpu_bodies[spec.gpu_index] = gb
-                body = gb
-            elif spec.kind == "cpu":
-                self._cpu_body = CpuModuleBody(pal, history_points=hist, view_mode=self._cfg.cpu_view)
-                self._cpu_body.view_mode_changed.connect(self.set_cpu_view)
-                body = self._cpu_body
-            elif spec.kind == "thermals":
-                self._thermals_body = ThermalsModuleBody(pal)
-                body = self._thermals_body
-            elif spec.kind == "memory":
-                self._memory_body = MemoryModuleBody(pal, has_swap=self._profile.has_swap)
-                body = self._memory_body
-            elif spec.kind == "battery":
-                self._battery_body = BatteryModuleBody(pal)
-                body = self._battery_body
-            elif spec.kind == "storage":
-                self._storage_body = StorageIoModuleBody(pal, history_points=hist)
-                self._storage_body.mount_clicked.connect(self._jump_to_mount)
-                body = self._storage_body
-            elif spec.kind == "network":
-                self._network_body = NetworkModuleBody(pal, history_points=hist)
-                body = self._network_body
-            elif spec.kind == "processes":
-                self._processes_body = TopProcessesDccModuleBody(pal)
-                self._processes_body.reclaim_requested.connect(self._jump_to_reclaim)
-                body = self._processes_body
-            elif spec.kind == "diskmap":
-                self._diskmap_body = DiskBreakdownModuleBody(pal)
-                body = self._diskmap_body
-            elif spec.kind == "packages":
-                self._packages_body = PackagesModuleBody(pal, sources=self._profile.pkg_sources)
-                body = self._packages_body
-            else:
+            body = self._create_module_body(spec, pal, hist, thr)
+            if body is None:
                 continue
-
             if spec.id in self._cfg.expanded:
                 exp = bool(self._cfg.expanded[spec.id])
             elif spec.id in preset_map:
@@ -548,22 +529,9 @@ class RigbayWindow(QWidget):
             sec.toggled.connect(self._on_section_toggled)
             sec.animation_finished.connect(self._on_section_anim_done)
             sec.context_requested.connect(self._on_section_context)
-
-            if spec.kind == "diskmap" and self._diskmap_body is not None:
-                sec.set_summary("HOTSPOTS & FOLDERS")
-                self._diskmap_body.summary_changed.connect(lambda txt, s=sec: s.set_summary(txt))
-                if exp:
-                    self._diskmap_body.ensure_loaded()
-            elif spec.kind == "packages" and self._packages_body is not None:
-                uniq_srcs = list(dict.fromkeys(k.split("-")[0].upper() for k in self._profile.pkg_sources))
-                sec.set_summary(" · ".join(uniq_srcs[:4]))
-                self._packages_body.summary_changed.connect(lambda txt, s=sec: s.set_summary(txt))
-                if exp:
-                    self._packages_body.ensure_loaded()
-
+            self._wire_lazy_module(spec, sec, exp)
             if spec.id in hidden:
                 sec.setVisible(False)
-
             self._sections[spec.id] = sec
             self._modules_lay.addWidget(sec)
 
@@ -582,11 +550,9 @@ class RigbayWindow(QWidget):
             visible_count += 1
             content_h += sec.sizeHint().height() if sec.is_expanded else 25
         content_h += max(0, visible_count - 1) * 5
-        hero_h = self._hero.height()
         caution_h = (self._caution.height() + 5) if not self._caution.isHidden() else 0
         peaks_h = (self._peak_strip.height() + 5) if not self._peak_strip.isHidden() else 0
-        chrome_h = hero_h + caution_h + peaks_h + 126
-        desired = content_h + chrome_h
+        desired = content_h + self._hero.height() + caution_h + peaks_h + 126
 
         max_h = 980
         screen = self.screen() or QApplication.primaryScreen()
@@ -594,12 +560,13 @@ class RigbayWindow(QWidget):
             max_h = max(320, screen.availableGeometry().height() - 56)
 
         target_h = max(195, min(max_h, desired))
-        if abs(target_h - self.height()) > 6:
-            self._in_auto_fit = True
-            try:
-                self.resize(self.width(), target_h)
-            finally:
-                self._in_auto_fit = False
+        if abs(target_h - self.height()) <= 6:
+            return
+        self._in_auto_fit = True
+        try:
+            self.resize(self.width(), target_h)
+        finally:
+            self._in_auto_fit = False
 
     def _on_section_anim_done(self) -> None:
         if self._cfg.auto_fit:
@@ -644,18 +611,15 @@ class RigbayWindow(QWidget):
             self._views_bar.addWidget(btn)
 
         self._views_bar.addStretch(1)
-
-        btn_save = QPushButton("+SAVE")
-        btn_save.setFixedHeight(20)
-        btn_save.setToolTip("Save current expand/collapse layout as a custom view")
-        btn_save.clicked.connect(self.save_custom_view_prompt)
-        self._views_bar.addWidget(btn_save)
-
-        btn_all = QPushButton("±ALL")
-        btn_all.setFixedHeight(20)
-        btn_all.setToolTip("Expand All / Collapse All sections (Shortcut: E)")
-        btn_all.clicked.connect(self.toggle_expand_all)
-        self._views_bar.addWidget(btn_all)
+        for cap, tip, slot in (
+            ("+SAVE", "Save current expand/collapse layout as a custom view", self.save_custom_view_prompt),
+            ("±ALL", "Expand All / Collapse All sections (Shortcut: E)", self.toggle_expand_all),
+        ):
+            b = QPushButton(cap)
+            b.setFixedHeight(20)
+            b.setToolTip(tip)
+            b.clicked.connect(slot)
+            self._views_bar.addWidget(b)
 
     def _custom_view_menu(self, name: str, global_pos: QPoint) -> None:
         menu = QMenu(self)
@@ -710,13 +674,14 @@ class RigbayWindow(QWidget):
             self.save_custom_view(name)
 
     def delete_custom_view(self, name: str) -> None:
-        if name in self._cfg.custom_views:
-            del self._cfg.custom_views[name]
-            if self._cfg.active_view == name:
-                self._cfg.active_view = "CUSTOM"
-            self._cfg.save()
-            self._rebuild_views_bar()
-            self._rebuild_tray_menu()
+        if name not in self._cfg.custom_views:
+            return
+        del self._cfg.custom_views[name]
+        if self._cfg.active_view == name:
+            self._cfg.active_view = "CUSTOM"
+        self._cfg.save()
+        self._rebuild_views_bar()
+        self._rebuild_tray_menu()
 
     def toggle_expand_all(self) -> None:
         visible = [s for s in self._sections.values() if not s.isHidden()]
@@ -787,29 +752,32 @@ class RigbayWindow(QWidget):
 
     def _jump_to_mount(self, mountpoint: str) -> None:
         sec = self._sections.get("diskmap")
-        if sec is not None and self._diskmap_body is not None:
-            if sec.isHidden():
-                self.set_module_visible("diskmap", True)
-            sec.set_expanded(True, animate=self._cfg.animations)
-            self._diskmap_body.explore_path(mountpoint)
+        if sec is None or self._diskmap_body is None:
+            return
+        if sec.isHidden():
+            self.set_module_visible("diskmap", True)
+        sec.set_expanded(True, animate=self._cfg.animations)
+        self._diskmap_body.explore_path(mountpoint)
 
     def _jump_to_reclaim(self) -> None:
         sec = self._sections.get("diskmap")
-        if sec is not None and self._diskmap_body is not None:
-            if sec.isHidden():
-                self.set_module_visible("diskmap", True)
-            sec.set_expanded(True, animate=self._cfg.animations)
-            self._diskmap_body.show_reclaimable()
-            self._scroll.ensureWidgetVisible(sec, 0, 12)
+        if sec is None or self._diskmap_body is None:
+            return
+        if sec.isHidden():
+            self.set_module_visible("diskmap", True)
+        sec.set_expanded(True, animate=self._cfg.animations)
+        self._diskmap_body.show_reclaimable()
+        self._scroll.ensureWidgetVisible(sec, 0, 12)
 
     def _jump_to_processes(self, sort_mode: str = "ram") -> None:
         sec = self._sections.get("processes")
-        if sec is not None and self._processes_body is not None:
-            if sec.isHidden():
-                self.set_module_visible("processes", True)
-            sec.set_expanded(True, animate=self._cfg.animations)
-            self._processes_body.set_sort_mode(sort_mode)
-            self._scroll.ensureWidgetVisible(sec, 0, 12)
+        if sec is None or self._processes_body is None:
+            return
+        if sec.isHidden():
+            self.set_module_visible("processes", True)
+        sec.set_expanded(True, animate=self._cfg.animations)
+        self._processes_body.set_sort_mode(sort_mode)
+        self._scroll.ensureWidgetVisible(sec, 0, 12)
 
     def set_llm_api_key_prompt(self) -> None:
         detected_ep = ""
@@ -827,11 +795,7 @@ class RigbayWindow(QWidget):
             return
         ep_raw = ep.strip()
         if not ep_raw:
-            self._cfg.llm_endpoint = ""
-            self._cfg.llm_api_key = ""
-            self._cfg.clamp()
-            self._llm_col.configure(self._cfg.llm_endpoint, self._cfg.llm_api_key)
-            self._cfg.save()
+            self._save_llm_creds("", "")
             return
         ep_clean = _normalize_explicit_endpoint(ep_raw)
         if not ep_clean:
@@ -849,11 +813,14 @@ class RigbayWindow(QWidget):
             text="",
         )
         if ok:
-            self._cfg.llm_endpoint = ep_clean
-            self._cfg.llm_api_key = key.strip()
-            self._cfg.clamp()
-            self._llm_col.configure(self._cfg.llm_endpoint, self._cfg.llm_api_key)
-            self._cfg.save()
+            self._save_llm_creds(ep_clean, key.strip())
+
+    def _save_llm_creds(self, endpoint: str, api_key: str) -> None:
+        self._cfg.llm_endpoint = endpoint
+        self._cfg.llm_api_key = api_key
+        self._cfg.clamp()
+        self._llm_col.configure(self._cfg.llm_endpoint, self._cfg.llm_api_key)
+        self._cfg.save()
 
     def show_windows_lhm_setup(self) -> None:
         """Show quick 3-step setup guide for optional Windows CPU/board/NVMe temps & fans via LibreHardwareMonitor."""
@@ -921,14 +888,12 @@ class RigbayWindow(QWidget):
         geo = scr.availableGeometry()
         margin = 8
         w, h = self.width(), self.height()
-        if corner == "tl":
-            nx, ny = geo.left() + margin, geo.top() + margin
-        elif corner == "bl":
-            nx, ny = geo.left() + margin, geo.bottom() - h - margin
-        elif corner == "br":
-            nx, ny = geo.right() - w - margin, geo.bottom() - h - margin
-        else:
-            nx, ny = geo.right() - w - margin, geo.top() + margin
+        coords = {
+            "tl": (geo.left() + margin, geo.top() + margin),
+            "bl": (geo.left() + margin, geo.bottom() - h - margin),
+            "br": (geo.right() - w - margin, geo.bottom() - h - margin),
+        }
+        nx, ny = coords.get(corner, (geo.right() - w - margin, geo.top() + margin))
         if not is_wayland_platform():
             self.move(nx, ny)
             self._cfg.x = nx
@@ -938,20 +903,14 @@ class RigbayWindow(QWidget):
     def _apply_magnetic_snap(self, pt: QPoint) -> QPoint:
         if not self._cfg.magnetic_snap:
             return pt
-        cx = pt.x() + self.width() // 2
-        cy = pt.y() + self.height() // 2
-        target_scr = None
-        for scr in QApplication.screens():
-            if scr.geometry().contains(cx, cy):
-                target_scr = scr
-                break
+        cx, cy = pt.x() + self.width() // 2, pt.y() + self.height() // 2
+        target_scr = next((s for s in QApplication.screens() if s.geometry().contains(cx, cy)), None)
         if target_scr is None:
             target_scr = self.screen() or QApplication.primaryScreen()
         if target_scr is None:
             return pt
         geo = target_scr.availableGeometry()
-        margin = 8
-        thresh = 16
+        margin, thresh = 8, 16
         nx, ny = pt.x(), pt.y()
         if abs(nx - (geo.left() + margin)) <= thresh:
             nx = geo.left() + margin
@@ -1073,70 +1032,30 @@ class RigbayWindow(QWidget):
         self._cmd_palette.close_palette()
         self._help_overlay.toggle_help()
 
+    def _activate_glass_from_palette(self) -> None:
+        self.set_opacity_mode("glass")
+        if self._cfg.opacity >= 0.99:
+            self.set_opacity(0.78)
+
     def _execute_palette_command(self, cid: str, _query: str = "") -> None:
-        if cid.startswith("design:"):
-            self.set_design(cid.split(":", 1)[1])
-        elif cid.startswith("palette:"):
-            self.set_palette(cid.split(":", 1)[1])
-        elif cid.startswith("profile:"):
-            self.apply_profile(cid.split(":", 1)[1])
-        elif cid.startswith("view:"):
-            self.apply_view(cid.split(":", 1)[1])
-        elif cid.startswith("opacity:"):
-            self.set_opacity(int(cid.split(":", 1)[1]) / 100.0)
-        elif cid == "act:bar":
-            self.toggle_dock_mode()
-        elif cid == "act:peaks":
-            self.toggle_peaks()
-        elif cid == "act:copy_peaks":
-            self.copy_peak_report()
-        elif cid == "act:reset_peaks":
-            self.reset_peaks()
-        elif cid == "act:reclaim":
-            self._jump_to_reclaim()
-        elif cid == "act:procs_ram":
-            self._jump_to_processes("ram")
-        elif cid == "act:procs_vram":
-            self._jump_to_processes("vram")
-        elif cid == "act:procs_cpu":
-            self._jump_to_processes("cpu")
-        elif cid == "act:cpu_htop":
-            self.set_cpu_view("htop")
-            self._jump_to_module("cpu")
-        elif cid == "act:cpu_heat":
-            self.set_cpu_view("heat")
-            self._jump_to_module("cpu")
-        elif cid == "act:cpu_eq":
-            self.set_cpu_view("eq")
-            self._jump_to_module("cpu")
-        elif cid.startswith("act:snap_"):
+        handler = _PALETTE_SIMPLE_ACTS.get(cid)
+        if handler is not None:
+            handler(self)
+            return
+        if cid.startswith("act:snap_"):
             self.snap_to_corner(cid.rsplit("_", 1)[1])
-        elif cid == "act:auto_profile":
-            self.toggle_auto_profile()
-        elif cid == "act:aura":
-            self.toggle_reactive_aura()
-        elif cid == "act:tray":
-            self.toggle_tray()
-        elif cid == "act:trans_off":
-            self.set_opacity_mode("off")
-        elif cid == "act:trans_glass":
-            self.set_opacity_mode("glass")
-            if self._cfg.opacity >= 0.99:
-                self.set_opacity(0.78)
-        elif cid == "act:bg_choose":
-            self.choose_background_image()
-        elif cid == "act:bg_clear":
-            self.set_background_image("")
-        elif cid == "act:bg_blur":
-            self.toggle_background_blur()
-        elif cid.startswith("bg_preset:"):
-            self.set_background_preset(cid.split(":", 1)[1])
-        elif cid == "act:llm_key":
-            self.set_llm_api_key_prompt()
-        elif cid == "act:win_lhm":
-            self.show_windows_lhm_setup()
-        elif cid == "act:help":
-            self.toggle_help_overlay()
+            return
+        prefix_handlers: dict[str, Callable[[str], None]] = {
+            "design:": lambda arg: self.set_design(arg),
+            "palette:": lambda arg: self.set_palette(arg),
+            "profile:": lambda arg: self.apply_profile(arg),
+            "view:": lambda arg: self.apply_view(arg),
+            "opacity:": lambda arg: self.set_opacity(int(arg) / 100.0),
+            "bg_preset:": lambda arg: self.set_background_preset(arg),
+        }
+        prefix, sep, arg = cid.partition(":")
+        if sep and f"{prefix}:" in prefix_handlers:
+            prefix_handlers[f"{prefix}:"](arg)
 
     def _jump_to_module(self, module_id: str) -> None:
         if not module_id:
@@ -1218,6 +1137,43 @@ class RigbayWindow(QWidget):
                 combined[k] = dict(v)
         return combined
 
+    def _apply_profile_opacity(self, spec: dict) -> None:
+        if "opacity_mode" in spec:
+            om = str(spec["opacity_mode"] or "").strip().lower()
+            om = "glass" if om in ("auto", "both", "pseudo") else ("off" if om in ("solid", "none") else om)
+            if om in ("glass", "window", "off"):
+                self._cfg.opacity_mode = om
+                if om == "off":
+                    self._cfg.opacity = 1.0
+        if "opacity" not in spec or self._cfg.opacity_mode == "off":
+            return
+        raw_op = spec["opacity"]
+        if isinstance(raw_op, bool):
+            return
+        try:
+            val_op = float(raw_op)
+        except (ValueError, TypeError, OverflowError):
+            return
+        if val_op == val_op and abs(val_op) != float("inf"):
+            self._cfg.opacity = max(0.25, min(1.0, val_op))
+
+    def _apply_profile_view_state(
+        self, spec: dict, use_anim: bool, expanded_override: dict[str, bool] | None
+    ) -> None:
+        if expanded_override is None:
+            if "view" in spec:
+                self._apply_view_state(str(spec["view"]), animate=use_anim)
+            return
+        self._cfg.active_view = str(spec.get("view", self._cfg.active_view))
+        self._cfg.expanded = dict(expanded_override)
+        for mid, sec in self._sections.items():
+            if mid in expanded_override:
+                sec.set_expanded(bool(expanded_override[mid]), animate=use_anim, emit_signal=False)
+        for vname, btn in self._view_btns.items():
+            btn.setChecked(vname == self._cfg.active_view)
+        if not use_anim and self._cfg.auto_fit:
+            self.fit_height_to_content()
+
     def _apply_profile_spec(
         self,
         pname: str,
@@ -1233,25 +1189,7 @@ class RigbayWindow(QWidget):
         if "palette" in spec:
             self._cfg.palette = str(spec["palette"])
         self._palette = get_theme(self._cfg.palette, self._cfg.accent_override, self._cfg.design)
-        if "opacity_mode" in spec:
-            om = str(spec["opacity_mode"] or "").strip().lower()
-            if om in ("auto", "both", "pseudo"):
-                om = "glass"
-            elif om in ("solid", "none"):
-                om = "off"
-            if om in ("glass", "window", "off"):
-                self._cfg.opacity_mode = om
-                if om == "off":
-                    self._cfg.opacity = 1.0
-        if "opacity" in spec and self._cfg.opacity_mode != "off":
-            try:
-                raw_op = spec["opacity"]
-                if not isinstance(raw_op, bool):
-                    val_op = float(raw_op)
-                    if val_op == val_op and abs(val_op) != float("inf"):
-                        self._cfg.opacity = max(0.25, min(1.0, val_op))
-            except (ValueError, TypeError, OverflowError):
-                pass
+        self._apply_profile_opacity(spec)
         if "window_mode" in spec and spec["window_mode"] in ("top", "float", "desktop"):
             self._cfg.window_mode = str(spec["window_mode"])
 
@@ -1262,18 +1200,7 @@ class RigbayWindow(QWidget):
         self._sync_mode_buttons()
         self._apply_design_and_theme()
         use_anim = False if animate is None else animate
-        if expanded_override is not None:
-            self._cfg.active_view = str(spec.get("view", self._cfg.active_view))
-            self._cfg.expanded = dict(expanded_override)
-            for mid, sec in self._sections.items():
-                if mid in expanded_override:
-                    sec.set_expanded(bool(expanded_override[mid]), animate=use_anim, emit_signal=False)
-            for vname, btn in self._view_btns.items():
-                btn.setChecked(vname == self._cfg.active_view)
-            if not use_anim and self._cfg.auto_fit:
-                self.fit_height_to_content()
-        elif "view" in spec:
-            self._apply_view_state(str(spec["view"]), animate=use_anim)
+        self._apply_profile_view_state(spec, use_anim, expanded_override)
 
         if self._cfg.dock_mode != prev_dock:
             self._apply_window_flags(apply_transparency=False)
@@ -1292,26 +1219,15 @@ class RigbayWindow(QWidget):
         """Apply a composite profile (UI Design + Palette + View + Opacity + Mode + Dock)."""
         profiles = self.all_profiles()
         key = name.strip().upper()
-        matched = None
-        for pname, spec in profiles.items():
-            if pname.upper() == key:
-                matched = (pname, spec)
-                break
+        matched = next(((p, s) for p, s in profiles.items() if p.upper() == key), None)
         if matched is None:
             return False
         if persist:
             self._pause_auto_profile_on_manual_tweak()
             self._auto_saved_baseline = None
             self._clear_cli_baseline(
-                "active_profile",
-                "design",
-                "palette",
-                "active_view",
-                "expanded",
-                "opacity",
-                "opacity_mode",
-                "window_mode",
-                "dock_mode",
+                "active_profile", "design", "palette", "active_view", "expanded",
+                "opacity", "opacity_mode", "window_mode", "dock_mode",
             )
         pname, spec = matched
         self._apply_profile_spec(pname, spec, animate=animate, persist=persist)
@@ -1345,12 +1261,13 @@ class RigbayWindow(QWidget):
             self.save_custom_profile(name)
 
     def delete_custom_profile(self, name: str) -> None:
-        if name in self._cfg.profiles:
-            del self._cfg.profiles[name]
-            if self._cfg.active_profile == name:
-                self._cfg.active_profile = ""
-            self._cfg.save()
-            self._rebuild_tray_menu()
+        if name not in self._cfg.profiles:
+            return
+        del self._cfg.profiles[name]
+        if self._cfg.active_profile == name:
+            self._cfg.active_profile = ""
+        self._cfg.save()
+        self._rebuild_tray_menu()
 
     # ---------------- Clean Transparency Engine (Off / Glass / Window) ----------------
 
@@ -1362,49 +1279,44 @@ class RigbayWindow(QWidget):
             return 1.0
         if self._cfg.opacity_mode == "window":
             return 0.96
-        # Glass mode: smooth usable translucent range (0.22 at 25% -> 0.95 at 98%)
         return max(0.22, min(0.95, 0.08 + self._cfg.opacity * 0.87))
+
+    def _sync_x11_transparency(self, win_op: float, want_blur: bool) -> None:
+        wid = _safe_win_id(self)
+        if not wid:
+            return
+        op_key = (wid, round(win_op, 3))
+        if op_key != self._x11_applied_op:
+            set_x11_window_opacity(wid, win_op)
+            self._x11_applied_op = op_key
+        blur_key = (wid, want_blur, self.width() if want_blur else 0, self.height() if want_blur else 0)
+        if blur_key != self._x11_applied_blur:
+            if want_blur:
+                set_kwin_blur(wid, True, self.width(), self.height())
+            else:
+                set_kwin_blur(wid, False)
+            self._x11_applied_blur = blur_key
+
+    def _sync_windows_transparency(self, want_blur: bool) -> None:
+        wid = _safe_win_id(self)
+        if not wid:
+            return
+        dwm_key = (wid, want_blur)
+        if dwm_key != self._dwm_applied_blur:
+            set_windows_dwm_blur(wid, want_blur)
+            self._dwm_applied_blur = dwm_key
 
     def _apply_transparency(self) -> None:
         op = self._cfg.opacity
         mode = self._cfg.opacity_mode
-        wl = is_wayland_platform()
-        if self._is_solid_mode():
-            win_op = 1.0
-        elif mode == "window":
-            win_op = op
-        else:
-            win_op = 1.0
-
+        win_op = 1.0 if (self._is_solid_mode() or mode != "window") else op
         self.setWindowOpacity(win_op)
+
         want_blur = bool(self._cfg.kwin_blur and not self._is_solid_mode())
-        if IS_LINUX and not wl:
-            try:
-                wid = int(self.winId())
-            except Exception:
-                wid = 0
-            if wid:
-                op_key = (wid, round(win_op, 3))
-                if op_key != self._x11_applied_op:
-                    set_x11_window_opacity(wid, win_op)
-                    self._x11_applied_op = op_key
-                blur_key = (wid, want_blur, self.width() if want_blur else 0, self.height() if want_blur else 0)
-                if blur_key != self._x11_applied_blur:
-                    if want_blur:
-                        set_kwin_blur(wid, True, self.width(), self.height())
-                    else:
-                        set_kwin_blur(wid, False)
-                    self._x11_applied_blur = blur_key
+        if IS_LINUX and not is_wayland_platform():
+            self._sync_x11_transparency(win_op, want_blur)
         elif IS_WINDOWS:
-            try:
-                wid = int(self.winId())
-            except Exception:
-                wid = 0
-            if wid:
-                dwm_key = (wid, want_blur)
-                if dwm_key != self._dwm_applied_blur:
-                    set_windows_dwm_blur(wid, want_blur)
-                    self._dwm_applied_blur = dwm_key
+            self._sync_windows_transparency(want_blur)
 
         self._dock_bar.set_opacity(self._shell_alpha(), win_op, blur=want_blur)
         self._opacity_bar.set_value(1.0 if mode == "off" else op)
@@ -1418,11 +1330,7 @@ class RigbayWindow(QWidget):
             self._x11_diag = inspect_x11_window(0) if IS_LINUX else None
             self._apply_transparency()
             return
-        try:
-            wid = int(self.winId())
-        except Exception:
-            wid = 0
-        self._x11_diag = inspect_x11_window(wid)
+        self._x11_diag = inspect_x11_window(_safe_win_id(self))
         self._apply_transparency()
 
     def _resume_kwin_action(self) -> None:
@@ -1434,50 +1342,48 @@ class RigbayWindow(QWidget):
 
     def show_transparency_diagnostics(self) -> None:
         self._probe_x11_state()
-        d = self._x11_diag
-        plat = active_qt_platform()
+        msg = self._format_transparency_diag(active_qt_platform())
+        QMessageBox.information(self, "Display & Transparency Diagnostics", msg)
+
+    def _format_transparency_diag(self, plat: str) -> str:
+        pct = int(round(self._cfg.opacity * 100))
+        mode = self._cfg.opacity_mode.upper()
         if IS_WINDOWS:
-            msg = (
+            blur_s = "ON" if self._cfg.kwin_blur else "OFF"
+            return (
                 f"Session: Native Windows DWM ({plat})\n"
                 f"Compositor: ALWAYS ACTIVE (32-bit ARGB native glass)\n"
-                f"Mode: {self._cfg.opacity_mode.upper()} · Opacity: {int(round(self._cfg.opacity * 100))}%\n"
-                f"DWM Acrylic Blur: {'ON' if self._cfg.kwin_blur else 'OFF'}\n"
-                f"windowOpacity(): {self.windowOpacity():.2f}"
+                f"Mode: {mode} · Opacity: {pct}%\n"
+                f"DWM Acrylic Blur: {blur_s}\nwindowOpacity(): {self.windowOpacity():.2f}"
             )
-        elif IS_MACOS:
-            msg = (
+        if IS_MACOS:
+            return (
                 f"Session: Native macOS Quartz / Cocoa ({plat})\n"
                 f"Compositor: ALWAYS ACTIVE (32-bit ARGB native glass)\n"
-                f"Mode: {self._cfg.opacity_mode.upper()} · Opacity: {int(round(self._cfg.opacity * 100))}%\n"
-                f"windowOpacity(): {self.windowOpacity():.2f}"
+                f"Mode: {mode} · Opacity: {pct}%\nwindowOpacity(): {self.windowOpacity():.2f}"
             )
-        elif is_wayland_platform():
-            msg = (
+        if is_wayland_platform():
+            return (
                 f"Session: Native Wayland ({plat} · WAYLAND_DISPLAY={os.environ.get('WAYLAND_DISPLAY', '')})\n"
                 f"Compositor: ALWAYS ACTIVE (32-bit ARGB native glass)\n"
-                f"Mode: {self._cfg.opacity_mode.upper()} · Opacity: {int(round(self._cfg.opacity * 100))}%\n\n"
-                "KDE Plasma Wayland Tip:\n"
-                "Wayland restricts apps from forcing global position or Always-on-Top.\n"
+                f"Mode: {mode} · Opacity: {pct}%\n\n"
+                "KDE Plasma Wayland Tip:\nWayland restricts apps from forcing global position or Always-on-Top.\n"
                 "To pin Rigbay permanently, add a 1-time KWin Window Rule:\n"
                 "System Settings → Window Management → Window Rules → Add New:\n"
                 "  Window Title (Exact): Rigbay\n"
                 "  Add Properties: Keep Above Others (Force: Yes), Position (Remember)"
             )
-        elif d is None or not d.is_x11:
-            msg = (
-                f"Platform: {plat}\n"
-                f"Mode: {self._cfg.opacity_mode.upper()} · Opacity: {int(round(self._cfg.opacity * 100))}%\n"
-                f"windowOpacity(): {self.windowOpacity():.2f}"
-            )
-        else:
-            msg = (
-                f"DISPLAY: {d.display} (Qt platform: {plat})\n"
-                f"X11 Compositor (_NET_WM_CM_S0): {'ACTIVE' if d.compositor_active else 'OFF / SUSPENDED'}\n"
-                f"Window Depth: {d.window_depth}-bit ({'32-bit ARGB OK' if d.window_depth == 32 else 'Opaque'})\n"
-                f"Active Mode: {self._cfg.opacity_mode.upper()} · Opacity: {int(round(self._cfg.opacity * 100))}%\n\n"
-                f"{d.note}"
-            )
-        QMessageBox.information(self, "Display & Transparency Diagnostics", msg)
+        d = self._x11_diag
+        if d is None or not d.is_x11:
+            return f"Platform: {plat}\nMode: {mode} · Opacity: {pct}%\nwindowOpacity(): {self.windowOpacity():.2f}"
+        cm_s = "ACTIVE" if d.compositor_active else "OFF / SUSPENDED"
+        depth_s = "32-bit ARGB OK" if d.window_depth == 32 else "Opaque"
+        return (
+            f"DISPLAY: {d.display} (Qt platform: {plat})\n"
+            f"X11 Compositor (_NET_WM_CM_S0): {cm_s}\n"
+            f"Window Depth: {d.window_depth}-bit ({depth_s})\n"
+            f"Active Mode: {mode} · Opacity: {pct}%\n\n{d.note}"
+        )
 
     def adjust_opacity(self, delta: float) -> None:
         self.set_opacity(self._cfg.opacity + delta)
@@ -1523,7 +1429,6 @@ class RigbayWindow(QWidget):
     def set_design(self, design_id: str, persist: bool = True) -> None:
         self._cfg.design = design_id
         self._design = get_design(design_id)
-        # Re-resolve palette (auto-picks new design's signature palette if palette=='auto')
         self._palette = get_theme(self._cfg.palette, self._cfg.accent_override, design_id)
         self._apply_design_and_theme()
         if self._cfg.auto_fit:
@@ -1550,10 +1455,13 @@ class RigbayWindow(QWidget):
 
     def cycle_palette(self) -> None:
         cur = self._palette.id
-        nxt = PALETTE_ORDER[(PALETTE_ORDER.index(cur) + 1) % len(PALETTE_ORDER)] if cur in PALETTE_ORDER else PALETTE_ORDER[0]
+        nxt = (
+            PALETTE_ORDER[(PALETTE_ORDER.index(cur) + 1) % len(PALETTE_ORDER)]
+            if cur in PALETTE_ORDER
+            else PALETTE_ORDER[0]
+        )
         self.set_palette(nxt)
 
-    # Backwards-compatible alias for tests/CLI
     def set_theme(self, palette_id: str, persist: bool = True) -> None:
         self.set_palette(palette_id, persist=persist)
 
@@ -1592,21 +1500,10 @@ class RigbayWindow(QWidget):
         self._rebuild_tray_menu()
 
     def _apply_design_and_theme(self) -> None:
-        pal = self._palette
-        des = self._design
+        pal, des = self._palette, self._design
         self.setStyleSheet(build_stylesheet(pal, des))
 
-        short_tag = {
-            "romulus": "CRT",
-            "fallout": "PIP",
-            "nerv": "MAGI",
-            "lcars": "LCARS",
-            "braun": "OP1",
-            "dotmatrix": "DOT",
-            "eink": "INK",
-            "cyberdeck": "CYB",
-        }
-        self._btn_design.setText(short_tag.get(des.id, "UI"))
+        self._btn_design.setText(des.short_tag)
         self._hero.apply_design_and_theme(des, pal)
         self._caution.apply_design_and_theme(des, pal)
         self._peak_strip.apply_design_and_theme(des, pal)
@@ -1617,8 +1514,7 @@ class RigbayWindow(QWidget):
         self._cursor.apply_theme(pal)
         self._opacity_bar.apply_theme(pal, float(des.button_radius))
 
-        glyph = "■" if des.id in ("romulus", "fallout", "nerv", "eink") else ("●" if des.id in ("dotmatrix", "lcars") else "◈")
-        self._glyph.setText(glyph)
+        self._glyph.setText(des.brand_glyph)
         self._glyph.setStyleSheet(f"color: {pal.accent2 if des.id == 'dotmatrix' else pal.accent}; background: transparent;")
         self._brand.setStyleSheet(f"color: {pal.text_primary}; letter-spacing: 2px; background: transparent;")
         self._host_meta.setStyleSheet(f"color: {pal.text_muted}; background: transparent;")
@@ -1638,7 +1534,6 @@ class RigbayWindow(QWidget):
         if is_wayland_platform():
             return
         if self._cfg.x is not None and self._cfg.y is not None:
-            # Guard against unplugged monitors / changed display layouts leaving window off-screen
             cand = QRect(self._cfg.x, self._cfg.y, self._cfg.width, min(120, self._cfg.height))
             screens = QApplication.screens()
             if not screens or any(s.availableGeometry().intersects(cand) for s in screens):
@@ -1648,6 +1543,16 @@ class RigbayWindow(QWidget):
         if screen is not None:
             geo = screen.availableGeometry()
             self.move(max(geo.left(), geo.right() - self.width() - 22), max(geo.top(), geo.top() + 24))
+
+    def _apply_windows_click_through_pair(self) -> None:
+        for w in (self, self._dock_bar):
+            wid = _safe_win_id(w)
+            if not wid:
+                continue
+            try:
+                set_windows_click_through(wid, self._ghost_mode)
+            except (OSError, RuntimeError, ValueError) as exc:
+                _LOG.debug("set_windows_click_through failed for wid=%s: %s", wid, exc)
 
     def _apply_window_flags(self, apply_transparency: bool = True) -> None:
         was_visible = self.isVisible()
@@ -1664,14 +1569,7 @@ class RigbayWindow(QWidget):
             if self._cfg.window_mode == "top":
                 self.raise_()
         if IS_WINDOWS:
-            try:
-                set_windows_click_through(int(self.winId()), self._ghost_mode)
-            except Exception:
-                pass
-            try:
-                set_windows_click_through(int(self._dock_bar.winId()), self._ghost_mode)
-            except Exception:
-                pass
+            self._apply_windows_click_through_pair()
         if not self._timer.isActive():
             self._timer.start(self._cfg.refresh_ms)
         if self._cfg.animations and (self.isVisible() or self._dock_bar.isVisible()) and not self._anim_timer.isActive():
@@ -1747,7 +1645,6 @@ class RigbayWindow(QWidget):
         tray = QSystemTrayIcon(_make_tray_icon(self._palette), self)
         tray.setToolTip("Rigbay — Modular System HUD")
         tray.activated.connect(self._on_tray_activated)
-        # Keep ONE persistent QMenu for KDE Plasma QDBusMenuExporter stability!
         tray_menu = QMenu(self)
         tray_menu.aboutToShow.connect(self._rebuild_tray_menu)
         tray.setContextMenu(tray_menu)
@@ -1764,23 +1661,23 @@ class RigbayWindow(QWidget):
         if self._cfg.show_tray:
             self._tray_retry_count = 0
             self._setup_tray()
-        else:
-            # Never leave user trapped in click-through Ghost Mode without a tray icon!
-            if self._ghost_mode:
-                self._ghost_mode = False
-                self._sync_mode_buttons()
-                self._apply_window_flags()
-            if self._tray is not None:
-                self._tray.hide()
-                if self._tray_menu is not None:
-                    self._tray_menu.deleteLater()
-                    self._tray_menu = None
-                self._tray.deleteLater()
-                self._tray = None
-            active_w = self._dock_bar if self._cfg.dock_mode else self
-            if not active_w.isVisible():
-                active_w.show()
-                active_w.raise_()
+            self._cfg.save()
+            return
+        if self._ghost_mode:
+            self._ghost_mode = False
+            self._sync_mode_buttons()
+            self._apply_window_flags()
+        if self._tray is not None:
+            self._tray.hide()
+            if self._tray_menu is not None:
+                self._tray_menu.deleteLater()
+                self._tray_menu = None
+            self._tray.deleteLater()
+            self._tray = None
+        active_w = self._dock_bar if self._cfg.dock_mode else self
+        if not active_w.isVisible():
+            active_w.show()
+            active_w.raise_()
         self._cfg.save()
 
     def _rebuild_tray_menu(self) -> None:
@@ -1829,6 +1726,22 @@ class RigbayWindow(QWidget):
 
     # ---------------- 30 FPS Shared Animation Engine ----------------
 
+    def _step_visible_window_anims(self, dt: float, elapsed: float, is_anim_frame: bool) -> None:
+        if self._boot_overlay.isVisible():
+            self._boot_overlay.step(dt)
+        self._hero.step_animation(dt, elapsed)
+        if self._caution.isVisible():
+            self._caution.step_animation(dt, elapsed)
+        if self._cursor.isVisible():
+            self._cursor.step_animation(dt, elapsed)
+        for sec in self._sections.values():
+            if sec.isVisible():
+                sec.step_animation(dt, elapsed)
+        if self._cfg.reactive_aura and self._thermal_aura > 0.05:
+            self.update(0, 0, self.width(), 58)
+        elif is_anim_frame:
+            self.update(0, 0, self.width(), 5)
+
     def _on_anim_frame(self) -> None:
         if not self._cfg.animations:
             return
@@ -1848,20 +1761,7 @@ class RigbayWindow(QWidget):
         if self._dock_bar.isVisible():
             self._dock_bar.step_animation(dt, elapsed)
         if self.isVisible():
-            if self._boot_overlay.isVisible():
-                self._boot_overlay.step(dt)
-            self._hero.step_animation(dt, elapsed)
-            if self._caution.isVisible():
-                self._caution.step_animation(dt, elapsed)
-            if self._cursor.isVisible():
-                self._cursor.step_animation(dt, elapsed)
-            for sec in self._sections.values():
-                if sec.isVisible():
-                    sec.step_animation(dt, elapsed)
-            if self._cfg.reactive_aura and self._thermal_aura > 0.05:
-                self.update(0, 0, self.width(), 58)
-            elif is_anim_frame:
-                self.update(0, 0, self.width(), 5)
+            self._step_visible_window_anims(dt, elapsed, is_anim_frame)
 
     def step_animations_once(self, dt: float = 0.033) -> None:
         elapsed = time.monotonic() - self._start_ts + dt
@@ -1887,23 +1787,7 @@ class RigbayWindow(QWidget):
         if self._quitting:
             return
         any_vis = self.isVisible() or self._dock_bar.isVisible()
-        if any_vis:
-            was_throttled = self._is_hidden_throttled
-            self._was_ever_shown = True
-            self._is_hidden_throttled = False
-            self._timer.setInterval(self._cfg.refresh_ms)
-            if not self._timer.isActive():
-                self._timer.start(self._cfg.refresh_ms)
-            self._proc_col.set_poll_interval(2.0)
-            self._gpu_col.set_bg_interval(2.0)
-            self._llm_col.set_poll_interval(1.5)
-            set_hwmon_poll_interval(2.0)
-            if self._cfg.animations and not self._anim_timer.isActive():
-                self._last_anim_ts = time.monotonic()
-                self._anim_timer.start()
-            if was_throttled:
-                schedule_once(self, 0, self.tick)
-        else:
+        if not any_vis:
             self._is_hidden_throttled = True
             self._anim_timer.stop()
             hidden_ms = max(self._cfg.refresh_ms, 6000)
@@ -1913,6 +1797,23 @@ class RigbayWindow(QWidget):
             self._gpu_col.set_bg_interval(6.0)
             self._llm_col.set_poll_interval(6.0)
             set_hwmon_poll_interval(6.0)
+            return
+
+        was_throttled = self._is_hidden_throttled
+        self._was_ever_shown = True
+        self._is_hidden_throttled = False
+        self._timer.setInterval(self._cfg.refresh_ms)
+        if not self._timer.isActive():
+            self._timer.start(self._cfg.refresh_ms)
+        self._proc_col.set_poll_interval(2.0)
+        self._gpu_col.set_bg_interval(2.0)
+        self._llm_col.set_poll_interval(1.5)
+        set_hwmon_poll_interval(2.0)
+        if self._cfg.animations and not self._anim_timer.isActive():
+            self._last_anim_ts = time.monotonic()
+            self._anim_timer.start()
+        if was_throttled:
+            schedule_once(self, 0, self.tick)
 
     def hideEvent(self, event) -> None:  # noqa: N802
         super().hideEvent(event)
@@ -1922,7 +1823,6 @@ class RigbayWindow(QWidget):
         self._last_anim_ts = time.monotonic()
         super().showEvent(event)
         self._sync_hidden_state()
-        # Trigger subtle 380ms CRT power-on beam sequence once on initial launch for CRT designs
         if (
             not self._boot_played
             and self._cfg.boot_animation
@@ -2017,11 +1917,8 @@ class RigbayWindow(QWidget):
         """Return (recommended_mode, human_status_banner, compact_footer_tag)."""
         native_composited = IS_WINDOWS or IS_MACOS or is_wayland_platform()
         if self._is_solid_mode():
-            return (
-                "glass" if (native_composited or (self._x11_diag and self._x11_diag.compositor_active)) else "off",
-                "Status: 100% Solid Opaque (Transparency Off)",
-                " · SOLID",
-            )
+            rec = "glass" if (native_composited or (self._x11_diag and self._x11_diag.compositor_active)) else "off"
+            return rec, "Status: 100% Solid Opaque (Transparency Off)", " · SOLID"
         if IS_WINDOWS:
             return "glass", "Status: Windows DWM Native Glass Active (Optimal)", " · DWM"
         if IS_MACOS:
@@ -2039,7 +1936,7 @@ class RigbayWindow(QWidget):
                 return "glass", "Status: X11 32-bit Compositor Active (Optimal)", " · ARGB32"
         return "glass", "Status: Translucent Glass Mode", ""
 
-    # ---------------- Terminator-style Custom Background Image & Subtle Backdrops ----------------
+    # ---------------- Custom Background Image & Subtle Backdrops ----------------
 
     def _invalidate_shell_cache(self) -> None:
         self._shell_cache_key = None
@@ -2101,120 +1998,40 @@ class RigbayWindow(QWidget):
         self.update()
 
     def _get_loaded_bg_image(self) -> QImage | None:
-        path = self._cfg.background_image.strip()
-        if not path:
-            return None
-        try:
-            st = os.stat(path)
-            if st.st_size <= 0 or st.st_size > 32 * 1024 * 1024:
-                return None
-            mtime = st.st_mtime
-        except OSError:
-            return None
-        if self._bg_img_raw is not None and self._bg_img_path_loaded == path and self._bg_img_mtime == mtime:
-            return self._bg_img_raw
-        img = QImage(path)
-        if img.isNull():
-            return None
-        self._bg_img_raw = img.convertToFormat(QImage.Format.Format_ARGB32)
-        self._bg_img_path_loaded = path
-        self._bg_img_mtime = mtime
-        return self._bg_img_raw
+        img, lpath, lmtime = load_bg_image(
+            self._cfg.background_image,
+            self._bg_img_path_loaded,
+            self._bg_img_mtime,
+            self._bg_img_raw,
+        )
+        self._bg_img_raw = img
+        self._bg_img_path_loaded = lpath
+        self._bg_img_mtime = lmtime
+        return img
 
     @staticmethod
     def _paint_procedural_backdrop(p: QPainter, r: QRectF, preset: str, pal: ThemePalette) -> None:
-        if preset == "none":
-            return
-        light = is_light_palette(pal)
-        c1 = QColor(pal.accent)
-        c2 = QColor(pal.accent2)
-
-        if preset == "blueprint":
-            minor = QColor(c1)
-            minor.setAlpha(14 if not light else 22)
-            major = QColor(c1)
-            major.setAlpha(28 if not light else 38)
-            tile = QPixmap(64, 64)
-            tile.fill(Qt.GlobalColor.transparent)
-            tp = QPainter(tile)
-            tp.setPen(QPen(minor, 0.7))
-            for k in (16, 32, 48):
-                tp.drawLine(k, 0, k, 64)
-                tp.drawLine(0, k, 64, k)
-            tp.setPen(QPen(major, 1.0))
-            tp.drawLine(0, 0, 64, 0)
-            tp.drawLine(0, 0, 0, 64)
-            tp.end()
-            p.fillRect(r, QBrush(tile))
-        elif preset == "hexmesh":
-            line = QColor(c1)
-            line.setAlpha(20 if not light else 28)
-            tile = QPixmap(36, 32)
-            tile.fill(Qt.GlobalColor.transparent)
-            tp = QPainter(tile)
-            tp.setRenderHint(QPainter.RenderHint.Antialiasing)
-            tp.setPen(QPen(line, 0.85))
-            pts = [QPointF(9, 0), QPointF(27, 0), QPointF(36, 16), QPointF(27, 32), QPointF(9, 32), QPointF(0, 16)]
-            tp.drawPolygon(QPolygonF(pts))
-            tp.end()
-            p.fillRect(r, QBrush(tile))
-        elif preset == "starfield":
-            # Soft ambient dual-corner nebula glow + deterministic pinpoint stars (ultra low contrast)
-            g1 = QRadialGradient(QPointF(r.left() + r.width() * 0.22, r.top() + r.height() * 0.2), max(r.width(), r.height()) * 0.55)
-            nc1 = QColor(c1)
-            nc1.setAlpha(20 if not light else 14)
-            g1.setColorAt(0.0, nc1)
-            g1.setColorAt(1.0, QColor(0, 0, 0, 0))
-            p.fillRect(r, g1)
-            g2 = QRadialGradient(QPointF(r.right() - r.width() * 0.18, r.bottom() - r.height() * 0.25), max(r.width(), r.height()) * 0.5)
-            nc2 = QColor(c2)
-            nc2.setAlpha(18 if not light else 12)
-            g2.setColorAt(0.0, nc2)
-            g2.setColorAt(1.0, QColor(0, 0, 0, 0))
-            p.fillRect(r, g2)
-            p.setPen(Qt.PenStyle.NoPen)
-            star = QColor(pal.text_primary)
-            w_i = max(1, int(r.width()))
-            h_i = max(1, int(r.height()))
-            for i in range(64):
-                sx = r.left() + ((i * 197 + 43) % w_i)
-                sy = r.top() + ((i * 313 + 71) % h_i)
-                star.setAlpha(28 + (i % 4) * 14)
-                p.setBrush(star)
-                rad_s = 0.7 if (i % 5) else 1.15
-                p.drawEllipse(QPointF(sx, sy), rad_s, rad_s)
-        elif preset == "topo":
-            ring = QColor(c1)
-            ring.setAlpha(18 if not light else 26)
-            p.setPen(QPen(ring, 0.9))
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            cx1, cy1 = r.left() + r.width() * 0.18, r.top() + r.height() * 0.28
-            cx2, cy2 = r.right() - r.width() * 0.14, r.bottom() - r.height() * 0.22
-            for k in range(1, 9):
-                rad_k = k * 34.0
-                p.drawEllipse(QPointF(cx1, cy1), rad_k * 1.15, rad_k * 0.78)
-                p.drawEllipse(QPointF(cx2, cy2), rad_k * 0.95, rad_k * 1.12)
+        paint_procedural_backdrop(p, r, preset, pal)
 
     def _update_footer(self) -> None:
         _, _, cm_tag = self._transparency_advice()
-        bg_tag = " · IMG" if self._cfg.background_image else (f" · {self._cfg.background_preset.upper()}" if self._cfg.background_preset != "none" else "")
-        pct = 100 if self._is_solid_mode() else int(round(self._cfg.opacity * 100))
-        self._foot_left.setText(
-            f"{self._design.name.upper()} · {pct}%{cm_tag}{bg_tag}"
+        bg_tag = (
+            " · IMG"
+            if self._cfg.background_image
+            else (f" · {self._cfg.background_preset.upper()}" if self._cfg.background_preset != "none" else "")
         )
+        pct = 100 if self._is_solid_mode() else int(round(self._cfg.opacity * 100))
+        self._foot_left.setText(f"{self._design.name.upper()} · {pct}%{cm_tag}{bg_tag}")
 
     # ---------------- Telemetry Tick ----------------
 
     def set_llm_override(self, metrics: LlmMetrics | None) -> None:
-        """Optional override for tests & live telemetry previews."""
         self._llm_override = metrics
 
     def set_caution_override(self, alerts: list[str] | None, target_module: str = "") -> None:
-        """Optional override for testing & previewing the Caution Banner."""
         self._caution_override = (list(alerts), target_module) if alerts is not None else None
 
     def set_proc_override(self, snap: ProcessDccSnapshot | None) -> None:
-        """Optional override for testing & previewing Top Processes & DCC pipelines."""
         self._proc_override = snap
 
     def tick(self) -> None:
@@ -2234,60 +2051,53 @@ class RigbayWindow(QWidget):
         self._last_sample = (gpus, sys_snap, sto_snap, net_snap, llm_snap, proc_snap)
         self._apply_telemetry(gpus, sys_snap, sto_snap, net_snap, llm_snap, proc_snap, animate=self._cfg.animations)
 
+    def _build_auto_baseline(self) -> dict:
+        return {
+            "active_profile": self._cfg.active_profile,
+            "design": self._cfg.design,
+            "palette": self._cfg.palette,
+            "view": self._cfg.active_view,
+            "expanded": {mid: sec.is_expanded for mid, sec in self._sections.items()},
+            "opacity": self._cfg.opacity,
+            "opacity_mode": self._cfg.opacity_mode,
+            "window_mode": self._cfg.window_mode,
+            "dock_mode": self._cfg.dock_mode,
+        }
+
     def _handle_auto_profile(self, workload: str) -> None:
         if not self._cfg.auto_profile or self._auto_profile_paused:
             return
         if workload == self._auto_active_workload:
-            self._auto_pending_workload = workload
-            self._auto_pending_ticks = 0
+            self._auto_pending_workload, self._auto_pending_ticks = workload, 0
             return
         if workload != self._auto_pending_workload:
-            self._auto_pending_workload = workload
-            self._auto_pending_ticks = 1
+            self._auto_pending_workload, self._auto_pending_ticks = workload, 1
             return
         self._auto_pending_ticks += 1
-        needed = 6 if workload == "IDLE" else 2
-        if self._auto_pending_ticks < needed:
+        if self._auto_pending_ticks < (6 if workload == "IDLE" else 2):
             return
 
         self._auto_active_workload = workload
         self._auto_pending_ticks = 0
         if workload == "IDLE":
-            if self._auto_saved_baseline is not None:
-                base = self._auto_saved_baseline
-                self._auto_saved_baseline = None
-                self._apply_profile_spec(
-                    str(base.get("active_profile", "")),
-                    base,
-                    animate=False,
-                    persist=False,
-                    expanded_override=base.get("expanded"),
-                )
-        else:
-            target_map = {
-                "GAME": self._cfg.auto_profile_game,
-                "DCC": self._cfg.auto_profile_dcc,
-                "LLM": self._cfg.auto_profile_llm,
-            }
-            prof = target_map.get(workload, "")
-            if prof:
-                prev_baseline = self._auto_saved_baseline
-                if prev_baseline is None:
-                    cand_baseline = {
-                        "active_profile": self._cfg.active_profile,
-                        "design": self._cfg.design,
-                        "palette": self._cfg.palette,
-                        "view": self._cfg.active_view,
-                        "expanded": {mid: sec.is_expanded for mid, sec in self._sections.items()},
-                        "opacity": self._cfg.opacity,
-                        "opacity_mode": self._cfg.opacity_mode,
-                        "window_mode": self._cfg.window_mode,
-                        "dock_mode": self._cfg.dock_mode,
-                    }
-                else:
-                    cand_baseline = prev_baseline
-                if self.apply_profile(prof, animate=False, persist=False):
-                    self._auto_saved_baseline = cand_baseline
+            if self._auto_saved_baseline is None:
+                return
+            base = self._auto_saved_baseline
+            self._auto_saved_baseline = None
+            self._apply_profile_spec(
+                str(base.get("active_profile", "")), base, animate=False, persist=False, expanded_override=base.get("expanded")
+            )
+            return
+        prof = {
+            "GAME": self._cfg.auto_profile_game,
+            "DCC": self._cfg.auto_profile_dcc,
+            "LLM": self._cfg.auto_profile_llm,
+        }.get(workload, "")
+        if not prof:
+            return
+        cand_baseline = self._auto_saved_baseline or self._build_auto_baseline()
+        if self.apply_profile(prof, animate=False, persist=False):
+            self._auto_saved_baseline = cand_baseline
 
     def _pick_llm_gpu_index(self, gpus, llm_snap: LlmMetrics | None) -> int:
         if not gpus or llm_snap is None or not llm_snap.active:
@@ -2295,8 +2105,22 @@ class RigbayWindow(QWidget):
         for g in gpus:
             if any(p.tag == "LLM" for p in g.processes):
                 return g.index
-        best = max(gpus, key=lambda x: x.vram_used_mib)
-        return best.index
+        return max(gpus, key=lambda x: x.vram_used_mib).index
+
+    def _evaluate_gpu_cautions(
+        self, gpus, thr: AlertThresholds, alerts: list[str], keys: list[str]
+    ) -> str:
+        target = ""
+        for g in gpus:
+            if g.temp_c is not None and g.temp_c >= thr.gpu_temp_c:
+                alerts.append(f"GPU{g.index} {g.temp_c:.0f}°C")
+                keys.append(f"gpu_temp:{g.index}")
+                target = target or f"gpu:{g.index}"
+            if g.vram_pct >= thr.vram_pct:
+                alerts.append(f"GPU{g.index} VRAM {g.vram_pct:.0f}%")
+                keys.append(f"gpu_vram:{g.index}")
+                target = target or f"gpu:{g.index}"
+        return target
 
     def _evaluate_cautions(
         self, gpus, sys_snap, sto_snap, proc_snap: ProcessDccSnapshot | None = None
@@ -2304,37 +2128,88 @@ class RigbayWindow(QWidget):
         if self._caution_override is not None:
             ov_alerts, ov_target = self._caution_override
             return ov_alerts, ov_target, [f"override:{i}" for i in range(len(ov_alerts))]
+        thr = self._cfg.thresholds()
         alerts: list[str] = []
         keys: list[str] = []
-        target = ""
-        for g in gpus:
-            if g.temp_c is not None and g.temp_c >= self._cfg.warn_gpu_temp_c:
-                alerts.append(f"GPU{g.index} {g.temp_c:.0f}°C")
-                keys.append(f"gpu_temp:{g.index}")
-                target = target or f"gpu:{g.index}"
-            if g.vram_pct >= self._cfg.warn_vram_pct:
-                alerts.append(f"GPU{g.index} VRAM {g.vram_pct:.0f}%")
-                keys.append(f"gpu_vram:{g.index}")
-                target = target or f"gpu:{g.index}"
-        if sys_snap.cpu.temp_c is not None and sys_snap.cpu.temp_c >= self._cfg.warn_cpu_temp_c:
+        target = self._evaluate_gpu_cautions(gpus, thr, alerts, keys)
+        if sys_snap.cpu.temp_c is not None and sys_snap.cpu.temp_c >= thr.cpu_temp_c:
             alerts.append(f"CPU {sys_snap.cpu.temp_c:.0f}°C")
             keys.append("cpu_temp")
             target = target or "cpu"
-        eff_ram_warn = min(
-            self._cfg.warn_ram_avail_gib,
-            max(1.0, sys_snap.memory.total_gib * 0.15) if sys_snap.memory.total_gib > 0 else self._cfg.warn_ram_avail_gib,
+        eff_ram = min(
+            thr.ram_avail_gib,
+            max(1.0, sys_snap.memory.total_gib * 0.15) if sys_snap.memory.total_gib > 0 else thr.ram_avail_gib,
         )
-        if sys_snap.memory.available_gib < eff_ram_warn:
+        if sys_snap.memory.available_gib < eff_ram:
             dcc_tag = f"{proc_snap.active_dccs[0].app.upper()} OOM: " if (proc_snap and proc_snap.active_dccs) else ""
             alerts.append(f"{dcc_tag}RAM {sys_snap.memory.available_gib:.1f}G AVAIL")
             keys.append("ram_low")
             target = target or "memory"
         for d in sto_snap.disks:
-            if d.temp_c is not None and d.temp_c >= self._cfg.warn_nvme_temp_c:
+            if d.temp_c is not None and d.temp_c >= thr.nvme_temp_c:
                 alerts.append(f"{d.device.upper()} {d.temp_c:.0f}°C")
                 keys.append(f"nvme_temp:{d.device}")
                 target = target or "storage"
         return alerts, target, keys
+
+    def _update_reactive_aura(self, gpus, sys_snap, llm_snap: LlmMetrics | None) -> None:
+        self._live_tok_s = llm_snap.tok_per_s if (llm_snap is not None and llm_snap.active) else 0.0
+        peak_t = max(
+            [g.temp_c for g in gpus if g.temp_c is not None]
+            + ([sys_snap.cpu.temp_c] if sys_snap.cpu.temp_c is not None else [0.0])
+        )
+        prev_aura = self._thermal_aura
+        self._thermal_aura = max(0.0, min(1.0, (peak_t - 76.0) / 12.0))
+        if self._cfg.reactive_aura and abs(self._thermal_aura - prev_aura) > 0.01:
+            self.update(0, 0, self.width(), 58)
+
+    def _set_sec_summary(self, sec_id: str, summary_alert: tuple[str, str | None]) -> None:
+        sec = self._sections.get(sec_id)
+        if sec is not None:
+            sec.set_summary(*summary_alert)
+
+    def _update_core_bodies(self, sys_snap, animate: bool) -> None:
+        if self._cpu_body is not None:
+            self._set_sec_summary("cpu", self._cpu_body.update_cpu(sys_snap, animate=animate))
+        if self._thermals_body is not None:
+            self._set_sec_summary("thermals", self._thermals_body.update_thermals(sys_snap))
+        if self._memory_body is not None:
+            self._set_sec_summary("memory", self._memory_body.update_memory(sys_snap, animate=animate))
+        if self._battery_body is not None:
+            self._set_sec_summary("battery", self._battery_body.update_battery(animate=animate))
+
+    def _update_io_proc_bodies(
+        self,
+        sto_snap,
+        net_snap: NetworkSnapshot | None,
+        proc_snap: ProcessDccSnapshot | None,
+        animate: bool,
+    ) -> None:
+        if self._storage_body is not None:
+            self._set_sec_summary("storage", self._storage_body.update_storage(sto_snap, animate=animate))
+        if self._network_body is not None and net_snap is not None:
+            self._set_sec_summary("network", self._network_body.update_network(net_snap, animate=animate))
+        if self._processes_body is not None and proc_snap is not None:
+            self._set_sec_summary("processes", self._processes_body.update_processes(proc_snap, animate=animate))
+
+    def _update_module_bodies(
+        self,
+        gpus,
+        sys_snap,
+        sto_snap,
+        net_snap: NetworkSnapshot | None,
+        llm_snap: LlmMetrics | None,
+        proc_snap: ProcessDccSnapshot | None,
+        llm_gpu_idx: int,
+        animate: bool,
+    ) -> None:
+        for g in gpus:
+            body = self._gpu_bodies.get(g.index)
+            if body is not None:
+                g_llm = llm_snap if g.index == llm_gpu_idx else None
+                self._set_sec_summary(f"gpu:{g.index}", body.update_gpu(g, llm=g_llm, animate=animate))
+        self._update_core_bodies(sys_snap, animate)
+        self._update_io_proc_bodies(sto_snap, net_snap, proc_snap, animate)
 
     def _apply_telemetry(
         self,
@@ -2347,22 +2222,12 @@ class RigbayWindow(QWidget):
         animate: bool = True,
     ) -> None:
         llm_gpu_idx = self._pick_llm_gpu_index(gpus, llm_snap)
-        update_main_widgets = (not self._was_ever_shown) or self.isVisible()
-        if update_main_widgets:
+        update_main = (not self._was_ever_shown) or self.isVisible()
+        if update_main:
             self._host_meta.setText(
                 f"HOST: {sys_snap.hostname.upper()} · AUTO[{self._profile.summary_tag}] · {_format_uptime(sys_snap.uptime_s)}"
             )
-
-            self._live_tok_s = llm_snap.tok_per_s if (llm_snap is not None and llm_snap.active) else 0.0
-            peak_t = max(
-                [g.temp_c for g in gpus if g.temp_c is not None]
-                + ([sys_snap.cpu.temp_c] if sys_snap.cpu.temp_c is not None else [0.0])
-            )
-            prev_aura = self._thermal_aura
-            self._thermal_aura = max(0.0, min(1.0, (peak_t - 76.0) / 12.0))
-            if self._cfg.reactive_aura and abs(self._thermal_aura - prev_aura) > 0.01:
-                self.update(0, 0, self.width(), 58)
-
+            self._update_reactive_aura(gpus, sys_snap, llm_snap)
             tot_pwr = sum(g.power_w or 0.0 for g in gpus)
             tot_lim = sum(g.power_limit_w or 0.0 for g in gpus)
             tot_vram_u = sum(g.vram_used_mib for g in gpus) / 1024.0
@@ -2370,363 +2235,41 @@ class RigbayWindow(QWidget):
             self._hero.update_summary(
                 tot_pwr, tot_lim, tot_vram_u, tot_vram_t,
                 sys_snap.cpu.util_total_pct, sys_snap.cpu.temp_c, animate=animate,
-                ram_used_gib=sys_snap.memory.used_app_gib,
-                ram_tot_gib=sys_snap.memory.total_gib,
+                ram_used_gib=sys_snap.memory.used_app_gib, ram_tot_gib=sys_snap.memory.total_gib,
             )
-
-            for g in gpus:
-                body = self._gpu_bodies.get(g.index)
-                sec = self._sections.get(f"gpu:{g.index}")
-                if body is not None and sec is not None:
-                    g_llm = llm_snap if g.index == llm_gpu_idx else None
-                    summary, alert = body.update_gpu(g, llm=g_llm, animate=animate)
-                    sec.set_summary(summary, alert)
-
-            if self._cpu_body is not None and "cpu" in self._sections:
-                summary, alert = self._cpu_body.update_cpu(sys_snap, animate=animate)
-                self._sections["cpu"].set_summary(summary, alert)
-
-            if self._thermals_body is not None and "thermals" in self._sections:
-                summary, alert = self._thermals_body.update_thermals(sys_snap)
-                self._sections["thermals"].set_summary(summary, alert)
-
-            if self._memory_body is not None and "memory" in self._sections:
-                summary, alert = self._memory_body.update_memory(sys_snap, animate=animate)
-                self._sections["memory"].set_summary(summary, alert)
-
-            if self._battery_body is not None and "battery" in self._sections:
-                summary, alert = self._battery_body.update_battery(animate=animate)
-                self._sections["battery"].set_summary(summary, alert)
-
-            if self._storage_body is not None and "storage" in self._sections:
-                summary, alert = self._storage_body.update_storage(sto_snap, animate=animate)
-                self._sections["storage"].set_summary(summary, alert)
-
-            if self._network_body is not None and net_snap is not None and "network" in self._sections:
-                summary, alert = self._network_body.update_network(net_snap, animate=animate)
-                self._sections["network"].set_summary(summary, alert)
-
-            if self._processes_body is not None and proc_snap is not None and "processes" in self._sections:
-                summary, alert = self._processes_body.update_processes(proc_snap, animate=animate)
-                self._sections["processes"].set_summary(summary, alert)
-
+            self._update_module_bodies(gpus, sys_snap, sto_snap, net_snap, llm_snap, proc_snap, llm_gpu_idx, animate)
             self._peak_strip.set_summary(self._peak_tracker.summary_line())
 
         caution_alerts, caution_target, caution_keys = self._evaluate_cautions(gpus, sys_snap, sto_snap, proc_snap)
-        if update_main_widgets:
-            if self._caution.set_alerts(caution_alerts, caution_target, alert_keys=caution_keys) and self._cfg.auto_fit:
-                self.fit_height_to_content()
-
+        if update_main and self._caution.set_alerts(caution_alerts, caution_target, alert_keys=caution_keys) and self._cfg.auto_fit:
+            self.fit_height_to_content()
         if proc_snap is not None:
             self._handle_auto_profile(proc_snap.workload_mode)
-
         if self._dock_bar.isVisible() or self._cfg.dock_mode:
-            self._dock_bar.update_telemetry(
-                gpus, sys_snap, sto_snap, net_snap, llm_snap, llm_gpu_idx, caution_alerts
-            )
+            self._dock_bar.update_telemetry(gpus, sys_snap, sto_snap, net_snap, llm_snap, llm_gpu_idx, caution_alerts)
         if self._tray is not None:
             self._tray.setToolTip(self._format_tray_tooltip(gpus, sys_snap, llm_snap, caution_alerts))
 
     # ---------------- Cached Static Shell Chassis + 30 FPS Living Beam Painter ----------------
 
     def _build_static_shell_pixmap(self) -> QPixmap:
-        w, h = max(2, self.width()), max(2, self.height())
-        dpr = max(1.0, float(self.devicePixelRatioF()))
-        pm = QPixmap(int(round(w * dpr)), int(round(h * dpr)))
-        pm.setDevicePixelRatio(dpr)
-        pm.fill(Qt.GlobalColor.transparent)
-        p = QPainter(pm)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        return build_static_shell_pixmap(
+            self.width(),
+            self.height(),
+            float(self.devicePixelRatioF()),
+            self._palette,
+            self._design,
+            bg_img=self._get_loaded_bg_image(),
+            bg_mode=self._cfg.background_mode,
+            bg_blur=self._cfg.background_blur,
+            bg_darkness=self._cfg.background_darkness,
+            bg_preset=self._cfg.background_preset,
+            is_solid=self._is_solid_mode(),
+            shell_alpha=self._shell_alpha(),
+            scanlines=self._scanlines_enabled(),
+        )
 
-        r = QRectF(0.0, 0.0, float(w), float(h)).adjusted(1.0, 1.0, -1.0, -1.0)
-        pal = self._palette
-        des = self._design
-        rad = float(des.window_radius)
-
-        clip = QPainterPath()
-        chamfer_poly: QPolygonF | None = None
-        if des.frame_style == "nerv_chamfer":
-            ch = 14.0
-            chamfer_poly = QPolygonF(
-                [
-                    QPointF(r.left() + ch, r.top()),
-                    QPointF(r.right() - ch, r.top()),
-                    QPointF(r.right(), r.top() + ch),
-                    QPointF(r.right(), r.bottom() - ch),
-                    QPointF(r.right() - ch, r.bottom()),
-                    QPointF(r.left() + ch, r.bottom()),
-                    QPointF(r.left(), r.bottom() - ch),
-                    QPointF(r.left(), r.top() + ch),
-                ]
-            )
-            clip.addPolygon(chamfer_poly)
-        elif rad > 0:
-            clip.addRoundedRect(r, rad, rad)
-        else:
-            clip.addRect(r)
-        p.setClipPath(clip)
-
-        # 1) Optional custom background image (Terminator-style)
-        bg_img = self._get_loaded_bg_image()
-        if bg_img is not None:
-            iw, ih = max(1, int(r.width())), max(1, int(r.height()))
-            mode = self._cfg.background_mode
-            if mode == "tile":
-                tile_pm = QPixmap.fromImage(bg_img)
-                p.fillRect(r, QBrush(tile_pm))
-            else:
-                if mode == "fit":
-                    scaled = bg_img.scaled(iw, ih, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
-                elif mode == "stretch":
-                    scaled = bg_img.scaled(iw, ih, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
-                else:  # fill (scale & crop)
-                    scaled = bg_img.scaled(iw, ih, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation)
-                    ox = max(0, (scaled.width() - iw) // 2)
-                    oy = max(0, (scaled.height() - ih) // 2)
-                    scaled = scaled.copy(ox, oy, iw, ih)
-                # Subtle soft blur keeps detailed photos/renders calm so dense telemetry stays crisp!
-                if self._cfg.background_blur and scaled.width() > 36 and scaled.height() > 36:
-                    small = scaled.scaled(
-                        max(16, scaled.width() // 6),
-                        max(16, scaled.height() // 6),
-                        Qt.AspectRatioMode.IgnoreAspectRatio,
-                        Qt.TransformationMode.SmoothTransformation,
-                    )
-                    scaled = small.scaled(
-                        scaled.width(),
-                        scaled.height(),
-                        Qt.AspectRatioMode.IgnoreAspectRatio,
-                        Qt.TransformationMode.SmoothTransformation,
-                    )
-                if mode == "fit":
-                    p.fillRect(r, QColor(pal.bg_shell))
-                    dx = r.left() + (r.width() - scaled.width()) * 0.5
-                    dy = r.top() + (r.height() - scaled.height()) * 0.5
-                    p.drawImage(QPointF(dx, dy), scaled)
-                else:
-                    p.drawImage(r, scaled)
-
-        # 2) Shell fill: 100% solid in off/100% mode, readability scrim over custom image, or clean glass
-        bg = QColor(pal.bg_shell)
-        if bg_img is not None:
-            scrim_a = self._cfg.background_darkness
-            if is_light_palette(pal):
-                scrim_a = max(0.76, scrim_a)
-            bg.setAlphaF(scrim_a)
-        elif self._is_solid_mode():
-            bg.setAlphaF(1.0)
-        else:
-            shell_a = min(0.96, self._shell_alpha() + 0.14) if is_light_palette(pal) else self._shell_alpha()
-            bg.setAlphaF(shell_a)
-        p.fillRect(r, bg)
-
-        # 3) Optional subtle built-in procedural backdrop (zero visual noise, cached once!)
-        if self._cfg.background_preset != "none":
-            self._paint_procedural_backdrop(p, r, self._cfg.background_preset, pal)
-
-        # 4) Design-specific micro-dot surface texture via 1-call tiled QBrush (replaces 2,500-call loop!)
-        if des.use_dot_grid:
-            dot = QColor(pal.text_muted)
-            dot.setAlpha(48 if des.frame_style == "eink_sheet" else (34 if des.frame_style == "dot_glass" else 26))
-            step = 11 if des.frame_style == "dot_glass" else 12
-            dtile = QPixmap(step, step)
-            dtile.fill(Qt.GlobalColor.transparent)
-            dp = QPainter(dtile)
-            dp.setRenderHint(QPainter.RenderHint.Antialiasing)
-            dp.setPen(Qt.PenStyle.NoPen)
-            dp.setBrush(dot)
-            if des.frame_style == "dot_glass":
-                dp.drawEllipse(QPointF(step * 0.5, step * 0.5), 0.9, 0.9)
-            else:
-                dp.drawRect(step // 2, step // 2, 1, 1)
-            dp.end()
-            p.fillRect(r.adjusted(6.0, 6.0, -6.0, -6.0), QBrush(dtile))
-
-        # 5) Atmospheric glass sheen
-        if des.frame_style == "neon_glass":
-            atmos = QLinearGradient(r.left(), r.top(), r.right(), r.bottom())
-            c_a, c_b = QColor(pal.accent), QColor(pal.accent2)
-            c_a.setAlpha(24)
-            c_b.setAlpha(18)
-            atmos.setColorAt(0.0, c_a)
-            atmos.setColorAt(0.5, QColor(0, 0, 0, 0))
-            atmos.setColorAt(1.0, c_b)
-            p.fillRect(r, atmos)
-        elif des.frame_style == "dot_glass":
-            sheen = QLinearGradient(r.left(), r.top(), r.left(), r.bottom())
-            sheen.setColorAt(0.0, QColor(255, 255, 255, 12))
-            sheen.setColorAt(0.28, QColor(0, 0, 0, 0))
-            sheen.setColorAt(1.0, QColor(0, 0, 0, 20))
-            p.fillRect(r, sheen)
-        elif des.frame_style == "eink_sheet":
-            sheen = QLinearGradient(r.left(), r.top(), r.left(), r.bottom())
-            sheen.setColorAt(0.0, QColor(255, 255, 255, 42))
-            sheen.setColorAt(0.25, QColor(0, 0, 0, 0))
-            sheen.setColorAt(1.0, QColor(0, 0, 0, 10))
-            p.fillRect(r, sheen)
-        else:
-            sheen = QLinearGradient(r.left(), r.top(), r.left(), r.bottom())
-            c_top = QColor(pal.accent)
-            c_top.setAlpha(16)
-            sheen.setColorAt(0.0, c_top)
-            sheen.setColorAt(0.32, QColor(0, 0, 0, 0))
-            sheen.setColorAt(1.0, QColor(0, 0, 0, 22))
-            p.fillRect(r, sheen)
-
-        # 6) Subtle radial CRT corner vignette
-        if des.frame_style in ("bulkhead", "pipboy_crt", "nerv_chamfer"):
-            vig_r = max(r.width(), r.height()) * 0.68
-            vig = QRadialGradient(r.center(), vig_r)
-            vig.setColorAt(0.0, QColor(0, 0, 0, 0))
-            vig.setColorAt(0.64, QColor(0, 0, 0, 0))
-            vig.setColorAt(1.0, QColor(0, 0, 0, 56))
-            p.fillRect(r, vig)
-
-        # 7) CRT micro-scanlines via 1-call tiled 1x3 QBrush (replaces 300-line Python loop!)
-        if self._scanlines_enabled():
-            stile = QPixmap(1, 3)
-            stile.fill(Qt.GlobalColor.transparent)
-            sp = QPainter(stile)
-            sp.fillRect(0, 1, 1, 1, QColor(0, 0, 0, 24))
-            sp.end()
-            p.fillRect(r, QBrush(stile))
-
-        p.setClipping(False)
-
-        # 8) Design-specific outer bezel & corner hardware
-        if des.frame_style == "bulkhead":
-            p.setPen(QPen(QColor(pal.border_outer), 1.0))
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawRect(r)
-            inner = QColor(pal.border_subtle)
-            inner.setAlpha(90)
-            p.setPen(QPen(inner, 1.0))
-            p.drawRect(r.adjusted(3.0, 3.0, -3.0, -3.0))
-            p.setPen(QPen(QColor(pal.accent), 2.2))
-            bl = 11.0
-            for a, b, c in (
-                (r.topLeft(), QPointF(r.left() + bl, r.top()), QPointF(r.left(), r.top() + bl)),
-                (r.topRight(), QPointF(r.right() - bl, r.top()), QPointF(r.right(), r.top() + bl)),
-                (r.bottomLeft(), QPointF(r.left() + bl, r.bottom()), QPointF(r.left(), r.bottom() - bl)),
-                (r.bottomRight(), QPointF(r.right() - bl, r.bottom()), QPointF(r.right(), r.bottom() - bl)),
-            ):
-                p.drawLine(a, b)
-                p.drawLine(a, c)
-        elif des.frame_style == "nerv_chamfer" and chamfer_poly is not None:
-            p.setPen(QPen(QColor(pal.border_outer), 1.4))
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawPolygon(chamfer_poly)
-            inner = QColor(pal.accent2)
-            inner.setAlpha(105)
-            p.setPen(QPen(inner, 0.9))
-            ch2 = 12.0
-            ri = r.adjusted(3.5, 3.5, -3.5, -3.5)
-            p.drawPolygon(
-                QPolygonF(
-                    [
-                        QPointF(ri.left() + ch2, ri.top()),
-                        QPointF(ri.right() - ch2, ri.top()),
-                        QPointF(ri.right(), ri.top() + ch2),
-                        QPointF(ri.right(), ri.bottom() - ch2),
-                        QPointF(ri.right() - ch2, ri.bottom()),
-                        QPointF(ri.left() + ch2, ri.bottom()),
-                        QPointF(ri.left(), ri.bottom() - ch2),
-                        QPointF(ri.left(), ri.top() + ch2),
-                    ]
-                )
-            )
-            p.setPen(QPen(QColor(pal.hot), 2.4))
-            ch = 14.0
-            p.drawLine(QPointF(r.left(), r.top() + ch), QPointF(r.left() + ch, r.top()))
-            p.drawLine(QPointF(r.right() - ch, r.top()), QPointF(r.right(), r.top() + ch))
-            p.drawLine(QPointF(r.left(), r.bottom() - ch), QPointF(r.left() + ch, r.bottom()))
-            p.drawLine(QPointF(r.right() - ch, r.bottom()), QPointF(r.right(), r.bottom() - ch))
-        elif des.frame_style == "pipboy_crt":
-            p.setPen(QPen(QColor(pal.border_outer), 2.2))
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawRoundedRect(r, rad, rad)
-            inner = QColor(pal.accent)
-            inner.setAlpha(135)
-            p.setPen(QPen(inner, 1.0))
-            p.drawRoundedRect(r.adjusted(4.5, 4.5, -4.5, -4.5), rad - 4.0, rad - 4.0)
-            bolt = QColor(pal.accent)
-            bolt.setAlpha(190)
-            p.setPen(QPen(bolt, 1.0))
-            for bx, by in ((r.left() + 9, r.top() + 9), (r.right() - 9, r.top() + 9), (r.left() + 9, r.bottom() - 9), (r.right() - 9, r.bottom() - 9)):
-                p.drawEllipse(QPointF(bx, by), 2.5, 2.5)
-        elif des.frame_style == "braun_slab":
-            p.setPen(QPen(QColor(pal.border_outer), 1.2))
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawRoundedRect(r, rad, rad)
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor(pal.accent))
-            p.drawRoundedRect(QRectF(r.left() + 14.0, r.top() + 1.0, 38.0, 2.5), 1.2, 1.2)
-        elif des.frame_style == "lcars_frame":
-            p.setPen(Qt.PenStyle.NoPen)
-            seg_cols = (pal.accent, pal.accent2, pal.ok, pal.warn)
-            seg_top = r.top() + 50.0
-            seg_bot = r.bottom() - 28.0
-            if seg_bot > seg_top + 20.0:
-                seg_h = (seg_bot - seg_top - 9.0) / 4.0
-                for idx, sc in enumerate(seg_cols):
-                    sy = seg_top + idx * (seg_h + 3.0)
-                    p.setBrush(QColor(sc))
-                    p.drawRoundedRect(QRectF(r.left() + 1.5, sy, 5.5, max(8.0, seg_h)), 2.5, 2.5)
-            p.setBrush(QColor(pal.accent))
-            p.drawRoundedRect(QRectF(r.left() + 2.0, r.bottom() - 5.0, r.width() * 0.42, 4.0), 2.0, 2.0)
-            p.setBrush(QColor(pal.accent2))
-            p.drawRoundedRect(QRectF(r.left() + r.width() * 0.44, r.bottom() - 5.0, r.width() * 0.24, 4.0), 2.0, 2.0)
-            rim_c = QColor(pal.border_outer)
-            rim_c.setAlpha(190)
-            p.setPen(QPen(rim_c, 1.4))
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawRoundedRect(r, rad, rad)
-        elif des.frame_style == "eink_sheet":
-            p.setPen(QPen(QColor(pal.border_outer), 1.5))
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawRoundedRect(r, rad, rad)
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor(pal.accent))
-            p.drawRect(QRectF(r.left() + 10.0, r.top() + 1.0, 28.0, 3.0))
-            p.setPen(QPen(QColor(pal.border_outer), 1.0))
-            for cx, cy in ((r.left() + 6, r.top() + 6), (r.right() - 6, r.top() + 6), (r.left() + 6, r.bottom() - 6), (r.right() - 6, r.bottom() - 6)):
-                p.drawLine(QPointF(cx - 2.5, cy), QPointF(cx + 2.5, cy))
-                p.drawLine(QPointF(cx, cy - 2.5), QPointF(cx, cy + 2.5))
-        elif des.frame_style == "dot_glass":
-            rim = QColor(pal.border_outer)
-            rim.setAlpha(175)
-            p.setPen(QPen(rim, 1.1))
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawRoundedRect(r, rad, rad)
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor(pal.accent2))
-            p.drawEllipse(QPointF(r.left() + 16.0, r.top() + 1.2), 2.0, 2.0)
-        else:
-            rim = QColor(pal.border_outer)
-            rim.setAlpha(195)
-            p.setPen(QPen(rim, 1.2))
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawRoundedRect(r, rad, rad)
-
-        # Bottom-right resize indicator
-        acc = QColor(pal.accent)
-        acc.setAlpha(165)
-        p.setPen(QPen(acc, 1.3))
-        p.drawLine(QPointF(r.right() - 10, r.bottom() - 3), QPointF(r.right() - 3, r.bottom() - 10))
-        p.drawLine(QPointF(r.right() - 6, r.bottom() - 3), QPointF(r.right() - 3, r.bottom() - 6))
-        p.end()
-        return pm
-
-    def paintEvent(self, event) -> None:  # noqa: N802
-        p = QPainter(self)
-        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Clear)
-        p.fillRect(event.rect(), Qt.GlobalColor.transparent)
-        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
-
-        pal = self._palette
-        des = self._design
-        dpr = round(max(1.0, float(self.devicePixelRatioF())), 2)
+    def _shell_cache_tuple(self, dpr: float) -> tuple:
         bg_path = self._cfg.background_image.strip()
         bg_mtime = self._bg_img_mtime
         if bg_path:
@@ -2734,56 +2277,33 @@ class RigbayWindow(QWidget):
                 bg_mtime = os.stat(bg_path).st_mtime
             except OSError:
                 bg_mtime = 0.0
-        key = (
-            self.width(),
-            self.height(),
-            dpr,
-            des.id,
-            pal.id,
-            self._cfg.accent_override,
-            round(self._shell_alpha(), 3),
-            self._scanlines_enabled(),
-            self._cfg.background_image,
-            bg_mtime,
-            self._cfg.background_preset,
-            self._cfg.background_mode,
-            round(self._cfg.background_darkness, 2),
-            self._cfg.background_blur,
+        return (
+            self.width(), self.height(), dpr, self._design.id, self._palette.id,
+            self._cfg.accent_override, round(self._shell_alpha(), 3), self._scanlines_enabled(),
+            self._cfg.background_image, bg_mtime, self._cfg.background_preset,
+            self._cfg.background_mode, round(self._cfg.background_darkness, 2), self._cfg.background_blur,
         )
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Clear)
+        p.fillRect(event.rect(), Qt.GlobalColor.transparent)
+        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+
+        dpr = round(max(1.0, float(self.devicePixelRatioF())), 2)
+        key = self._shell_cache_tuple(dpr)
         if self._shell_cache_pm is None or self._shell_cache_key != key:
             self._shell_cache_pm = self._build_static_shell_pixmap()
             self._shell_cache_key = key
 
-        # HiDPI-exact single blit of cached static shell (zero scanline/dot-grid loops at 30 FPS!)
         er = event.rect()
         p.setClipRect(er)
         p.drawPixmap(0, 0, self._shell_cache_pm)
 
         r = QRectF(self.rect()).adjusted(1.0, 1.0, -1.0, -1.0)
-        # Dynamic reactive thermal aura (only when hot)
-        if self._cfg.reactive_aura and self._thermal_aura > 0.05 and er.top() <= 58:
-            aura_c = QColor(pal.hot if self._thermal_aura > 0.55 else pal.warn)
-            aura_c.setAlpha(int(36 * self._thermal_aura))
-            ag = QLinearGradient(r.left(), r.top(), r.left(), r.top() + 56.0)
-            ag.setColorAt(0.0, aura_c)
-            ag.setColorAt(1.0, QColor(0, 0, 0, 0))
-            p.fillRect(QRectF(r.left() + 2.0, r.top() + 2.0, r.width() - 4.0, 54.0), ag)
-
-        # Dynamic top living scan beam comet (only repaints top 5px strip!)
-        if des.frame_style in ("bulkhead", "neon_glass", "nerv_chamfer") and er.top() <= 6:
-            pad_x = 14.0 if des.frame_style == "nerv_chamfer" else (float(des.window_radius) * 0.5)
-            bx, bw = r.left() + pad_x, max(4.0, r.width() - pad_x * 2.0)
-            top_grad = QLinearGradient(bx, r.top(), bx + bw, r.top())
-            top_grad.setColorAt(0.0, QColor(pal.glow_left))
-            top_grad.setColorAt(1.0, QColor(pal.glow_right))
-            p.fillRect(QRectF(bx, r.top(), bw, 2.2), top_grad)
-            cx = bx + (self._beam_pos - 0.2) * bw
-            cw = bw * 0.24
-            comet = QLinearGradient(cx - cw * 0.5, r.top(), cx + cw * 0.5, r.top())
-            comet.setColorAt(0.0, QColor(255, 255, 255, 0))
-            comet.setColorAt(0.5, QColor(255, 255, 255, 210))
-            comet.setColorAt(1.0, QColor(255, 255, 255, 0))
-            p.fillRect(QRectF(bx, r.top(), bw, 2.4), comet)
+        if self._cfg.reactive_aura:
+            paint_reactive_aura(p, r, er, self._palette, self._thermal_aura)
+        paint_top_comet(p, r, er, self._design, self._palette, self._beam_pos)
 
     # ---------------- Dragging & Resizing ----------------
 
@@ -2796,21 +2316,20 @@ class RigbayWindow(QWidget):
                     return
             self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
             event.accept()
-        elif event.button() == Qt.MouseButton.RightButton:
-            menu = self._build_context_menu(include_show_hide=False)
-            menu.exec(event.globalPosition().toPoint())
-            menu.deleteLater()
+            return
+        if event.button() == Qt.MouseButton.RightButton:
+            self._show_popup_menu(event.globalPosition().toPoint())
             event.accept()
-        else:
-            super().mousePressEvent(event)
+            return
+        super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
         if self._drag_offset is not None and not self._cfg.locked and (event.buttons() & Qt.MouseButton.LeftButton):
             raw = event.globalPosition().toPoint() - self._drag_offset
             self.move(self._apply_magnetic_snap(raw))
             event.accept()
-        else:
-            super().mouseMoveEvent(event)
+            return
+        super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
         if self._drag_offset is not None:
@@ -2829,16 +2348,18 @@ class RigbayWindow(QWidget):
             self._cfg.height = self.height()
         if self._boot_overlay.isVisible():
             self._boot_overlay.setGeometry(self.rect())
-        if self.isVisible():
-            if IS_LINUX and self._cfg.kwin_blur and not is_wayland_platform() and not self._is_solid_mode():
-                try:
-                    wid = int(self.winId())
-                    blur_key = (wid, True, self.width(), self.height())
-                    if blur_key != self._x11_applied_blur:
-                        set_kwin_blur(wid, True, self.width(), self.height())
-                        self._x11_applied_blur = blur_key
-                except Exception:
-                    pass
+        if not (self.isVisible() and IS_LINUX and self._cfg.kwin_blur and not is_wayland_platform() and not self._is_solid_mode()):
+            return
+        wid = _safe_win_id(self)
+        if not wid:
+            return
+        blur_key = (wid, True, self.width(), self.height())
+        if blur_key != self._x11_applied_blur:
+            try:
+                set_kwin_blur(wid, True, self.width(), self.height())
+                self._x11_applied_blur = blur_key
+            except (OSError, RuntimeError, ValueError) as exc:
+                _LOG.debug("set_kwin_blur on resize failed: %s", exc)
 
     # ---------------- Clean, Human-Friendly Context Menu ----------------
 
@@ -2854,343 +2375,10 @@ class RigbayWindow(QWidget):
 
     @staticmethod
     def _cleanup_menu_children(menu: QMenu) -> None:
-        for act in list(menu.actions()):
-            sub = act.menu()
-            if sub is not None:
-                RigbayWindow._cleanup_menu_children(sub)
-                act.setMenu(None)
-                sub.clear()
-                sub.setParent(None)
-                sub.deleteLater()
-            menu.removeAction(act)
-            act.setParent(None)
-            act.deleteLater()
+        _cleanup_menu_children(menu)
 
     def _populate_context_menu(self, menu: QMenu, include_show_hide: bool = False) -> None:
-        self._cleanup_menu_children(menu)
-        menu.clear()
-        menu.setStyleSheet(build_stylesheet(self._palette, self._design))
-
-        if include_show_hide:
-            active_w = self._dock_bar if self._cfg.dock_mode else self
-            act_vis = QAction("Hide Rigbay" if active_w.isVisible() else "Show Rigbay", menu)
-
-            def _toggle_vis() -> None:
-                if active_w.isVisible():
-                    active_w.hide()
-                else:
-                    active_w.show()
-                    active_w.raise_()
-                self._rebuild_tray_menu()
-
-            act_vis.triggered.connect(_toggle_vis)
-            menu.addAction(act_vis)
-            menu.addSeparator()
-
-        # 0) One-Click Composite Profiles (Design + Palette + View + Opacity + Mode + Bar)
-        prof_menu = menu.addMenu("Profiles")
-        for pname, pspec in self.all_profiles().items():
-            desc = pspec.get("description", "")
-            lbl = f"{pname}  —  {desc}" if desc else pname
-            act = QAction(lbl, prof_menu)
-            act.setCheckable(True)
-            act.setChecked(self._cfg.active_profile.upper() == pname.upper())
-            act.triggered.connect(lambda _c, n=pname: self.apply_profile(n))
-            prof_menu.addAction(act)
-        prof_menu.addSeparator()
-        act_auto_p = QAction("Auto-Switch by Workload (Game / DCC / LLM)", prof_menu)
-        act_auto_p.setCheckable(True)
-        act_auto_p.setChecked(self._cfg.auto_profile)
-        act_auto_p.triggered.connect(self.toggle_auto_profile)
-        prof_menu.addAction(act_auto_p)
-        prof_menu.addSeparator()
-        prof_menu.addAction("+ Save Current as Profile…", self.save_custom_profile_prompt)
-        if self._cfg.profiles:
-            del_sub = prof_menu.addMenu("Delete Saved Profile")
-            for cname in sorted(self._cfg.profiles.keys()):
-                del_sub.addAction(cname, lambda n=cname: self.delete_custom_profile(n))
-
-        menu.addSeparator()
-
-        # 1) UI Design (8 Structural Architectures!)
-        dmenu = menu.addMenu("UI Design (D)")
-        for did in DESIGN_ORDER:
-            spec = get_design(did)
-            act = QAction(f"{spec.name}  —  {spec.subtitle}", dmenu)
-            act.setCheckable(True)
-            act.setChecked(self._cfg.design == did)
-            act.triggered.connect(lambda _c, d=did: self.set_design(d))
-            dmenu.addAction(act)
-
-        # 2) Color Palette (Independent of UI Design!)
-        pmenu = menu.addMenu("Color Palette (M)")
-        act_auto = QAction("Design Default (Auto)", pmenu)
-        act_auto.setCheckable(True)
-        act_auto.setChecked(self._cfg.palette == "auto")
-        act_auto.triggered.connect(lambda: self.set_palette("auto"))
-        pmenu.addAction(act_auto)
-        pmenu.addSeparator()
-        for pid in PALETTE_ORDER:
-            pal = get_theme(pid, self._cfg.accent_override, self._cfg.design)
-            act = QAction(f"{pal.name}  —  {pal.subtitle}", pmenu)
-            act.setCheckable(True)
-            act.setChecked(self._cfg.palette == pid)
-            act.triggered.connect(lambda _c, p_id=pid: self.set_palette(p_id))
-            pmenu.addAction(act)
-
-        menu.addSeparator()
-
-        # 3) Views
-        vmenu = menu.addMenu("Views")
-        for vname in self._all_views().keys():
-            act = QAction(vname, vmenu)
-            act.setCheckable(True)
-            act.setChecked(self._cfg.active_view == vname)
-            act.triggered.connect(lambda _c, n=vname: self.apply_view(n))
-            vmenu.addAction(act)
-        vmenu.addSeparator()
-        vmenu.addAction("Save Current Layout as Custom View…", self.save_custom_view_prompt)
-        vmenu.addAction("Expand All Sections (E)", lambda: self.set_all_expanded(True))
-        vmenu.addAction("Collapse All to 1-Line Mini Bar", lambda: self.set_all_expanded(False))
-        act_fit = QAction("Auto-Fit Window Height", vmenu)
-        act_fit.setCheckable(True)
-        act_fit.setChecked(self._cfg.auto_fit)
-        act_fit.triggered.connect(self.toggle_auto_fit)
-        vmenu.addAction(act_fit)
-
-        # 4) Modules (Show / Hide)
-        mmenu = menu.addMenu("Modules")
-        for spec in self._profile.modules:
-            sec = self._sections.get(spec.id)
-            if sec is None:
-                continue
-            act = QAction(f"{spec.code}  {spec.title}", mmenu)
-            act.setCheckable(True)
-            act.setChecked(not sec.isHidden())
-            act.triggered.connect(lambda chk, mid=spec.id: self.set_module_visible(mid, chk))
-            mmenu.addAction(act)
-
-        # 5) Window Position & Behavior
-        wmenu = menu.addMenu("Window")
-        for key, label in (
-            ("top", "Always on Top"),
-            ("float", "Normal Floating"),
-            ("desktop", "Pin to Desktop (Behind Windows)"),
-        ):
-            act = QAction(label, wmenu)
-            act.setCheckable(True)
-            act.setChecked(self._cfg.window_mode == key)
-            act.triggered.connect(lambda _c, k=key: self.set_window_mode(k))
-            wmenu.addAction(act)
-        wmenu.addSeparator()
-        act_dock = QAction("Slim Edge Dock Bar (B)", wmenu)
-        act_dock.setCheckable(True)
-        act_dock.setChecked(self._cfg.dock_mode)
-        act_dock.triggered.connect(self.toggle_dock_mode)
-        wmenu.addAction(act_dock)
-        act_edge = QAction(
-            f"Dock Bar Edge: {'Top → Bottom' if self._cfg.dock_edge == 'top' else 'Bottom → Top'}",
-            wmenu,
-        )
-        act_edge.triggered.connect(self.toggle_dock_edge)
-        wmenu.addAction(act_edge)
-        wmenu.addSeparator()
-        snap_menu = wmenu.addMenu("Snap To Corner / Monitor")
-        for ckey, clbl in (("tr", "Top-Right"), ("tl", "Top-Left"), ("br", "Bottom-Right"), ("bl", "Bottom-Left")):
-            snap_menu.addAction(clbl, lambda k=ckey: self.snap_to_corner(k))
-        screens = QApplication.screens()
-        if len(screens) > 1:
-            snap_menu.addSeparator()
-            for sidx, scr in enumerate(screens):
-                sname = scr.name() or f"Monitor {sidx + 1}"
-                snap_menu.addAction(f"Move to {sname} (Top-Right)", lambda i=sidx: self.snap_to_corner("tr", i))
-        act_mag = QAction("Magnetic Edge Snap on Drag", wmenu)
-        act_mag.setCheckable(True)
-        act_mag.setChecked(self._cfg.magnetic_snap)
-        act_mag.triggered.connect(self.toggle_magnetic_snap)
-        wmenu.addAction(act_mag)
-        wmenu.addSeparator()
-        act_lock = QAction("Lock Position (L)", wmenu)
-        act_lock.setCheckable(True)
-        act_lock.setChecked(self._cfg.locked)
-        act_lock.triggered.connect(self.toggle_lock)
-        wmenu.addAction(act_lock)
-        if self._tray is not None and self._ghost_supported():
-            ghost_lbl = "Click-Through Ghost Mode (Windows)" if IS_WINDOWS else "Click-Through Ghost Mode (X11)"
-            act_ghost = QAction(ghost_lbl, wmenu)
-            act_ghost.setCheckable(True)
-            act_ghost.setChecked(self._ghost_mode)
-            act_ghost.triggered.connect(self.toggle_ghost_mode)
-            wmenu.addAction(act_ghost)
-
-        # 6) Transparency & Background (3 Clean Modes + Terminator-style Background Image!)
-        tmenu = menu.addMenu("Transparency & Background")
-        rec_mode, status_banner, _ = self._transparency_advice()
-        act_status = QAction(status_banner, tmenu)
-        act_status.setEnabled(False)
-        tmenu.addAction(act_status)
-        tmenu.addSeparator()
-
-        for pct in (35, 50, 65, 78, 90, 100):
-            plbl = "100% Solid (Transparency Off)" if pct == 100 else f"{pct}% Opacity"
-            act = QAction(plbl, tmenu)
-            act.setCheckable(True)
-            is_cur = (pct == 100 and self._is_solid_mode()) or (
-                pct < 100 and not self._is_solid_mode() and abs(self._cfg.opacity - pct / 100.0) < 0.04
-            )
-            act.setChecked(is_cur)
-            act.triggered.connect(
-                lambda _c, v=pct / 100.0, solid=(pct == 100): (
-                    self.set_opacity_mode("off") if solid else self.set_opacity(v)
-                )
-            )
-            tmenu.addAction(act)
-        tmenu.addSeparator()
-
-        for mkey, mlbl in (
-            ("off", "Mode: Off (100% Solid — No Compositor Needed)"),
-            ("glass", "Mode: Glass (Per-Pixel Translucent)"),
-            ("window", "Mode: Window (Full Window Fade)"),
-        ):
-            lbl = f"{mlbl}  ★ Recommended" if mkey == rec_mode else mlbl
-            act = QAction(lbl, tmenu)
-            act.setCheckable(True)
-            act.setChecked(self._cfg.opacity_mode == mkey)
-            act.triggered.connect(lambda _c, mk=mkey: self.set_opacity_mode(mk))
-            tmenu.addAction(act)
-
-        tmenu.addSeparator()
-        bgmenu = tmenu.addMenu("Background Image & Texture")
-        bgmenu.addAction("Choose Custom Image (PNG/JPG/WebP)…", self.choose_background_image)
-        if self._cfg.background_image:
-            bname = os.path.basename(self._cfg.background_image)[:28]
-            bgmenu.addAction(f"Clear Image ({bname})", lambda: self.set_background_image(""))
-        bgmenu.addSeparator()
-        pmenu_bg = bgmenu.addMenu("Built-in Subtle Texture (Low-Noise)")
-        for pkey, plbl in (
-            ("none", "None (Clean Glass)"),
-            ("blueprint", "Blueprint Architectural Grid"),
-            ("hexmesh", "NERV Tactical Hex Mesh"),
-            ("starfield", "Starfield & Subtle Nebula"),
-            ("topo", "Topographic Contours"),
-        ):
-            act = QAction(plbl, pmenu_bg)
-            act.setCheckable(True)
-            act.setChecked(self._cfg.background_preset == pkey)
-            act.triggered.connect(lambda _c, k=pkey: self.set_background_preset(k))
-            pmenu_bg.addAction(act)
-
-        fmenu_bg = bgmenu.addMenu("Image Fit Mode")
-        for fkey, flbl in (
-            ("fill", "Scale & Crop (Fill)"),
-            ("fit", "Scale & Fit"),
-            ("stretch", "Stretch"),
-            ("tile", "Tile"),
-        ):
-            act = QAction(flbl, fmenu_bg)
-            act.setCheckable(True)
-            act.setChecked(self._cfg.background_mode == fkey)
-            act.triggered.connect(lambda _c, k=fkey: self.set_background_mode(k))
-            fmenu_bg.addAction(act)
-
-        dmenu_bg = bgmenu.addMenu("Image Darkness / Readability Tint")
-        for dpct, dlbl in (
-            (55, "55% Tint (Vivid Artwork)"),
-            (68, "68% Tint (Balanced)"),
-            (78, "78% Tint (Clean Readability · Default)"),
-            (86, "86% Tint (Subtle Mood)"),
-            (92, "92% Tint (Ultra-Subtle)"),
-        ):
-            act = QAction(dlbl, dmenu_bg)
-            act.setCheckable(True)
-            act.setChecked(abs(self._cfg.background_darkness - dpct / 100.0) < 0.04)
-            act.triggered.connect(lambda _c, v=dpct / 100.0: self.set_background_darkness(v))
-            dmenu_bg.addAction(act)
-
-        act_bblur = QAction("Soft Readability Blur on Custom Images", bgmenu)
-        act_bblur.setCheckable(True)
-        act_bblur.setChecked(self._cfg.background_blur)
-        act_bblur.triggered.connect(self.toggle_background_blur)
-        bgmenu.addAction(act_bblur)
-
-        tmenu.addSeparator()
-        if IS_LINUX and not is_wayland_platform():
-            tmenu.addAction("Resume KDE KWin Compositor", self._resume_kwin_action)
-            act_blur = QAction("KWin Frosted Blur (X11)", tmenu)
-            act_blur.setCheckable(True)
-            act_blur.setChecked(self._cfg.kwin_blur)
-            act_blur.triggered.connect(self.toggle_kwin_blur)
-            tmenu.addAction(act_blur)
-        elif IS_WINDOWS:
-            act_blur = QAction("Windows 11 DWM Acrylic Blur", tmenu)
-            act_blur.setCheckable(True)
-            act_blur.setChecked(self._cfg.kwin_blur)
-            act_blur.triggered.connect(self.toggle_kwin_blur)
-            tmenu.addAction(act_blur)
-        diag_lbl = (
-            "Wayland Diagnostics & KWin Rule Tip…"
-            if is_wayland_platform()
-            else ("Live X11 Diagnostics…" if IS_LINUX else "Display & Transparency Diagnostics…")
-        )
-        tmenu.addAction(diag_lbl, self.show_transparency_diagnostics)
-
-        # 7) Display & Speed
-        smenu = menu.addMenu("Display & Speed")
-        for ms, lbl in ((500, "Refresh: 0.5s (Fast)"), (1000, "Refresh: 1.0s (Balanced)"), (2000, "Refresh: 2.0s (Ultra-Light)")):
-            act = QAction(lbl, smenu)
-            act.setCheckable(True)
-            act.setChecked(self._cfg.refresh_ms == ms)
-            act.triggered.connect(lambda _c, m=ms: self.set_refresh_ms(m))
-            smenu.addAction(act)
-        smenu.addSeparator()
-        act_anim = QAction("Smooth 30 FPS Animations (A)", smenu)
-        act_anim.setCheckable(True)
-        act_anim.setChecked(self._cfg.animations)
-        act_anim.triggered.connect(self.toggle_animations)
-        smenu.addAction(act_anim)
-        act_scan = QAction("CRT Scanlines (S)", smenu)
-        act_scan.setCheckable(True)
-        act_scan.setChecked(self._scanlines_enabled())
-        act_scan.triggered.connect(self.toggle_scanlines)
-        smenu.addAction(act_scan)
-        act_aura = QAction("Reactive Telemetry Aura (Tok/s + Thermal)", smenu)
-        act_aura.setCheckable(True)
-        act_aura.setChecked(self._cfg.reactive_aura)
-        act_aura.triggered.connect(self.toggle_reactive_aura)
-        smenu.addAction(act_aura)
-        act_tray = QAction("Show System Tray Icon", smenu)
-        act_tray.setCheckable(True)
-        act_tray.setChecked(self._cfg.show_tray)
-        act_tray.triggered.connect(self.toggle_tray)
-        smenu.addAction(act_tray)
-        smenu.addSeparator()
-        cmenu = smenu.addMenu("CPU Core Meter")
-        for ckey, clbl in (
-            ("htop", "htop Bars (USR / SYS / IOWait)"),
-            ("heat", "High-Core Heatmap Grid (32–256T+)"),
-            ("eq", "Compact Spectrum Equalizer"),
-        ):
-            act = QAction(clbl, cmenu)
-            act.setCheckable(True)
-            act.setChecked(self._cfg.cpu_view == ckey)
-            act.triggered.connect(lambda _c, k=ckey: self.set_cpu_view(k))
-            cmenu.addAction(act)
-        smenu.addSeparator()
-        act_peaks = QAction("Session Benchmark Peaks Strip (P)", smenu)
-        act_peaks.setCheckable(True)
-        act_peaks.setChecked(self._cfg.show_peaks)
-        act_peaks.triggered.connect(self.toggle_peaks)
-        smenu.addAction(act_peaks)
-        smenu.addAction("Copy Session Peak Report (Markdown)", self.copy_peak_report)
-        smenu.addAction("Set Local LLM API Key…", self.set_llm_api_key_prompt)
-        if IS_WINDOWS:
-            smenu.addAction("Setup Windows Temps & Fans (LibreHardwareMonitor)…", self.show_windows_lhm_setup)
-
-        menu.addSeparator()
-        menu.addAction("Command Palette (/ or Ctrl+K)", self.open_command_palette)
-        menu.addAction("Keybindings & Help (?)", self.toggle_help_overlay)
-        menu.addSeparator()
-        menu.addAction("Quit Rigbay", self.quit_app)
+        populate_context_menu(menu, self, include_show_hide=include_show_hide)
 
     def _on_close_button(self) -> None:
         if self._tray is not None and self._tray.isVisible():
@@ -3219,25 +2407,29 @@ class RigbayWindow(QWidget):
             sto_close()
         stop_hwmon_readers()
 
+    def _restore_auto_baseline_to_cfg(self) -> None:
+        base = self._auto_saved_baseline
+        if base is None:
+            return
+        self._auto_saved_baseline = None
+        self._cfg.active_profile = str(base.get("active_profile", ""))
+        self._cfg.design = str(base.get("design", self._cfg.design))
+        self._cfg.palette = str(base.get("palette", self._cfg.palette))
+        self._cfg.active_view = str(base.get("view", self._cfg.active_view))
+        if isinstance(base.get("expanded"), dict):
+            self._cfg.expanded = dict(base["expanded"])
+        self._cfg.opacity = float(base.get("opacity", self._cfg.opacity))
+        self._cfg.opacity_mode = str(base.get("opacity_mode", self._cfg.opacity_mode))
+        self._cfg.window_mode = str(base.get("window_mode", self._cfg.window_mode))
+        self._cfg.dock_mode = bool(base.get("dock_mode", self._cfg.dock_mode))
+
     def quit_app(self) -> None:
         if self._quitting:
             self._shutdown_workers()
             return
         self._quitting = True
         self._save_debounce_timer.stop()
-        if self._auto_saved_baseline is not None:
-            base = self._auto_saved_baseline
-            self._auto_saved_baseline = None
-            self._cfg.active_profile = str(base.get("active_profile", ""))
-            self._cfg.design = str(base.get("design", self._cfg.design))
-            self._cfg.palette = str(base.get("palette", self._cfg.palette))
-            self._cfg.active_view = str(base.get("view", self._cfg.active_view))
-            if isinstance(base.get("expanded"), dict):
-                self._cfg.expanded = dict(base["expanded"])
-            self._cfg.opacity = float(base.get("opacity", self._cfg.opacity))
-            self._cfg.opacity_mode = str(base.get("opacity_mode", self._cfg.opacity_mode))
-            self._cfg.window_mode = str(base.get("window_mode", self._cfg.window_mode))
-            self._cfg.dock_mode = bool(base.get("dock_mode", self._cfg.dock_mode))
+        self._restore_auto_baseline_to_cfg()
         if not is_wayland_platform() and self._was_ever_shown and not self.isMinimized():
             pos = self.pos()
             self._cfg.x = pos.x()
@@ -3258,7 +2450,6 @@ class RigbayWindow(QWidget):
             app.quit()
 
     def closeEvent(self, event) -> None:  # noqa: N802
-        # Never kill telemetry workers if window is simply closing/hiding to system tray!
         if self._tray is not None and self._tray.isVisible() and not self._quitting:
             event.ignore()
             self.hide()

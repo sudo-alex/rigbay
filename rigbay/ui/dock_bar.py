@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 
 from PyQt6.QtCore import QPoint, QPointF, QRectF, Qt, pyqtSignal
@@ -23,10 +24,13 @@ from PyQt6.QtWidgets import (
 )
 
 from ..collectors import GpuMetrics, LlmMetrics, NetworkSnapshot, StorageSnapshot, SystemSnapshot
+from ..config import AlertThresholds
 from ..platform_os import IS_LINUX, IS_WINDOWS, set_windows_dwm_blur
 from ..theme import DESIGNS, ThemePalette, UIDesignSpec, build_stylesheet, is_light_palette, thermal_color
 from ..x11_effects import is_wayland_platform, set_kwin_blur, set_x11_window_opacity
 from .widgets import mono_font, set_style_cached
+
+_LOG = logging.getLogger(__name__)
 
 
 class _DockPill(QFrame):
@@ -101,17 +105,17 @@ class _DockPill(QFrame):
         if event.button() == Qt.MouseButton.LeftButton:
             self._pressed = True
             event.accept()
-        else:
-            super().mousePressEvent(event)
+            return
+        super().mousePressEvent(event)
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
-        if event.button() == Qt.MouseButton.LeftButton and self._pressed:
-            self._pressed = False
-            if self.rect().contains(event.position().toPoint()):
-                self.clicked.emit(self.module_id)
-            event.accept()
-        else:
+        if event.button() != Qt.MouseButton.LeftButton or not self._pressed:
             super().mouseReleaseEvent(event)
+            return
+        self._pressed = False
+        if self.rect().contains(event.position().toPoint()):
+            self.clicked.emit(self.module_id)
+        event.accept()
 
     def paintEvent(self, event) -> None:  # noqa: N802
         p = QPainter(self)
@@ -137,18 +141,20 @@ class _DockPill(QFrame):
             p.setPen(QPen(rim, 1.0))
             p.setBrush(bg)
             p.drawPolygon(poly)
-        elif self._design.frame_style == "lcars_frame":
+            return
+        if self._design.frame_style == "lcars_frame":
             p.setPen(QPen(QColor(pal.accent2 if self._hovered else pal.accent), 1.1))
             p.setBrush(bg)
             p.drawRoundedRect(r, r.height() * 0.5, r.height() * 0.5)
-        else:
-            p.setPen(QPen(rim, 1.0))
-            p.setBrush(bg)
-            p.drawRoundedRect(r, rad, rad)
-            if self._design.id == "dotmatrix":
-                p.setPen(Qt.PenStyle.NoPen)
-                p.setBrush(QColor(self._accent))
-                p.drawEllipse(QPointF(r.left() + 6.0, r.center().y()), 1.8, 1.8)
+            return
+
+        p.setPen(QPen(rim, 1.0))
+        p.setBrush(bg)
+        p.drawRoundedRect(r, rad, rad)
+        if self._design.id == "dotmatrix":
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(self._accent))
+            p.drawEllipse(QPointF(r.left() + 6.0, r.center().y()), 1.8, 1.8)
 
 
 class EdgeDockBar(QWidget):
@@ -173,6 +179,7 @@ class EdgeDockBar(QWidget):
         window_flags: Qt.WindowType,
         edge: str = "top",
         parent: QWidget | None = None,
+        thresholds: AlertThresholds | None = None,
     ) -> None:
         super().__init__(parent, window_flags)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
@@ -182,6 +189,7 @@ class EdgeDockBar(QWidget):
 
         self._palette = palette
         self._design = design
+        self._thresholds = thresholds or AlertThresholds()
         self._edge = edge if edge in ("top", "bottom") else "top"
         self._shell_alpha = 0.78
         self._drag_offset: QPoint | None = None
@@ -192,6 +200,8 @@ class EdgeDockBar(QWidget):
         self._x11_applied_op: tuple[int, float] | None = None
         self._x11_applied_blur: tuple[int, bool, int, int] | None = None
         self._dwm_applied_blur: tuple[int, bool] | None = None
+        self._pills: dict[str, _DockPill] = {}
+        self._pill_sig: tuple[str, ...] = ()
 
         lay = QHBoxLayout(self)
         lay.setContentsMargins(10, 6, 8, 6)
@@ -211,10 +221,10 @@ class EdgeDockBar(QWidget):
         self._pills_lay.setContentsMargins(0, 0, 0, 0)
         self._pills_lay.setSpacing(5)
         lay.addLayout(self._pills_lay, 1)
+        self._build_buttons(lay)
+        self.apply_design_and_theme(design, palette)
 
-        self._pills: dict[str, _DockPill] = {}
-        self._pill_sig: tuple[str, ...] = ()
-
+    def _build_buttons(self, lay: QHBoxLayout) -> None:
         self._btn_edge = QPushButton("▲" if self._edge == "top" else "▼")
         self._btn_edge.setFixedSize(22, 24)
         self._btn_edge.setToolTip("Snap bar between Top and Bottom monitor edge")
@@ -238,7 +248,8 @@ class EdgeDockBar(QWidget):
         for b in (self._btn_edge, self._btn_ui, self._btn_full, self._btn_close):
             lay.addWidget(b)
 
-        self.apply_design_and_theme(design, palette)
+    def set_thresholds(self, thresholds: AlertThresholds) -> None:
+        self._thresholds = thresholds
 
     def set_locked(self, locked: bool) -> None:
         self._locked = locked
@@ -248,37 +259,47 @@ class EdgeDockBar(QWidget):
         self._btn_edge.setText("▲" if self._edge == "top" else "▼")
         self.snap_to_edge()
 
+    def _safe_win_id(self) -> int:
+        try:
+            return int(self.winId())
+        except (RuntimeError, ValueError, TypeError) as exc:
+            _LOG.debug("EdgeDockBar.winId failed: %s", exc)
+            return 0
+
+    def _sync_x11_opacity(self, win_opacity: float, blur: bool) -> None:
+        wid = self._safe_win_id()
+        if not wid:
+            return
+        op_key = (wid, round(win_opacity, 3))
+        if op_key != self._x11_applied_op:
+            set_x11_window_opacity(wid, win_opacity)
+            self._x11_applied_op = op_key
+        want_blur = bool(blur)
+        blur_key = (wid, want_blur, self.width() if want_blur else 0, self.height() if want_blur else 0)
+        if blur_key != self._x11_applied_blur:
+            if want_blur:
+                set_kwin_blur(wid, True, self.width(), self.height())
+            else:
+                set_kwin_blur(wid, False)
+            self._x11_applied_blur = blur_key
+
+    def _sync_windows_blur(self, blur: bool) -> None:
+        wid = self._safe_win_id()
+        if not wid:
+            return
+        dwm_key = (wid, bool(blur))
+        if dwm_key != self._dwm_applied_blur:
+            set_windows_dwm_blur(wid, bool(blur))
+            self._dwm_applied_blur = dwm_key
+
     def set_opacity(self, shell_alpha: float, win_opacity: float, blur: bool = False) -> None:
         self._shell_alpha = max(0.18, min(1.0, float(shell_alpha)))
         self.setWindowOpacity(win_opacity)
-        if IS_LINUX and not is_wayland_platform() and self.isVisible():
-            try:
-                wid = int(self.winId())
-            except Exception:
-                wid = 0
-            if wid:
-                op_key = (wid, round(win_opacity, 3))
-                if op_key != self._x11_applied_op:
-                    set_x11_window_opacity(wid, win_opacity)
-                    self._x11_applied_op = op_key
-                want_blur = bool(blur)
-                blur_key = (wid, want_blur, self.width() if want_blur else 0, self.height() if want_blur else 0)
-                if blur_key != self._x11_applied_blur:
-                    if want_blur:
-                        set_kwin_blur(wid, True, self.width(), self.height())
-                    else:
-                        set_kwin_blur(wid, False)
-                    self._x11_applied_blur = blur_key
-        elif IS_WINDOWS and self.isVisible():
-            try:
-                wid = int(self.winId())
-            except Exception:
-                wid = 0
-            if wid:
-                dwm_key = (wid, bool(blur))
-                if dwm_key != self._dwm_applied_blur:
-                    set_windows_dwm_blur(wid, bool(blur))
-                    self._dwm_applied_blur = dwm_key
+        if self.isVisible():
+            if IS_LINUX and not is_wayland_platform():
+                self._sync_x11_opacity(win_opacity, blur)
+            elif IS_WINDOWS:
+                self._sync_windows_blur(blur)
         self.update()
 
     def set_window_flags_clean(self, flags: Qt.WindowType, keep_visible: bool) -> None:
@@ -327,65 +348,69 @@ class EdgeDockBar(QWidget):
             self._pills_lay.addWidget(pill)
         self._pills_lay.addStretch(1)
 
-    def update_telemetry(
-        self,
-        gpus: list[GpuMetrics],
-        sys_snap: SystemSnapshot,
-        sto_snap: StorageSnapshot,
-        net_snap: NetworkSnapshot | None,
-        llm: LlmMetrics | None,
-        llm_gpu_index: int,
-        caution_alerts: list[str],
-    ) -> None:
-        pal = self._palette
-        spec_keys: list[tuple[str, str]] = []
-        for g in gpus:
-            spec_keys.append((f"gpu:{g.index}", f"GPU{g.index}"))
-        spec_keys.append(("cpu", "CPU"))
-        spec_keys.append(("memory", "RAM"))
+    @staticmethod
+    def _build_spec_keys(
+        gpus: list[GpuMetrics], sto_snap: StorageSnapshot, net_snap: NetworkSnapshot | None
+    ) -> list[tuple[str, str]]:
+        keys: list[tuple[str, str]] = [(f"gpu:{g.index}", f"GPU{g.index}") for g in gpus]
+        keys.append(("cpu", "CPU"))
+        keys.append(("memory", "RAM"))
         if sto_snap.disks or sto_snap.mounts:
-            spec_keys.append(("storage", "IO"))
+            keys.append(("storage", "IO"))
         if net_snap is not None and (net_snap.interfaces or net_snap.services):
-            spec_keys.append(("network", "NET"))
+            keys.append(("network", "NET"))
+        return keys
 
-        self._ensure_pills(spec_keys)
+    @staticmethod
+    def _gpu_extra_tag(g: GpuMetrics, llm: LlmMetrics | None, llm_gpu_index: int) -> str:
+        if llm is not None and llm.active and g.index == llm_gpu_index:
+            return f" ⚡{llm.tok_per_s:.0f}t/s" if llm.tok_per_s >= 0.5 else f" {llm.engine[:4]}"
+        if g.processes and g.processes[0].tag == "LLM":
+            return " LLM"
+        if g.processes and g.processes[0].tag == "DCC":
+            return f" {g.processes[0].name.split()[0][:6].upper()}"
+        return ""
 
+    def _update_gpu_pills(self, gpus: list[GpuMetrics], llm: LlmMetrics | None, llm_gpu_index: int) -> None:
+        pal = self._palette
+        gpu_hot = self._thresholds.gpu_temp_c
+        gpu_warn = max(50.0, gpu_hot - 10.0)
         for g in gpus:
             pill = self._pills.get(f"gpu:{g.index}")
             if pill is None:
                 continue
             ug = g.vram_used_mib / 1024.0
             t_s = f"{g.temp_c:.0f}°" if g.temp_c is not None else "—"
-            extra = ""
-            if llm is not None and llm.active and g.index == llm_gpu_index:
-                if llm.tok_per_s >= 0.5:
-                    extra = f" ⚡{llm.tok_per_s:.0f}t/s"
-                else:
-                    extra = f" {llm.engine[:4]}"
-            elif g.processes and g.processes[0].tag == "LLM":
-                extra = " LLM"
-            elif g.processes and g.processes[0].tag == "DCC":
-                extra = f" {g.processes[0].name.split()[0][:6].upper()}"
-            col = thermal_color(g.temp_c, pal, 72.0, 82.0)
+            extra = self._gpu_extra_tag(g, llm, llm_gpu_index)
+            col = thermal_color(g.temp_c, pal, gpu_warn, gpu_hot)
             pill.set_reading(
                 f"{t_s} {g.util_gpu_pct:.0f}% {ug:.1f}G{extra}",
                 accent_hex=col,
                 tooltip=f"{g.name} · Click to expand full HUD",
             )
 
+    def _update_sys_pills(
+        self, sys_snap: SystemSnapshot, sto_snap: StorageSnapshot, net_snap: NetworkSnapshot | None
+    ) -> None:
+        pal = self._palette
+        cpu_hot = self._thresholds.cpu_temp_c
+        cpu_warn = max(55.0, cpu_hot - 13.0)
         cpu_p = self._pills.get("cpu")
         if cpu_p is not None:
             ct = f"{sys_snap.cpu.temp_c:.0f}° " if sys_snap.cpu.temp_c is not None else ""
             cpu_p.set_reading(
                 f"{ct}{sys_snap.cpu.util_total_pct:.0f}%",
-                accent_hex=thermal_color(sys_snap.cpu.temp_c, pal, 72.0, 85.0),
+                accent_hex=thermal_color(sys_snap.cpu.temp_c, pal, cpu_warn, cpu_hot),
                 tooltip=f"{sys_snap.cpu.model} · Click to expand",
             )
 
         mem_p = self._pills.get("memory")
         if mem_p is not None:
             m = sys_snap.memory
-            mcol = pal.hot if m.available_gib < 4.5 else (pal.warn if m.available_gib < 10.0 else pal.accent)
+            base_ram = self._thresholds.ram_avail_gib
+            ram_hot = min(base_ram, max(1.0, m.total_gib * 0.15)) if m.total_gib > 0 else base_ram
+            ram_warn = max(ram_hot + 4.0, ram_hot * 2.0)
+            mcol = pal.hot if m.available_gib < ram_hot else (pal.warn if m.available_gib < ram_warn else pal.accent)
             mem_p.set_reading(
                 f"{m.used_app_gib:.0f}/{m.total_gib:.0f}G",
                 accent_hex=mcol,
@@ -403,19 +428,37 @@ class EdgeDockBar(QWidget):
 
         net_p = self._pills.get("network")
         if net_p is not None and net_snap is not None:
+            active_net = (net_snap.total_rx_mbps + net_snap.total_tx_mbps) > 1.0
             net_p.set_reading(
                 f"↓{net_snap.total_rx_mbps:.1f} ↑{net_snap.total_tx_mbps:.1f}M",
-                accent_hex=pal.accent if (net_snap.total_rx_mbps + net_snap.total_tx_mbps) > 1.0 else pal.text_secondary,
+                accent_hex=pal.accent if active_net else pal.text_secondary,
                 tooltip=f"{net_snap.primary_iface} · {len(net_snap.services)} local services",
             )
 
+    def _update_caution_dot(self, caution_alerts: list[str]) -> None:
         self._has_caution = bool(caution_alerts)
         self._caution_dot.setVisible(self._has_caution)
-        if self._has_caution:
-            tip = "CAUTION: " + " · ".join(caution_alerts)
-            if tip != self._caution_dot.toolTip():
-                self._caution_dot.setToolTip(tip)
-            set_style_cached(self._caution_dot, f"color: {pal.hot}; background: transparent;")
+        if not self._has_caution:
+            return
+        tip = "CAUTION: " + " · ".join(caution_alerts)
+        if tip != self._caution_dot.toolTip():
+            self._caution_dot.setToolTip(tip)
+        set_style_cached(self._caution_dot, f"color: {self._palette.hot}; background: transparent;")
+
+    def update_telemetry(
+        self,
+        gpus: list[GpuMetrics],
+        sys_snap: SystemSnapshot,
+        sto_snap: StorageSnapshot,
+        net_snap: NetworkSnapshot | None,
+        llm: LlmMetrics | None,
+        llm_gpu_index: int,
+        caution_alerts: list[str],
+    ) -> None:
+        self._ensure_pills(self._build_spec_keys(gpus, sto_snap, net_snap))
+        self._update_gpu_pills(gpus, llm, llm_gpu_index)
+        self._update_sys_pills(sys_snap, sto_snap, net_snap)
+        self._update_caution_dot(caution_alerts)
 
     def step_animation(self, dt: float, elapsed: float) -> None:
         if not self._has_caution and self._design.frame_style not in ("bulkhead", "neon_glass", "nerv_chamfer"):
@@ -429,20 +472,9 @@ class EdgeDockBar(QWidget):
         self._design = design
         self._palette = palette
         self.setStyleSheet(build_stylesheet(palette, design))
-        glyph = "■" if design.id in ("romulus", "fallout", "nerv", "eink") else ("●" if design.id in ("dotmatrix", "lcars") else "◈")
-        self._brand.setText(f"{glyph} RIGBAY")
+        self._brand.setText(f"{design.brand_glyph} RIGBAY")
         self._brand.setStyleSheet(f"color: {palette.accent}; letter-spacing: 1.5px; background: transparent;")
-        short = {
-            "romulus": "CRT",
-            "fallout": "PIP",
-            "nerv": "MAGI",
-            "lcars": "LCARS",
-            "braun": "OP1",
-            "dotmatrix": "DOT",
-            "eink": "INK",
-            "cyberdeck": "CYB",
-        }
-        self._btn_ui.setText(short.get(design.id, "UI"))
+        self._btn_ui.setText(design.short_tag)
         for pill in self._pills.values():
             pill.apply_design_and_theme(design, palette)
         self.update()
@@ -456,14 +488,14 @@ class EdgeDockBar(QWidget):
                     return
             self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
             event.accept()
-        elif event.button() == Qt.MouseButton.RightButton:
+            return
+        if event.button() == Qt.MouseButton.RightButton:
             self.context_menu_requested.emit(event.globalPosition().toPoint())
             event.accept()
-        else:
-            super().mousePressEvent(event)
+            return
+        super().mousePressEvent(event)
 
     def closeEvent(self, event) -> None:  # noqa: N802
-        # Closing the dock bar via Alt+F4 restores/hides cleanly rather than stranding Rigbay
         event.ignore()
         self.close_requested.emit()
 
@@ -471,8 +503,8 @@ class EdgeDockBar(QWidget):
         if self._drag_offset is not None and not self._locked and (event.buttons() & Qt.MouseButton.LeftButton):
             self.move(event.globalPosition().toPoint() - self._drag_offset)
             event.accept()
-        else:
-            super().mouseMoveEvent(event)
+            return
+        super().mouseMoveEvent(event)
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
@@ -488,6 +520,54 @@ class EdgeDockBar(QWidget):
             self.drag_finished.emit()
         super().mouseReleaseEvent(event)
 
+    @staticmethod
+    def _build_clip_path(r: QRectF, des: UIDesignSpec, rad: float) -> QPainterPath:
+        clip = QPainterPath()
+        if des.frame_style == "nerv_chamfer":
+            ch = 9.0
+            clip.addPolygon(
+                QPolygonF(
+                    [
+                        QPointF(r.left() + ch, r.top()),
+                        QPointF(r.right() - ch, r.top()),
+                        QPointF(r.right(), r.top() + ch),
+                        QPointF(r.right(), r.bottom() - ch),
+                        QPointF(r.right() - ch, r.bottom()),
+                        QPointF(r.left() + ch, r.bottom()),
+                        QPointF(r.left(), r.bottom() - ch),
+                        QPointF(r.left(), r.top() + ch),
+                    ]
+                )
+            )
+            return clip
+        if rad > 0:
+            clip.addRoundedRect(r, rad, rad)
+        else:
+            clip.addRect(r)
+        return clip
+
+    def _paint_frame_accent(self, p: QPainter, r: QRectF, des: UIDesignSpec, pal: ThemePalette) -> None:
+        if des.frame_style == "lcars_frame":
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(pal.accent))
+            p.drawRect(QRectF(r.left(), r.top(), 6.0, r.height()))
+            p.setBrush(QColor(pal.accent2))
+            p.drawRect(QRectF(r.right() - 6.0, r.top(), 6.0, r.height()))
+            return
+        if des.frame_style not in ("bulkhead", "neon_glass", "nerv_chamfer"):
+            return
+        grad = QLinearGradient(r.left(), r.top(), r.right(), r.top())
+        grad.setColorAt(0.0, QColor(pal.glow_left))
+        grad.setColorAt(1.0, QColor(pal.glow_right))
+        p.fillRect(QRectF(r.left(), r.top(), r.width(), 2.0), grad)
+        cx = r.left() + (self._beam_pos - 0.2) * r.width()
+        cw = r.width() * 0.22
+        comet = QLinearGradient(cx - cw * 0.5, r.top(), cx + cw * 0.5, r.top())
+        comet.setColorAt(0.0, QColor(255, 255, 255, 0))
+        comet.setColorAt(0.5, QColor(255, 255, 255, 210))
+        comet.setColorAt(1.0, QColor(255, 255, 255, 0))
+        p.fillRect(QRectF(r.left(), r.top(), r.width(), 2.2), comet)
+
     def paintEvent(self, event) -> None:  # noqa: N802
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -499,53 +579,13 @@ class EdgeDockBar(QWidget):
         pal = self._palette
         des = self._design
         rad = min(14.0, float(des.window_radius))
-
-        clip = QPainterPath()
-        if des.frame_style == "nerv_chamfer":
-            ch = 9.0
-            poly = QPolygonF(
-                [
-                    QPointF(r.left() + ch, r.top()),
-                    QPointF(r.right() - ch, r.top()),
-                    QPointF(r.right(), r.top() + ch),
-                    QPointF(r.right(), r.bottom() - ch),
-                    QPointF(r.right() - ch, r.bottom()),
-                    QPointF(r.left() + ch, r.bottom()),
-                    QPointF(r.left(), r.bottom() - ch),
-                    QPointF(r.left(), r.top() + ch),
-                ]
-            )
-            clip.addPolygon(poly)
-        elif rad > 0:
-            clip.addRoundedRect(r, rad, rad)
-        else:
-            clip.addRect(r)
+        clip = self._build_clip_path(r, des, rad)
 
         p.setClipPath(clip)
-
         bg = QColor(pal.bg_shell)
         bg.setAlphaF(min(0.96, self._shell_alpha + 0.14) if is_light_palette(pal) else self._shell_alpha)
         p.fillRect(r, bg)
-
-        if des.frame_style == "lcars_frame":
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor(pal.accent))
-            p.drawRect(QRectF(r.left(), r.top(), 6.0, r.height()))
-            p.setBrush(QColor(pal.accent2))
-            p.drawRect(QRectF(r.right() - 6.0, r.top(), 6.0, r.height()))
-        elif des.frame_style in ("bulkhead", "neon_glass", "nerv_chamfer"):
-            grad = QLinearGradient(r.left(), r.top(), r.right(), r.top())
-            grad.setColorAt(0.0, QColor(pal.glow_left))
-            grad.setColorAt(1.0, QColor(pal.glow_right))
-            p.fillRect(QRectF(r.left(), r.top(), r.width(), 2.0), grad)
-            cx = r.left() + (self._beam_pos - 0.2) * r.width()
-            cw = r.width() * 0.22
-            comet = QLinearGradient(cx - cw * 0.5, r.top(), cx + cw * 0.5, r.top())
-            comet.setColorAt(0.0, QColor(255, 255, 255, 0))
-            comet.setColorAt(0.5, QColor(255, 255, 255, 210))
-            comet.setColorAt(1.0, QColor(255, 255, 255, 0))
-            p.fillRect(QRectF(r.left(), r.top(), r.width(), 2.2), comet)
-
+        self._paint_frame_accent(p, r, des, pal)
         p.setClipping(False)
 
         rim_col = QColor(pal.hot if self._has_caution else pal.border_outer)

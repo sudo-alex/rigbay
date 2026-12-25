@@ -1,4 +1,4 @@
-"""Hardware-driven collapsible module bodies for Rigbay's Alien/Fallout terminal HUD."""
+"""Hardware-driven collapsible module bodies for Rigbay's multi-design terminal HUD."""
 
 from __future__ import annotations
 
@@ -6,48 +6,40 @@ import glob
 import logging
 import os
 from pathlib import Path
+import re
 import signal
-import threading
 
-from PyQt6.QtCore import QAbstractTableModel, QModelIndex, Qt, QThread, QTimer, pyqtSignal
-from PyQt6.QtGui import QColor, QPainter
+from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import (
     QApplication,
     QFrame,
     QGridLayout,
     QHBoxLayout,
-    QHeaderView,
     QLabel,
-    QLineEdit,
     QMenu,
     QMessageBox,
     QPushButton,
-    QScrollArea,
     QSizePolicy,
-    QStyledItemDelegate,
-    QTreeView,
     QVBoxLayout,
     QWidget,
 )
 
 from ..collectors import (
-    DirEntryUsage,
-    DiskUsageScanner,
     GpuMetrics,
     LlmMetrics,
     MountMetrics,
     NetworkSnapshot,
-    PackageCollector,
-    PackageEntry,
-    PackageInventory,
     ProcessDccSnapshot,
-    ReclaimItem,
     StorageSnapshot,
     SystemSnapshot,
     TopProcessEntry,
 )
-from ..platform_os import IS_WINDOWS, open_path, open_url
-from ..theme import DESIGNS, ThemePalette, UIDesignSpec, hex_rgba, load_color, mono_css_stack, thermal_color
+from ..config import AlertThresholds
+from ..platform_os import IS_WINDOWS, open_url
+from ..theme import DESIGNS, ThemePalette, UIDesignSpec, hex_rgba, load_color, thermal_color
+from .async_workers import _DETACHED_WORKERS, _retire_qthread
+from .disk_inspector import DiskBreakdownModuleBody, _ReclaimRow, _ScanWorker, _UsageRow
+from .package_inspector import PackagesModuleBody, _PkgBarDelegate, _PkgModel, _PkgWorker
 from .widgets import (
     HtopCoreMatrix,
     PhosphorBar,
@@ -56,13 +48,46 @@ from .widgets import (
     SpectrumEqualizer,
     StatusTag,
     fmt_bytes,
-    fmt_kb,
     mono_font,
     set_style_cached,
 )
 
+__all__ = [
+    "BatteryModuleBody",
+    "CpuModuleBody",
+    "DiskBreakdownModuleBody",
+    "GpuModuleBody",
+    "MemoryModuleBody",
+    "NetworkModuleBody",
+    "PackagesModuleBody",
+    "StorageIoModuleBody",
+    "ThermalsModuleBody",
+    "TopProcessesDccModuleBody",
+    "_DETACHED_WORKERS",
+    "_MountRow",
+    "_PkgBarDelegate",
+    "_PkgModel",
+    "_PkgWorker",
+    "_ProcRow",
+    "_ReclaimRow",
+    "_ScanWorker",
+    "_UsageRow",
+    "_retire_qthread",
+]
 
 _LOG = logging.getLogger(__name__)
+_DISK_VENDOR_RE = re.compile(
+    r"^(?:Samsung\s+SSD|WD_BLACK|Crucial|Kingston|SanDisk|Sabrent|Corsair|Seagate|SK\s+hynix)\s+",
+    re.I,
+)
+_INTERP_NAMES = frozenset(
+    {"python", "python3", "bash", "sh", "zsh", "dash", "env", "node", "ruby", "perl", "wine", "wine64"}
+)
+
+
+def _shorten_disk_model(model: str) -> str:
+    cleaned = _DISK_VENDOR_RE.sub("", (model or "").strip())
+    return (cleaned or (model or "").strip())[:18]
 
 
 def _read_float_sysfs(path: Path) -> float | None:
@@ -70,6 +95,16 @@ def _read_float_sysfs(path: Path) -> float | None:
         return float(path.read_text(encoding="utf-8", errors="ignore").strip())
     except (OSError, ValueError):
         return None
+
+
+def _clear_layout_widgets(layout) -> None:
+    while layout.count():
+        it = layout.takeAt(0)
+        w = it.widget()
+        if w is not None:
+            w.hide()
+            w.setParent(None)
+            w.deleteLater()
 
 
 # ==============================================================================
@@ -83,9 +118,16 @@ class GpuModuleBody(QWidget):
     llm_api_key_requested = pyqtSignal()
     processes_requested = pyqtSignal()
 
-    def __init__(self, palette: ThemePalette, history_points: int = 48, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        palette: ThemePalette,
+        history_points: int = 48,
+        parent: QWidget | None = None,
+        thresholds: AlertThresholds | None = None,
+    ) -> None:
         super().__init__(parent)
         self._palette = palette
+        self._thresholds = thresholds or AlertThresholds()
         self._last_llm_endpoint = ""
         self._last_llm_engine = ""
         self._last_gpu: GpuMetrics | None = None
@@ -95,18 +137,32 @@ class GpuModuleBody(QWidget):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(5)
+        lay.addWidget(self._build_banner())
+        lay.addWidget(self._build_llm_strip(palette, history_points))
+        lay.addLayout(self._build_metrics_row(palette, history_points))
 
-        # Optional active LLM / DCC / Game / Process alert strip (click to view all GPU processes)
+        self._foot = QLabel("")
+        self._foot.setFont(mono_font(8))
+        self._foot.setMinimumWidth(0)
+        lay.addWidget(self._foot)
+        self.apply_theme(palette)
+
+    def _build_banner(self) -> QLabel:
         self._banner = QLabel("")
         self._banner.setFont(mono_font(8, bold=True))
         self._banner.setMinimumWidth(0)
         self._banner.setCursor(Qt.CursorShape.PointingHandCursor)
         self._banner.setToolTip("Click to open Top Processes & DCC sorted by VRAM")
-        self._banner.mouseReleaseEvent = lambda ev: (self.processes_requested.emit(), ev.accept()) if ev.button() == Qt.MouseButton.LeftButton else None  # type: ignore[method-assign]
+        self._banner.mouseReleaseEvent = self._on_banner_release  # type: ignore[method-assign]
         self._banner.setVisible(False)
-        lay.addWidget(self._banner)
+        return self._banner
 
-        # Optional live local-LLM inference telemetry strip (decode + prefill tok/s, peak, KV cache, RMB actions)
+    def _on_banner_release(self, ev) -> None:
+        if ev.button() == Qt.MouseButton.LeftButton:
+            self.processes_requested.emit()
+            ev.accept()
+
+    def _build_llm_strip(self, palette: ThemePalette, history_points: int) -> QFrame:
         self._llm_wrap = QFrame()
         self._llm_wrap.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self._llm_wrap.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -128,35 +184,19 @@ class GpuModuleBody(QWidget):
         llm_l.addWidget(self._llm_lbl, 1)
         llm_l.addWidget(self._llm_scope, 0, Qt.AlignmentFlag.AlignVCenter)
         self._llm_wrap.setVisible(False)
-        lay.addWidget(self._llm_wrap)
+        return self._llm_wrap
 
+    def _build_metrics_row(self, palette: ThemePalette, history_points: int) -> QHBoxLayout:
         mid = QHBoxLayout()
         mid.setSpacing(8)
-
-        # Left aligned 3-bar technical matrix
         grid = QGridLayout()
         grid.setContentsMargins(0, 0, 0, 0)
         grid.setHorizontalSpacing(6)
         grid.setVerticalSpacing(4)
 
-        self._l_core = QLabel("CORE")
-        self._b_core = PhosphorBar(palette, height=7, segments=16)
-        self._v_core = QLabel("  0%")
-        self._v_core.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        self._v_core.setMinimumWidth(68)
-
-        self._l_vram = QLabel("VRAM")
-        self._b_vram = PhosphorBar(palette, height=7, segments=16)
-        self._v_vram = QLabel("0/0G")
-        self._v_vram.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        self._v_vram.setMinimumWidth(68)
-
-        self._l_pwr = QLabel("PWR")
-        self._b_pwr = PhosphorBar(palette, height=7, segments=16)
-        self._v_pwr = QLabel("—W")
-        self._v_pwr.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        self._v_pwr.setMinimumWidth(68)
-
+        self._l_core, self._b_core, self._v_core = self._make_bar_row("CORE", "  0%", palette)
+        self._l_vram, self._b_vram, self._v_vram = self._make_bar_row("VRAM", "0/0G", palette)
+        self._l_pwr, self._b_pwr, self._v_pwr = self._make_bar_row("PWR", "—W", palette)
         for r, (lbl, bar, val) in enumerate(
             (
                 (self._l_core, self._b_core, self._v_core),
@@ -164,8 +204,6 @@ class GpuModuleBody(QWidget):
                 (self._l_pwr, self._b_pwr, self._v_pwr),
             )
         ):
-            lbl.setFont(mono_font(8, bold=True))
-            val.setFont(mono_font(8, bold=True))
             grid.addWidget(lbl, r, 0)
             grid.addWidget(bar, r, 1)
             grid.addWidget(val, r, 2)
@@ -178,15 +216,23 @@ class GpuModuleBody(QWidget):
         )
         self._scope.setFixedWidth(78)
         mid.addWidget(self._scope, 0, Qt.AlignmentFlag.AlignVCenter)
-        lay.addLayout(mid)
+        return mid
 
-        # Single crisp telemetry footer line
-        self._foot = QLabel("")
-        self._foot.setFont(mono_font(8))
-        self._foot.setMinimumWidth(0)
-        lay.addWidget(self._foot)
+    @staticmethod
+    def _make_bar_row(title: str, init_val: str, palette: ThemePalette) -> tuple[QLabel, PhosphorBar, QLabel]:
+        lbl = QLabel(title)
+        lbl.setFont(mono_font(8, bold=True))
+        bar = PhosphorBar(palette, height=7, segments=16)
+        val = QLabel(init_val)
+        val.setFont(mono_font(8, bold=True))
+        val.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        val.setMinimumWidth(68)
+        return lbl, bar, val
 
-        self.apply_theme(palette)
+    def set_thresholds(self, thresholds: AlertThresholds) -> None:
+        self._thresholds = thresholds
+        if self._last_gpu is not None:
+            self._render_gpu(self._last_gpu, self._last_llm, animate=False)
 
     def _on_llm_context_menu(self, pos) -> None:
         menu = QMenu(self)
@@ -231,27 +277,24 @@ class GpuModuleBody(QWidget):
             self._llm_scope.push(llm.tok_per_s, llm.prompt_tok_per_s)
         return self._render_gpu(g, llm, animate=animate)
 
-    def _render_gpu(self, g: GpuMetrics, llm: LlmMetrics | None = None, animate: bool = True) -> tuple[str, str | None]:
+    def _render_gpu_bars(self, g: GpuMetrics, animate: bool) -> None:
         pal = self._palette
-
-        # Core
         c_col = load_color(g.util_gpu_pct, pal)
         self._b_core.set_value(g.util_gpu_pct, color_start=pal.accent, color_end=c_col, animate=animate)
         self._v_core.setText(f"{g.util_gpu_pct:3.0f}%")
         set_style_cached(self._v_core, f"color: {c_col};")
 
-        # VRAM — monochrome bright phosphor (warns only when near-full!)
         used_g = g.vram_used_mib / 1024.0
         tot_g = g.vram_total_mib / 1024.0
-        free_g = g.vram_free_mib / 1024.0
         vpct = g.vram_pct
         v_norm = pal.text_primary if pal.id == "nothing-mono" else pal.accent2
-        v_col = pal.hot if vpct >= 92 else (pal.warn if vpct >= 84 else v_norm)
+        v_hot = self._thresholds.vram_pct
+        v_warn = max(70.0, v_hot - 10.0)
+        v_col = pal.hot if vpct >= v_hot else (pal.warn if vpct >= v_warn else v_norm)
         self._b_vram.set_value(vpct, color_start=pal.accent, color_end=v_col, animate=animate)
         self._v_vram.setText(f"{used_g:.1f}/{tot_g:.0f}G")
         set_style_cached(self._v_vram, f"color: {v_col};")
 
-        # Power
         pwr_pct = 0.0
         if g.power_w is not None and g.power_limit_w and g.power_limit_w > 0:
             pwr_pct = min(100.0, (g.power_w / g.power_limit_w) * 100.0)
@@ -264,7 +307,8 @@ class GpuModuleBody(QWidget):
         self._b_pwr.set_value(pwr_pct, color_start=pal.text_secondary, color_end=p_col, animate=animate)
         set_style_cached(self._v_pwr, f"color: {p_col};")
 
-        # Active LLM / Game / Process banner — monochrome phosphor frame
+    def _render_gpu_banner(self, g: GpuMetrics) -> None:
+        pal = self._palette
         banner_txt = ""
         banner_col = pal.accent
         if g.processes:
@@ -272,69 +316,68 @@ class GpuModuleBody(QWidget):
             extra = f" +{len(g.processes) - 1}" if len(g.processes) > 1 else ""
             tag = f"{top.tag} // " if top.tag else "PROC // "
             banner_txt = f"▶ {tag}{top.name.upper()} · {top.vram_mib / 1024.0:.1f} GiB{extra}"
-            if top.tag == "LLM":
-                banner_col = pal.accent2
-            elif top.tag == "DCC":
-                banner_col = pal.ok
-            elif top.tag == "GAME":
-                banner_col = pal.warn
-            else:
-                banner_col = pal.accent
-        elif used_g >= 20.0:
+            tag_colors = {"LLM": pal.accent2, "DCC": pal.ok, "GAME": pal.warn}
+            banner_col = tag_colors.get(top.tag, pal.accent)
+        elif g.vram_used_mib / 1024.0 >= 20.0:
             state = "INFERENCING" if g.util_gpu_pct >= 15.0 else "VRAM RESIDENT"
-            banner_txt = f"▶ LLM // {state} · {used_g:.1f} GiB ({vpct:.0f}%)"
+            banner_txt = f"▶ LLM // {state} · {g.vram_used_mib / 1024.0:.1f} GiB ({g.vram_pct:.0f}%)"
             banner_col = pal.accent2
 
-        if banner_txt:
-            self._banner.setText(banner_txt)
-            set_style_cached(
-                self._banner,
-                f"color: {banner_col}; background: {hex_rgba(banner_col, 0.13)};"
-                f"border-left: 3px solid {banner_col}; padding: 2px 6px;",
-            )
-            self._banner.setVisible(True)
-        else:
+        if not banner_txt:
             self._banner.setVisible(False)
+            return
+        self._banner.setText(banner_txt)
+        set_style_cached(
+            self._banner,
+            f"color: {banner_col}; background: {hex_rgba(banner_col, 0.13)};"
+            f"border-left: 3px solid {banner_col}; padding: 2px 6px;",
+        )
+        self._banner.setVisible(True)
 
-        # Live Local-LLM Telemetry Sub-Strip (decode + prefill tok/s, peak, tokens, KV cache)
-        if llm is not None and llm.active:
-            self._last_llm_endpoint = llm.endpoint
-            self._last_llm_engine = llm.engine
-            if llm.status == "AUTH":
-                ltxt = f"⚡ {llm.engine} · RMB → SET API KEY FOR TOK/S"
-                lcol = pal.warn
-            else:
-                parts = [f"⚡ {llm.model or llm.engine}"]
-                if llm.tok_per_s >= 0.1 or llm.requests_running > 0:
-                    parts.append(f"{llm.tok_per_s:.1f} t/s")
-                else:
-                    parts.append(llm.status)
-                if llm.kv_cache_pct is not None:
-                    parts.append(f"KV {llm.kv_cache_pct:.0f}%")
-                if llm.session_peak_tok_s >= 1.0:
-                    parts.append(f"PK {llm.session_peak_tok_s:.0f}")
-                elif llm.requests_running > 0 or llm.requests_waiting > 0:
-                    q_s = f"+{llm.requests_waiting}Q" if llm.requests_waiting > 0 else ""
-                    parts.append(f"{llm.requests_running}REQ{q_s}")
-                ltxt = " · ".join(parts)
-                lcol = pal.accent2 if llm.status == "INFERENCING" else pal.accent
-            tok_tip = (
-                f"Engine: {llm.engine} ({llm.endpoint})\n"
-                f"Decode: {llm.tok_per_s:.1f} tok/s · Prefill: {llm.prompt_tok_per_s:.1f} tok/s\n"
-                f"Session Peak: {llm.session_peak_tok_s:.1f} tok/s · Total: {llm.session_total_tokens:,} tok\n"
-                "Right-click to open Web UI, copy endpoint, or set API key"
-            )
-            self._llm_wrap.setToolTip(tok_tip)
-            self._llm_lbl.setText(ltxt)
-            set_style_cached(self._llm_lbl, f"color: {lcol}; background: transparent;")
-            set_style_cached(
-                self._llm_wrap,
-                f"QFrame {{ background: {hex_rgba(lcol, 0.11)}; border: 1px solid {hex_rgba(lcol, 0.45)}; }}",
-            )
-            self._llm_wrap.setVisible(True)
-        else:
+    def _render_llm_strip(self, llm: LlmMetrics | None) -> None:
+        if llm is None or not llm.active:
             self._llm_wrap.setVisible(False)
+            return
+        pal = self._palette
+        self._last_llm_endpoint = llm.endpoint
+        self._last_llm_engine = llm.engine
+        if llm.status == "AUTH":
+            ltxt, lcol = f"⚡ {llm.engine} · RMB → SET API KEY FOR TOK/S", pal.warn
+        else:
+            parts = [f"⚡ {llm.model or llm.engine}"]
+            rate_str = f"{llm.tok_per_s:.1f} t/s" if (llm.tok_per_s >= 0.1 or llm.requests_running > 0) else llm.status
+            parts.append(rate_str)
+            if llm.kv_cache_pct is not None:
+                parts.append(f"KV {llm.kv_cache_pct:.0f}%")
+            if llm.session_peak_tok_s >= 1.0:
+                parts.append(f"PK {llm.session_peak_tok_s:.0f}")
+            elif llm.requests_running > 0 or llm.requests_waiting > 0:
+                q_s = f"+{llm.requests_waiting}Q" if llm.requests_waiting > 0 else ""
+                parts.append(f"{llm.requests_running}REQ{q_s}")
+            ltxt = " · ".join(parts)
+            lcol = pal.accent2 if llm.status == "INFERENCING" else pal.accent
+        self._llm_wrap.setToolTip(
+            f"Engine: {llm.engine} ({llm.endpoint})\n"
+            f"Decode: {llm.tok_per_s:.1f} tok/s · Prefill: {llm.prompt_tok_per_s:.1f} tok/s\n"
+            f"Session Peak: {llm.session_peak_tok_s:.1f} tok/s · Total: {llm.session_total_tokens:,} tok\n"
+            "Right-click to open Web UI, copy endpoint, or set API key"
+        )
+        self._llm_lbl.setText(ltxt)
+        set_style_cached(self._llm_lbl, f"color: {lcol}; background: transparent;")
+        set_style_cached(
+            self._llm_wrap,
+            f"QFrame {{ background: {hex_rgba(lcol, 0.11)}; border: 1px solid {hex_rgba(lcol, 0.45)}; }}",
+        )
+        self._llm_wrap.setVisible(True)
 
+    def _render_gpu(self, g: GpuMetrics, llm: LlmMetrics | None = None, animate: bool = True) -> tuple[str, str | None]:
+        self._render_gpu_bars(g, animate)
+        self._render_gpu_banner(g)
+        self._render_llm_strip(llm)
+
+        used_g = g.vram_used_mib / 1024.0
+        tot_g = g.vram_total_mib / 1024.0
+        free_g = g.vram_free_mib / 1024.0
         bits = [f"FREE {free_g:.1f}G"]
         if g.clock_graphics_mhz:
             bits.append(f"CLK {g.clock_graphics_mhz}MHz")
@@ -346,7 +389,7 @@ class GpuModuleBody(QWidget):
         t_str = f"{g.temp_c:.0f}°C" if g.temp_c is not None else "—"
         ps = f"{g.pstate} · " if g.pstate else ""
         summary = f"{ps}{t_str} · {g.util_gpu_pct:.0f}% · {used_g:.1f}/{tot_g:.0f}G"
-        alert = pal.hot if (g.temp_c is not None and g.temp_c >= 80.0) else None
+        alert = self._palette.hot if (g.temp_c is not None and g.temp_c >= self._thresholds.gpu_temp_c) else None
         return summary, alert
 
     def step_animation(self, dt: float, elapsed: float) -> bool:
@@ -395,17 +438,39 @@ class CpuModuleBody(QWidget):
         history_points: int = 48,
         view_mode: str = "htop",
         parent: QWidget | None = None,
+        thresholds: AlertThresholds | None = None,
     ) -> None:
         super().__init__(parent)
         self._palette = palette
+        self._thresholds = thresholds or AlertThresholds()
         self._view_mode = view_mode if view_mode in ("htop", "heat", "eq") else "htop"
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(5)
+        lay.addLayout(self._build_mode_bar())
 
-        # Compact mode switcher (HTOP | HEAT | EQ) + live USR/SYS/IOW breakdown
+        viz = QHBoxLayout()
+        viz.setSpacing(6)
+        self._scope = PhosphorScope(palette, max_points=history_points, height=26, max_val=100.0)
+        self._eq = SpectrumEqualizer(palette, height=40)
+        viz.addWidget(self._scope, 3)
+        viz.addWidget(self._eq, 2)
+        lay.addLayout(viz)
+
+        self._matrix = HtopCoreMatrix(palette, mode="heat" if self._view_mode == "heat" else "htop", parent=self)
+        lay.addWidget(self._matrix)
+
+        self._meta = QLabel("")
+        self._meta.setFont(mono_font(8))
+        self._meta.setMinimumWidth(0)
+        lay.addWidget(self._meta)
+
+        self._sync_mode_visibility()
+        self.apply_theme(palette)
+
+    def _build_mode_bar(self) -> QHBoxLayout:
         bar = QHBoxLayout()
         bar.setSpacing(3)
         self._mode_btns: dict[str, QPushButton] = {}
@@ -428,28 +493,10 @@ class CpuModuleBody(QWidget):
         self._split_lbl.setMinimumWidth(0)
         self._split_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         bar.addWidget(self._split_lbl)
-        lay.addLayout(bar)
+        return bar
 
-        # Scope + EQ horizontal container (EQ mode uses both; HTOP/HEAT hides EQ and slims Scope)
-        viz = QHBoxLayout()
-        viz.setSpacing(6)
-        self._scope = PhosphorScope(palette, max_points=history_points, height=26, max_val=100.0)
-        self._eq = SpectrumEqualizer(palette, height=40)
-        viz.addWidget(self._scope, 3)
-        viz.addWidget(self._eq, 2)
-        lay.addLayout(viz)
-
-        # Adaptive htop multi-column bars / high-core heatmap (4T -> 256T+)
-        self._matrix = HtopCoreMatrix(palette, mode="heat" if self._view_mode == "heat" else "htop", parent=self)
-        lay.addWidget(self._matrix)
-
-        self._meta = QLabel("")
-        self._meta.setFont(mono_font(8))
-        self._meta.setMinimumWidth(0)
-        lay.addWidget(self._meta)
-
-        self._sync_mode_visibility()
-        self.apply_theme(palette)
+    def set_thresholds(self, thresholds: AlertThresholds) -> None:
+        self._thresholds = thresholds
 
     @property
     def view_mode(self) -> str:
@@ -484,7 +531,11 @@ class CpuModuleBody(QWidget):
         self._scope.push(cpu.util_total_pct)
         self._eq.set_cores(cpu.per_core_pct, animate=animate)
 
-        splits = cpu.per_core_split if len(cpu.per_core_split) == len(cpu.per_core_pct) else [(v, 0.0, 0.0) for v in cpu.per_core_pct]
+        splits = (
+            cpu.per_core_split
+            if len(cpu.per_core_split) == len(cpu.per_core_pct)
+            else [(v, 0.0, 0.0) for v in cpu.per_core_pct]
+        )
         self._matrix.set_cores(splits, animate=animate)
 
         busy_n = sum(1 for v in cpu.per_core_pct if v >= 35.0)
@@ -502,7 +553,7 @@ class CpuModuleBody(QWidget):
 
         t_str = f"{cpu.temp_c:.0f}°C · " if cpu.temp_c is not None else ""
         summary = f"{t_str}{cpu.util_total_pct:.0f}% · {cpu.freq_ghz:.2f} GHz"
-        alert = pal.hot if (cpu.temp_c is not None and cpu.temp_c >= 85.0) else None
+        alert = pal.hot if (cpu.temp_c is not None and cpu.temp_c >= self._thresholds.cpu_temp_c) else None
         return summary, alert
 
     def step_animation(self, dt: float, elapsed: float) -> bool:
@@ -543,10 +594,15 @@ class CpuModuleBody(QWidget):
 class ThermalsModuleBody(QWidget):
     """Dynamic grid of all real hwmon temperature channels & active fan RPMs."""
 
-    def __init__(self, palette: ThemePalette, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        palette: ThemePalette,
+        parent: QWidget | None = None,
+        thresholds: AlertThresholds | None = None,
+    ) -> None:
         super().__init__(parent)
         self._palette = palette
-        self._last_avail_gib: float | None = None
+        self._thresholds = thresholds or AlertThresholds()
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self._grid = QGridLayout(self)
         self._grid.setContentsMargins(0, 0, 0, 0)
@@ -556,17 +612,25 @@ class ThermalsModuleBody(QWidget):
         self._cells: list[tuple[QLabel, QLabel]] = []
         self._last_sys_snap: SystemSnapshot | None = None
 
-    def update_thermals(self, sys_snap: SystemSnapshot) -> tuple[str, str | None]:
-        self._last_sys_snap = sys_snap
+    def set_thresholds(self, thresholds: AlertThresholds) -> None:
+        self._thresholds = thresholds
+        if self._last_sys_snap is not None:
+            self.update_thermals(self._last_sys_snap)
+
+    def _collect_rows(self, sys_snap: SystemSnapshot) -> tuple[list[tuple[str, str, str]], list[float]]:
         pal = self._palette
+        cpu_hot = self._thresholds.cpu_temp_c
+        cpu_warn = max(50.0, cpu_hot - 14.0)
+        nvme_hot = self._thresholds.nvme_temp_c
+        nvme_warn = max(45.0, nvme_hot - 10.0)
         rows: list[tuple[str, str, str]] = []
 
-        # Key curated sensors (CPU, NVMe, NIC, Board peak, Fans)
         for t in sys_snap.temps:
             if t.category == "cpu":
-                rows.append((f"CPU {t.label.upper()}", f"{t.temp_c:.0f}°C", thermal_color(t.temp_c, pal, 72, 85)))
+                col = thermal_color(t.temp_c, pal, cpu_warn, cpu_hot)
+                rows.append((f"CPU {t.label.upper()}", f"{t.temp_c:.0f}°C", col))
             elif t.category == "nvme":
-                rows.append((t.label.upper(), f"{t.temp_c:.0f}°C", thermal_color(t.temp_c, pal, 58, 70)))
+                rows.append((t.label.upper(), f"{t.temp_c:.0f}°C", thermal_color(t.temp_c, pal, nvme_warn, nvme_hot)))
             elif t.category == "nic":
                 rows.append(("NIC", f"{t.temp_c:.0f}°C", thermal_color(t.temp_c, pal, 65, 80)))
 
@@ -577,30 +641,32 @@ class ThermalsModuleBody(QWidget):
 
         for f in sys_snap.fans:
             rows.append((f.label.upper(), f"{f.rpm} RPM", pal.accent))
+        return rows, board_t
 
+    def _rebuild_grid(self, rows: list[tuple[str, str, str]]) -> None:
+        _clear_layout_widgets(self._grid)
+        self._cells.clear()
+        for idx, (k, _v, _c) in enumerate(rows):
+            r = idx // 2
+            c_off = (idx % 2) * 2
+            lk = QLabel(k)
+            lk.setFont(mono_font(8))
+            lv = QLabel("")
+            lv.setFont(mono_font(8, bold=True))
+            lv.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            self._grid.addWidget(lk, r, c_off)
+            self._grid.addWidget(lv, r, c_off + 1)
+            self._grid.setColumnStretch(c_off, 1)
+            self._cells.append((lk, lv))
+
+    def update_thermals(self, sys_snap: SystemSnapshot) -> tuple[str, str | None]:
+        self._last_sys_snap = sys_snap
+        pal = self._palette
+        rows, board_t = self._collect_rows(sys_snap)
         sig = tuple(r[0] for r in rows)
         if sig != self._row_sig:
             self._row_sig = sig
-            while self._grid.count():
-                it = self._grid.takeAt(0)
-                w = it.widget()
-                if w is not None:
-                    w.hide()
-                    w.setParent(None)
-                    w.deleteLater()
-            self._cells.clear()
-            for idx, (k, _v, _c) in enumerate(rows):
-                r = idx // 2
-                c_off = (idx % 2) * 2
-                lk = QLabel(k)
-                lk.setFont(mono_font(8))
-                lv = QLabel("")
-                lv.setFont(mono_font(8, bold=True))
-                lv.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-                self._grid.addWidget(lk, r, c_off)
-                self._grid.addWidget(lv, r, c_off + 1)
-                self._grid.setColumnStretch(c_off, 1)
-                self._cells.append((lk, lv))
+            self._rebuild_grid(rows)
 
         for (lk, lv), (_k, val, col) in zip(self._cells, rows):
             set_style_cached(lk, f"color: {pal.text_muted};")
@@ -620,9 +686,9 @@ class ThermalsModuleBody(QWidget):
         self._palette = palette
         if self._last_sys_snap is not None:
             self.update_thermals(self._last_sys_snap)
-        else:
-            for lk, _lv in self._cells:
-                set_style_cached(lk, f"color: {palette.text_muted};")
+            return
+        for lk, _lv in self._cells:
+            set_style_cached(lk, f"color: {palette.text_muted};")
 
     def apply_theme(self, palette: ThemePalette) -> None:
         self.apply_design_and_theme(DESIGNS["romulus"], palette)
@@ -636,10 +702,18 @@ class ThermalsModuleBody(QWidget):
 class MemoryModuleBody(QWidget):
     """Phosphor segmented memory array + strict Free/Available/Cache/Swap telemetry."""
 
-    def __init__(self, palette: ThemePalette, has_swap: bool = True, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        palette: ThemePalette,
+        has_swap: bool = True,
+        parent: QWidget | None = None,
+        thresholds: AlertThresholds | None = None,
+    ) -> None:
         super().__init__(parent)
         self._palette = palette
+        self._thresholds = thresholds or AlertThresholds()
         self._last_avail_gib: float | None = None
+        self._last_total_gib: float = 0.0
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
 
         lay = QVBoxLayout(self)
@@ -663,6 +737,10 @@ class MemoryModuleBody(QWidget):
         self._breakdown.setFont(mono_font(8))
         lay.addWidget(self._breakdown)
 
+        lay.addWidget(self._build_swap_row(palette, has_swap))
+        self.apply_theme(palette)
+
+    def _build_swap_row(self, palette: ThemePalette, has_swap: bool) -> QWidget:
         self._swap_wrap = QWidget()
         sw_lay = QHBoxLayout(self._swap_wrap)
         sw_lay.setContentsMargins(0, 1, 0, 0)
@@ -676,9 +754,28 @@ class MemoryModuleBody(QWidget):
         sw_lay.addWidget(self._sw_bar, 1)
         sw_lay.addWidget(self._sw_val)
         self._swap_wrap.setVisible(has_swap)
-        lay.addWidget(self._swap_wrap)
+        return self._swap_wrap
 
-        self.apply_theme(palette)
+    def _effective_ram_hot_gib(self, total_gib: float) -> float:
+        base = self._thresholds.ram_avail_gib
+        if total_gib > 0:
+            return min(base, max(1.0, total_gib * 0.15))
+        return base
+
+    def _avail_color(self, avail_gib: float, total_gib: float, palette: ThemePalette) -> str:
+        hot_gib = self._effective_ram_hot_gib(total_gib)
+        warn_gib = max(hot_gib + 4.0, hot_gib * 2.0)
+        if avail_gib < hot_gib:
+            return palette.hot
+        if avail_gib < warn_gib:
+            return palette.warn
+        return palette.ok
+
+    def set_thresholds(self, thresholds: AlertThresholds) -> None:
+        self._thresholds = thresholds
+        if self._last_avail_gib is not None:
+            col = self._avail_color(self._last_avail_gib, self._last_total_gib, self._palette)
+            set_style_cached(self._avail, f"color: {col};")
 
     def update_memory(self, sys_snap: SystemSnapshot, animate: bool = True) -> tuple[str, str | None]:
         mem = sys_snap.memory
@@ -686,7 +783,8 @@ class MemoryModuleBody(QWidget):
 
         self._used.setText(f"USED {mem.used_app_gib:.1f} / {mem.total_gib:.1f} GiB ({mem.used_pct:.0f}%)")
         self._last_avail_gib = mem.available_gib
-        av_col = pal.hot if mem.available_gib < 4.0 else (pal.warn if mem.available_gib < 10.0 else pal.ok)
+        self._last_total_gib = mem.total_gib
+        av_col = self._avail_color(mem.available_gib, mem.total_gib, pal)
         self._avail.setText(f"AVAIL {mem.available_gib:.1f} GiB")
         set_style_cached(self._avail, f"color: {av_col};")
 
@@ -704,7 +802,7 @@ class MemoryModuleBody(QWidget):
             self._swap_wrap.setVisible(False)
 
         summary = f"{mem.used_app_gib:.1f}/{mem.total_gib:.0f}G · {mem.available_gib:.1f}G AVAIL"
-        alert = pal.hot if mem.available_gib < 4.0 else None
+        alert = pal.hot if mem.available_gib < self._effective_ram_hot_gib(mem.total_gib) else None
         return summary, alert
 
     def step_animation(self, dt: float, elapsed: float) -> bool:
@@ -723,7 +821,7 @@ class MemoryModuleBody(QWidget):
         self._bar.apply_theme(palette, bs)
         self._sw_bar.apply_theme(palette, bs)
         if self._last_avail_gib is not None:
-            av_col = palette.hot if self._last_avail_gib < 4.0 else (palette.warn if self._last_avail_gib < 10.0 else palette.ok)
+            av_col = self._avail_color(self._last_avail_gib, self._last_total_gib, palette)
             set_style_cached(self._avail, f"color: {av_col};")
 
     def apply_theme(self, palette: ThemePalette) -> None:
@@ -741,7 +839,6 @@ class BatteryModuleBody(QWidget):
     def __init__(self, palette: ThemePalette, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._palette = palette
-        self._last_avail_gib: float | None = None
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -753,74 +850,89 @@ class BatteryModuleBody(QWidget):
         lay.addWidget(self._info)
         self.apply_theme(palette)
 
-    def update_battery(self, animate: bool = True) -> tuple[str, str | None]:
-        pal = self._palette
-        bats = sorted(glob.glob("/sys/class/power_supply/BAT*"))
-        if bats:
-            caps: list[float] = []
-            statuses: list[str] = []
-            names: list[str] = []
-            weighted_now = 0.0
-            weighted_full = 0.0
-            can_weight = True
-            for bpath in bats:
-                bdir = Path(bpath)
-                cap_v = _read_float_sysfs(bdir / "capacity")
-                if cap_v is None:
-                    continue
-                cap_v = max(0.0, min(100.0, cap_v))
-                caps.append(cap_v)
-                names.append(bdir.name)
-                try:
-                    st = (bdir / "status").read_text(encoding="utf-8", errors="ignore").strip().upper()
-                except OSError:
-                    st = "UNKNOWN"
-                if st:
-                    statuses.append(st)
-                e_now = _read_float_sysfs(bdir / "energy_now")
-                e_full = _read_float_sysfs(bdir / "energy_full")
-                if e_now is None or e_full is None:
-                    e_now = _read_float_sysfs(bdir / "charge_now")
-                    e_full = _read_float_sysfs(bdir / "charge_full")
-                if e_now is not None and e_full is not None and e_full > 0.0:
-                    weighted_now += max(0.0, e_now)
-                    weighted_full += e_full
-                else:
-                    can_weight = False
-            if caps:
-                cap = (
-                    max(0.0, min(100.0, (weighted_now / weighted_full) * 100.0))
-                    if (can_weight and weighted_full > 0.0)
-                    else (sum(caps) / len(caps))
-                )
-                if "CHARGING" in statuses:
-                    status = "CHARGING"
-                elif "DISCHARGING" in statuses:
-                    status = "DISCHARGING"
-                elif statuses and all(s == "FULL" for s in statuses):
-                    status = "FULL"
-                else:
-                    status = next((s for s in statuses if s != "UNKNOWN"), "UNKNOWN")
-                col = pal.hot if cap <= 15 else (pal.warn if cap <= 30 else pal.ok)
-                self._bar.set_value(cap, color_start=pal.accent, color_end=col, animate=animate)
-                label_name = names[0] if len(names) == 1 else f"{len(names)} BATS"
-                self._info.setText(f"{label_name} · {status} · {cap:.0f}%")
-                return f"{cap:.0f}% · {status}", (pal.hot if cap <= 15 else None)
+    @staticmethod
+    def _read_single_sysfs_bat(bdir: Path) -> tuple[float, str, str, float | None, float | None] | None:
+        cap_v = _read_float_sysfs(bdir / "capacity")
+        if cap_v is None:
+            return None
+        cap_clamped = max(0.0, min(100.0, cap_v))
+        try:
+            status = (bdir / "status").read_text(encoding="utf-8", errors="ignore").strip().upper() or "UNKNOWN"
+        except OSError:
+            status = "UNKNOWN"
+        e_now = _read_float_sysfs(bdir / "energy_now")
+        e_full = _read_float_sysfs(bdir / "energy_full")
+        if e_now is None or e_full is None:
+            e_now = _read_float_sysfs(bdir / "charge_now")
+            e_full = _read_float_sysfs(bdir / "charge_full")
+        return cap_clamped, bdir.name, status, e_now, e_full
 
+    @staticmethod
+    def _combined_status(statuses: list[str]) -> str:
+        if "CHARGING" in statuses:
+            return "CHARGING"
+        if "DISCHARGING" in statuses:
+            return "DISCHARGING"
+        if statuses and all(s == "FULL" for s in statuses):
+            return "FULL"
+        return next((s for s in statuses if s != "UNKNOWN"), "UNKNOWN")
+
+    def _read_sysfs_battery(self) -> tuple[float, str, str] | None:
+        bats = sorted(glob.glob("/sys/class/power_supply/BAT*"))
+        if not bats:
+            return None
+        caps: list[float] = []
+        statuses: list[str] = []
+        names: list[str] = []
+        weighted_now, weighted_full, can_weight = 0.0, 0.0, True
+        for bpath in bats:
+            parsed = self._read_single_sysfs_bat(Path(bpath))
+            if parsed is None:
+                continue
+            cap_v, name, st, e_now, e_full = parsed
+            caps.append(cap_v)
+            names.append(name)
+            statuses.append(st)
+            if e_now is not None and e_full is not None and e_full > 0.0:
+                weighted_now += max(0.0, e_now)
+                weighted_full += e_full
+            else:
+                can_weight = False
+        if not caps:
+            return None
+        cap = (
+            max(0.0, min(100.0, (weighted_now / weighted_full) * 100.0))
+            if (can_weight and weighted_full > 0.0)
+            else (sum(caps) / len(caps))
+        )
+        label_name = names[0] if len(names) == 1 else f"{len(names)} BATS"
+        return cap, label_name, self._combined_status(statuses)
+
+    @staticmethod
+    def _read_psutil_battery() -> tuple[float, str, str] | None:
         try:
             import psutil
 
             bat = psutil.sensors_battery()
-            if bat is not None:
-                cap = max(0.0, min(100.0, float(bat.percent)))
-                status = "CHARGING" if bat.power_plugged else "DISCHARGING"
-                col = pal.hot if cap <= 15 else (pal.warn if cap <= 30 else pal.ok)
-                self._bar.set_value(cap, color_start=pal.accent, color_end=col, animate=animate)
-                self._info.setText(f"BATTERY · {status} · {cap:.0f}%")
-                return f"{cap:.0f}% · {status}", (pal.hot if cap <= 15 else None)
-        except Exception as exc:
+        except (ImportError, OSError, RuntimeError, ValueError) as exc:
             _LOG.debug("psutil.sensors_battery failed: %s", exc)
-        return "NO BATTERY", None
+            return None
+        if bat is None:
+            return None
+        cap = max(0.0, min(100.0, float(bat.percent)))
+        status = "CHARGING" if bat.power_plugged else "DISCHARGING"
+        return cap, "BATTERY", status
+
+    def update_battery(self, animate: bool = True) -> tuple[str, str | None]:
+        pal = self._palette
+        reading = self._read_sysfs_battery() or self._read_psutil_battery()
+        if reading is None:
+            return "NO BATTERY", None
+        cap, label_name, status = reading
+        col = pal.hot if cap <= 15 else (pal.warn if cap <= 30 else pal.ok)
+        self._bar.set_value(cap, color_start=pal.accent, color_end=col, animate=animate)
+        self._info.setText(f"{label_name} · {status} · {cap:.0f}%")
+        return f"{cap:.0f}% · {status}", (pal.hot if cap <= 15 else None)
 
     def step_animation(self, dt: float, elapsed: float) -> bool:
         return self._bar.step_animation(dt, elapsed)
@@ -879,9 +991,10 @@ class _MountRow(QFrame):
         self._lbl_fs.setText(f"[{m.fstype}]")
         self._lbl_u.setText(f"{m.used_gib:.0f}/{m.total_gib:.0f}G")
         self._lbl_f.setText(f"{m.free_gib:.0f}G FREE")
-        col = self._palette.hot if m.used_pct >= 90 else (self._palette.warn if m.used_pct >= 78 else self._palette.accent)
-        set_style_cached(self._lbl_f, f"color: {self._palette.ok if m.used_pct < 78 else col};")
-        self._bar.set_value(m.used_pct, color_start=self._palette.accent, color_end=col, animate=animate)
+        pal = self._palette
+        col = pal.hot if m.used_pct >= 90 else (pal.warn if m.used_pct >= 78 else pal.accent)
+        set_style_cached(self._lbl_f, f"color: {pal.ok if m.used_pct < 78 else col};")
+        self._bar.set_value(m.used_pct, color_start=pal.accent, color_end=col, animate=animate)
         self.setToolTip(f"{m.device} -> {m.mountpoint} (click to inspect folders)")
 
     def step_animation(self, dt: float, elapsed: float) -> bool:
@@ -897,16 +1010,16 @@ class _MountRow(QFrame):
     def mousePressEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton:
             event.accept()
-        else:
-            super().mousePressEvent(event)
+            return
+        super().mousePressEvent(event)
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
-        if event.button() == Qt.MouseButton.LeftButton:
-            if self.rect().contains(event.position().toPoint()):
-                self.clicked.emit(self._mp)
-            event.accept()
-        else:
+        if event.button() != Qt.MouseButton.LeftButton:
             super().mouseReleaseEvent(event)
+            return
+        if self.rect().contains(event.position().toPoint()):
+            self.clicked.emit(self._mp)
+        event.accept()
 
 
 class StorageIoModuleBody(QWidget):
@@ -914,9 +1027,16 @@ class StorageIoModuleBody(QWidget):
 
     mount_clicked = pyqtSignal(str)
 
-    def __init__(self, palette: ThemePalette, history_points: int = 48, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        palette: ThemePalette,
+        history_points: int = 48,
+        parent: QWidget | None = None,
+        thresholds: AlertThresholds | None = None,
+    ) -> None:
         super().__init__(parent)
         self._palette = palette
+        self._thresholds = thresholds or AlertThresholds()
         self._bar_style = "blocks"
         self._last_sto: StorageSnapshot | None = None
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
@@ -926,20 +1046,7 @@ class StorageIoModuleBody(QWidget):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(5)
-
-        top = QHBoxLayout()
-        top.setSpacing(8)
-        self._r_iops = QLabel("R 0 IOPS")
-        self._r_iops.setFont(mono_font(8, bold=True))
-        self._w_iops = QLabel("W 0 IOPS")
-        self._w_iops.setFont(mono_font(8, bold=True))
-        self._tput = QLabel("0.0 MB/s")
-        self._tput.setFont(mono_font(8))
-        top.addWidget(self._r_iops)
-        top.addWidget(self._w_iops)
-        top.addStretch(1)
-        top.addWidget(self._tput)
-        lay.addLayout(top)
+        lay.addLayout(self._build_header_row())
 
         self._scope = PhosphorScope(
             palette, max_points=history_points, height=28, max_val=None,
@@ -958,58 +1065,73 @@ class StorageIoModuleBody(QWidget):
         lay.addLayout(self._mwrap)
         self.apply_theme(palette)
 
+    def _build_header_row(self) -> QHBoxLayout:
+        top = QHBoxLayout()
+        top.setSpacing(8)
+        self._r_iops = QLabel("R 0 IOPS")
+        self._r_iops.setFont(mono_font(8, bold=True))
+        self._w_iops = QLabel("W 0 IOPS")
+        self._w_iops.setFont(mono_font(8, bold=True))
+        self._tput = QLabel("0.0 MB/s")
+        self._tput.setFont(mono_font(8))
+        top.addWidget(self._r_iops)
+        top.addWidget(self._w_iops)
+        top.addStretch(1)
+        top.addWidget(self._tput)
+        return top
+
+    def set_thresholds(self, thresholds: AlertThresholds) -> None:
+        self._thresholds = thresholds
+        if self._last_sto is not None:
+            self._render_storage(self._last_sto, animate=False)
+
     def update_storage(self, sto: StorageSnapshot, animate: bool = True) -> tuple[str, str | None]:
         self._last_sto = sto
         self._scope.push(sto.total_read_iops, sto.total_write_iops)
         return self._render_storage(sto, animate=animate)
 
-    def _render_storage(self, sto: StorageSnapshot, animate: bool = True) -> tuple[str, str | None]:
+    def _sync_disk_rows(self, count: int) -> None:
+        if len(self._disk_rows) == count:
+            return
+        _clear_layout_widgets(self._dgrid)
+        self._disk_rows.clear()
+        for r in range(count):
+            l1 = QLabel("")
+            l1.setFont(mono_font(8, bold=True))
+            l2 = QLabel("")
+            l2.setFont(mono_font(8))
+            l2.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            l3 = QLabel("")
+            l3.setFont(mono_font(8, bold=True))
+            l3.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            self._dgrid.addWidget(l1, r, 0)
+            self._dgrid.addWidget(l2, r, 1)
+            self._dgrid.addWidget(l3, r, 2)
+            self._dgrid.setColumnStretch(0, 2)
+            self._dgrid.setColumnStretch(1, 2)
+            self._disk_rows.append((l1, l2, l3))
+
+    def _update_disk_rows(self, sto: StorageSnapshot) -> str | None:
         pal = self._palette
-        tot_iops = sto.total_read_iops + sto.total_write_iops
-        self._r_iops.setText(f"R {sto.total_read_iops:5.0f} IOPS")
-        self._w_iops.setText(f"W {sto.total_write_iops:5.0f} IOPS")
-        self._tput.setText(f"R {sto.total_read_mb_s:.1f} · W {sto.total_write_mb_s:.1f} MB/s")
-
-        # Physical disks
-        if len(self._disk_rows) != len(sto.disks):
-            while self._dgrid.count():
-                it = self._dgrid.takeAt(0)
-                w = it.widget()
-                if w is not None:
-                    w.hide()
-                    w.setParent(None)
-                    w.deleteLater()
-            self._disk_rows.clear()
-            for r in range(len(sto.disks)):
-                l1 = QLabel("")
-                l1.setFont(mono_font(8, bold=True))
-                l2 = QLabel("")
-                l2.setFont(mono_font(8))
-                l2.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-                l3 = QLabel("")
-                l3.setFont(mono_font(8, bold=True))
-                l3.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-                self._dgrid.addWidget(l1, r, 0)
-                self._dgrid.addWidget(l2, r, 1)
-                self._dgrid.addWidget(l3, r, 2)
-                self._dgrid.setColumnStretch(0, 2)
-                self._dgrid.setColumnStretch(1, 2)
-                self._disk_rows.append((l1, l2, l3))
-
+        nvme_hot = self._thresholds.nvme_temp_c
+        nvme_warn = max(45.0, nvme_hot - 10.0)
+        alert: str | None = None
         for (l1, l2, l3), d in zip(self._disk_rows, sto.disks):
-            m = "990 PRO" if "990 PRO" in d.model else d.model.replace("Samsung SSD ", "")[:16]
-            l1.setText(f"{d.device} · {m}")
+            l1.setText(f"{d.device} · {_shorten_disk_model(d.model)}")
             set_style_cached(l1, f"color: {pal.text_secondary};")
             l2.setText(f"{d.total_iops:5.0f} IOPS · {d.total_mb_s:4.1f}M/s")
             set_style_cached(l2, f"color: {pal.accent if d.total_iops >= 120 else pal.text_muted};")
-            if d.temp_c is not None:
-                l3.setText(f"{d.temp_c:.0f}°C")
-                set_style_cached(l3, f"color: {thermal_color(d.temp_c, pal, 58, 70)};")
-            else:
+            if d.temp_c is None:
                 l3.setText("")
+                continue
+            l3.setText(f"{d.temp_c:.0f}°C")
+            set_style_cached(l3, f"color: {thermal_color(d.temp_c, pal, nvme_warn, nvme_hot)};")
+            if d.temp_c >= nvme_hot:
+                alert = pal.hot
+        return alert
 
-        # Mounts
-        mounts = sto.mounts[:4]
+    def _sync_mount_rows(self, mounts: list[MountMetrics], animate: bool) -> None:
+        pal = self._palette
         while len(self._mount_rows) < len(mounts):
             row = _MountRow(pal)
             row.apply_theme(pal, self._bar_style)
@@ -1025,10 +1147,20 @@ class StorageIoModuleBody(QWidget):
         for row, m in zip(self._mount_rows, mounts):
             row.update_mount(m, animate=animate)
 
+    def _render_storage(self, sto: StorageSnapshot, animate: bool = True) -> tuple[str, str | None]:
+        tot_iops = sto.total_read_iops + sto.total_write_iops
+        self._r_iops.setText(f"R {sto.total_read_iops:5.0f} IOPS")
+        self._w_iops.setText(f"W {sto.total_write_iops:5.0f} IOPS")
+        self._tput.setText(f"R {sto.total_read_mb_s:.1f} · W {sto.total_write_mb_s:.1f} MB/s")
+
+        self._sync_disk_rows(len(sto.disks))
+        alert = self._update_disk_rows(sto)
+        self._sync_mount_rows(sto.mounts[:4], animate)
+
         tot_free = sum(m.free_gib for m in sto.mounts)
         drv = f"{len(sto.disks)} DRV" if sto.disks else "VOLS"
         summary = f"{drv} · {tot_iops:.0f} IOPS · {tot_free:.0f}G FREE"
-        return summary, None
+        return summary, alert
 
     def step_animation(self, dt: float, elapsed: float) -> bool:
         d = self._scope.step_animation(dt, elapsed)
@@ -1076,20 +1208,7 @@ class NetworkModuleBody(QWidget):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(5)
-
-        top = QHBoxLayout()
-        top.setSpacing(8)
-        self._rx_lbl = QLabel("↓ 0.0 Mb/s")
-        self._rx_lbl.setFont(mono_font(8, bold=True))
-        self._tx_lbl = QLabel("↑ 0.0 Mb/s")
-        self._tx_lbl.setFont(mono_font(8, bold=True))
-        self._nic_lbl = QLabel("")
-        self._nic_lbl.setFont(mono_font(8))
-        top.addWidget(self._rx_lbl)
-        top.addWidget(self._tx_lbl)
-        top.addStretch(1)
-        top.addWidget(self._nic_lbl)
-        lay.addLayout(top)
+        lay.addLayout(self._build_top_row())
 
         self._scope = PhosphorScope(
             palette, max_points=history_points, height=28, max_val=None,
@@ -1105,14 +1224,62 @@ class NetworkModuleBody(QWidget):
         self._svc_lay.setSpacing(4)
         self._svc_lay.addStretch(1)
         lay.addWidget(self._svc_wrap)
-
         self.apply_theme(palette)
+
+    def _build_top_row(self) -> QHBoxLayout:
+        top = QHBoxLayout()
+        top.setSpacing(8)
+        self._rx_lbl = QLabel("↓ 0.0 Mb/s")
+        self._rx_lbl.setFont(mono_font(8, bold=True))
+        self._tx_lbl = QLabel("↑ 0.0 Mb/s")
+        self._tx_lbl.setFont(mono_font(8, bold=True))
+        self._nic_lbl = QLabel("")
+        self._nic_lbl.setFont(mono_font(8))
+        top.addWidget(self._rx_lbl)
+        top.addWidget(self._tx_lbl)
+        top.addStretch(1)
+        top.addWidget(self._nic_lbl)
+        return top
 
     def set_sample_interval(self, seconds: float) -> None:
         self._scope.set_sample_interval(seconds)
 
-    def update_network(self, net: NetworkSnapshot, animate: bool = True) -> tuple[str, str | None]:
+    def _svc_color(self, category: str, palette: ThemePalette) -> str:
+        if category == "LLM":
+            return palette.accent2
+        if category in ("DEV", "WEB"):
+            return palette.accent
+        if category == "MORE":
+            return palette.text_muted
+        return palette.text_secondary
+
+    def _rebuild_service_tags(self, net: NetworkSnapshot) -> None:
         pal = self._palette
+        self._svc_tags.clear()
+        self._empty_svc_lbl = None
+        _clear_layout_widgets(self._svc_lay)
+        if not net.services:
+            empty = QLabel("NO KNOWN LOCAL SERVICES LISTENING")
+            empty.setFont(mono_font(7))
+            set_style_cached(empty, f"color: {pal.text_muted}; background: transparent;")
+            self._empty_svc_lbl = empty
+            self._svc_lay.addWidget(empty)
+            self._svc_lay.addStretch(1)
+            return
+
+        for svc in net.services[:5]:
+            tag = StatusTag(f":{svc.port} {svc.label}", self._svc_color(svc.category, pal))
+            tag.setToolTip(f"Listening on {svc.addr}:{svc.port} [{svc.category}]")
+            self._svc_tags.append((tag, svc.category))
+            self._svc_lay.addWidget(tag)
+        if len(net.services) > 5:
+            more = StatusTag(f"+{len(net.services) - 5}", pal.text_muted)
+            more.setToolTip("\n".join(f"{s.addr}:{s.port} {s.label}" for s in net.services[5:]))
+            self._svc_tags.append((more, "MORE"))
+            self._svc_lay.addWidget(more)
+        self._svc_lay.addStretch(1)
+
+    def update_network(self, net: NetworkSnapshot, animate: bool = True) -> tuple[str, str | None]:
         self._rx_lbl.setText(f"↓ {net.total_rx_mbps:5.1f} Mb/s")
         self._tx_lbl.setText(f"↑ {net.total_tx_mbps:5.1f} Mb/s")
         self._scope.push(net.total_rx_mbps, net.total_tx_mbps)
@@ -1121,43 +1288,19 @@ class NetworkModuleBody(QWidget):
         if primary is not None:
             spd = ""
             if primary.link_mbps:
-                spd = f" · {primary.link_mbps / 1000.0:.1f}G" if primary.link_mbps >= 1000 else f" · {primary.link_mbps}M"
+                spd = (
+                    f" · {primary.link_mbps / 1000.0:.1f}G"
+                    if primary.link_mbps >= 1000
+                    else f" · {primary.link_mbps}M"
+                )
             self._nic_lbl.setText(f"{primary.name}{spd}")
         else:
             self._nic_lbl.setText("NO NIC")
 
-        # Update local listening service badges only when list changes
         sig = tuple((s.port, s.label, s.category) for s in net.services)
         if sig != self._svc_sig:
             self._svc_sig = sig
-            self._svc_tags.clear()
-            self._empty_svc_lbl = None
-            while self._svc_lay.count():
-                it = self._svc_lay.takeAt(0)
-                w = it.widget()
-                if w is not None:
-                    w.hide()
-                    w.setParent(None)
-                    w.deleteLater()
-            if not net.services:
-                empty = QLabel("NO KNOWN LOCAL SERVICES LISTENING")
-                empty.setFont(mono_font(7))
-                set_style_cached(empty, f"color: {pal.text_muted}; background: transparent;")
-                self._empty_svc_lbl = empty
-                self._svc_lay.addWidget(empty)
-            else:
-                for svc in net.services[:5]:
-                    col = pal.accent2 if svc.category == "LLM" else (pal.accent if svc.category in ("DEV", "WEB") else pal.text_secondary)
-                    tag = StatusTag(f":{svc.port} {svc.label}", col)
-                    tag.setToolTip(f"Listening on {svc.addr}:{svc.port} [{svc.category}]")
-                    self._svc_tags.append((tag, svc.category))
-                    self._svc_lay.addWidget(tag)
-                if len(net.services) > 5:
-                    more = StatusTag(f"+{len(net.services) - 5}", pal.text_muted)
-                    more.setToolTip("\n".join(f"{s.addr}:{s.port} {s.label}" for s in net.services[5:]))
-                    self._svc_tags.append((more, "MORE"))
-                    self._svc_lay.addWidget(more)
-            self._svc_lay.addStretch(1)
+            self._rebuild_service_tags(net)
 
         if_tag = primary.name if primary else "NET"
         svc_tag = f" · {len(net.services)} SVC" if net.services else ""
@@ -1178,15 +1321,7 @@ class NetworkModuleBody(QWidget):
         if self._empty_svc_lbl is not None:
             set_style_cached(self._empty_svc_lbl, f"color: {palette.text_muted}; background: transparent;")
         for tag, cat in self._svc_tags:
-            if cat == "LLM":
-                col = palette.accent2
-            elif cat in ("DEV", "WEB"):
-                col = palette.accent
-            elif cat == "MORE":
-                col = palette.text_muted
-            else:
-                col = palette.text_secondary
-            tag.set_tag_color(col)
+            tag.set_tag_color(self._svc_color(cat, palette))
 
     def apply_theme(self, palette: ThemePalette) -> None:
         self.apply_design_and_theme(DESIGNS["romulus"], palette)
@@ -1241,22 +1376,7 @@ class _ProcRow(QFrame):
             self._tag.setVisible(False)
 
         self._name.setText(entry.name[:16])
-        if mode == "ram":
-            v = entry.ram_gib
-            txt = f"{v:.1f}G" if v >= 1.0 else f"{v * 1024:.0f}M"
-            pct = (v / max(0.1, max_val)) * 100.0
-            col = pal.hot if v >= 16.0 else (pal.warn if v >= 8.0 else pal.accent)
-        elif mode == "cpu":
-            v = entry.cpu_pct
-            txt = f"{v:4.1f}%"
-            pct = min(100.0, v)
-            col = load_color(v, pal)
-        else:  # vram
-            v = entry.vram_mib / 1024.0
-            txt = f"{v:.1f}G" if v >= 1.0 else f"{entry.vram_mib:.0f}M"
-            pct = (entry.vram_mib / max(1.0, max_val)) * 100.0
-            col = pal.accent2
-
+        txt, pct, col = self._format_metric(entry, mode, max_val, pal)
         self._val.setText(txt)
         set_style_cached(self._val, f"color: {col};")
         self._bar.set_value(pct, color_start=pal.accent, color_end=col, animate=animate)
@@ -1265,6 +1385,20 @@ class _ProcRow(QFrame):
             f"RAM: {entry.ram_gib:.2f} GiB · CPU: {entry.cpu_pct:.1f}% · VRAM: {entry.vram_mib / 1024.0:.2f} GiB\n"
             f"{entry.cmd_short}\nRight-click for PID / Copy / Terminate"
         )
+
+    @staticmethod
+    def _format_metric(entry: TopProcessEntry, mode: str, max_val: float, pal: ThemePalette) -> tuple[str, float, str]:
+        if mode == "ram":
+            v = entry.ram_gib
+            txt = f"{v:.1f}G" if v >= 1.0 else f"{v * 1024:.0f}M"
+            col = pal.hot if v >= 16.0 else (pal.warn if v >= 8.0 else pal.accent)
+            return txt, (v / max(0.1, max_val)) * 100.0, col
+        if mode == "cpu":
+            v = entry.cpu_pct
+            return f"{v:4.1f}%", min(100.0, v), load_color(v, pal)
+        v = entry.vram_mib / 1024.0
+        txt = f"{v:.1f}G" if v >= 1.0 else f"{entry.vram_mib:.0f}M"
+        return txt, (entry.vram_mib / max(1.0, max_val)) * 100.0, pal.accent2
 
     def step_animation(self, dt: float, elapsed: float) -> bool:
         return self._bar.step_animation(dt, elapsed)
@@ -1277,29 +1411,90 @@ class _ProcRow(QFrame):
     def mousePressEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.RightButton:
             event.accept()
-        else:
-            super().mousePressEvent(event)
+            return
+        super().mousePressEvent(event)
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
-        if event.button() == Qt.MouseButton.RightButton and self._entry is not None:
-            if self.rect().contains(event.position().toPoint()):
-                e = self._entry
-                menu = QMenu(self)
-                menu.addAction(f"Copy PID ({e.pid})", lambda: self._copy(str(e.pid)))
-                menu.addAction("Copy Command", lambda: self._copy(e.cmd_short))
-                menu.addSeparator()
-                menu.addAction(f"Terminate {e.name} (SIGTERM)…", lambda: self._confirm_kill(e))
-                menu.exec(event.globalPosition().toPoint())
-                menu.deleteLater()
-            event.accept()
-        else:
+        if event.button() != Qt.MouseButton.RightButton or self._entry is None:
             super().mouseReleaseEvent(event)
+            return
+        if self.rect().contains(event.position().toPoint()):
+            e = self._entry
+            menu = QMenu(self)
+            menu.addAction(f"Copy PID ({e.pid})", lambda: self._copy(str(e.pid)))
+            menu.addAction("Copy Command", lambda: self._copy(e.cmd_short))
+            menu.addSeparator()
+            menu.addAction(f"Terminate {e.name} (SIGTERM)…", lambda: self._confirm_kill(e))
+            menu.exec(event.globalPosition().toPoint())
+            menu.deleteLater()
+        event.accept()
 
     @staticmethod
     def _copy(text: str) -> None:
         cb = QApplication.clipboard()
         if cb:
             cb.setText(text)
+
+    @staticmethod
+    def _strip_exe(name: str) -> str:
+        return name[:-4] if name.endswith(".exe") else name
+
+    @staticmethod
+    def _cmd_prefix_matches(live_cmd: str, exp_cmd: str, allow_truncated: bool = False) -> bool:
+        if not exp_cmd:
+            return False
+        if live_cmd == exp_cmd or live_cmd.startswith(exp_cmd + " "):
+            return True
+        return allow_truncated and len(exp_cmd) >= 40 and live_cmd.startswith(exp_cmd)
+
+    @classmethod
+    def _matches_expected_process(
+        cls, entry: TopProcessEntry, live_name: str, live_argv: list[str]
+    ) -> bool:
+        live_cmd = " ".join(live_argv).lower() if live_argv else live_name
+        exp_cmd = entry.cmd_short.strip().lower()
+        exp_exe = os.path.basename(exp_cmd.split()[0]).lower() if exp_cmd else ""
+        exp_base = cls._strip_exe(exp_exe)
+        if exp_cmd and (exp_base in _INTERP_NAMES or exp_base.startswith("python3.")):
+            return cls._cmd_prefix_matches(live_cmd, exp_cmd, allow_truncated=True)
+
+        if live_name and live_name == entry.name.strip().lower():
+            return True
+        live_exe = os.path.basename(live_argv[0]).lower() if live_argv else ""
+        if exp_base and exp_base in (cls._strip_exe(live_name), cls._strip_exe(live_exe)):
+            return True
+        return cls._cmd_prefix_matches(live_cmd, exp_cmd)
+
+    def _verify_live_process(self, entry: TopProcessEntry):
+        import psutil
+
+        try:
+            proc = psutil.Process(entry.pid)
+            exp_ct = float(getattr(entry, "create_time", 0.0) or 0.0)
+            if exp_ct > 0.0 and abs(float(proc.create_time()) - exp_ct) >= 1.0:
+                QMessageBox.warning(
+                    self,
+                    "Process Changed",
+                    f"PID {entry.pid} start time changed (PID reused); aborting SIGTERM.",
+                )
+                return None
+            live_name = (proc.name() or "").strip().lower()
+            try:
+                live_argv = [str(a) for a in (proc.cmdline() or []) if a]
+            except psutil.AccessDenied:
+                live_argv = []
+        except (psutil.Error, OSError) as exc:
+            QMessageBox.warning(self, "Terminate Failed", f"Could not verify PID {entry.pid}: {exc}")
+            return None
+
+        if not self._matches_expected_process(entry, live_name, live_argv):
+            QMessageBox.warning(
+                self,
+                "Process Changed",
+                f"PID {entry.pid} is now '{live_name}' instead of '{entry.name}'; aborting SIGTERM.",
+            )
+            return None
+        return proc
 
     def _confirm_kill(self, entry: TopProcessEntry) -> None:
         if entry.pid <= 1 or entry.pid == os.getpid():
@@ -1312,73 +1507,20 @@ class _ProcRow(QFrame):
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
             QMessageBox.StandardButton.Cancel,
         )
-        if ans == QMessageBox.StandardButton.Yes:
-            # Guard against PID reuse while the confirmation dialog was open; fail CLOSED on inspection errors.
-            try:
-                import psutil
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        proc = self._verify_live_process(entry)
+        if proc is None:
+            return
+        import psutil
 
-                proc = psutil.Process(entry.pid)
-                exp_ct = float(getattr(entry, "create_time", 0.0) or 0.0)
-                if exp_ct > 0.0:
-                    live_ct = float(proc.create_time())
-                    if abs(live_ct - exp_ct) >= 1.0:
-                        QMessageBox.warning(
-                            self,
-                            "Process Changed",
-                            f"PID {entry.pid} start time changed (PID reused); aborting SIGTERM.",
-                        )
-                        return
-                live_name = (proc.name() or "").strip().lower()
-                try:
-                    live_argv = [str(a) for a in (proc.cmdline() or []) if a]
-                except psutil.AccessDenied:
-                    live_argv = []
-            except (psutil.Error, OSError) as exc:
-                QMessageBox.warning(self, "Terminate Failed", f"Could not verify PID {entry.pid}: {exc}")
-                return
-
-            live_exe = os.path.basename(live_argv[0]).lower() if live_argv else ""
-            live_cmd = " ".join(live_argv).lower() if live_argv else live_name
-            exp_name = entry.name.strip().lower()
-            exp_cmd = entry.cmd_short.strip().lower()
-            exp_parts = exp_cmd.split() if exp_cmd else []
-            exp_exe = os.path.basename(exp_parts[0]).lower() if exp_parts else ""
-
-            def _strip_exe(s: str) -> str:
-                return s[:-4] if s.endswith(".exe") else s
-
-            exp_base = _strip_exe(exp_exe)
-            live_base = _strip_exe(live_exe)
-            live_name_base = _strip_exe(live_name)
-            interp_names = {"python", "python3", "bash", "sh", "zsh", "dash", "env", "node", "ruby", "perl", "wine", "wine64"}
-            is_interp = exp_base in interp_names or exp_base.startswith("python3.")
-
-            if is_interp and exp_cmd:
-                matches = bool(
-                    live_cmd == exp_cmd
-                    or live_cmd.startswith(exp_cmd + " ")
-                    or (len(exp_cmd) >= 40 and live_cmd.startswith(exp_cmd))
-                )
+        try:
+            if IS_WINDOWS:
+                proc.terminate()
             else:
-                matches = bool(
-                    (live_name and live_name == exp_name)
-                    or (exp_base and (exp_base == live_name_base or exp_base == live_base))
-                    or (exp_cmd and (live_cmd == exp_cmd or live_cmd.startswith(exp_cmd + " ")))
-                )
-            if not matches:
-                QMessageBox.warning(
-                    self,
-                    "Process Changed",
-                    f"PID {entry.pid} is now '{live_name}' instead of '{entry.name}'; aborting SIGTERM.",
-                )
-                return
-            try:
-                if IS_WINDOWS:
-                    proc.terminate()
-                else:
-                    os.kill(entry.pid, signal.SIGTERM)
-            except (psutil.Error, OSError) as exc:
-                QMessageBox.warning(self, "Terminate Failed", f"Could not signal PID {entry.pid}: {exc}")
+                os.kill(entry.pid, signal.SIGTERM)
+        except (psutil.Error, OSError) as exc:
+            QMessageBox.warning(self, "Terminate Failed", f"Could not signal PID {entry.pid}: {exc}")
 
 
 class TopProcessesDccModuleBody(QWidget):
@@ -1390,7 +1532,7 @@ class TopProcessesDccModuleBody(QWidget):
         super().__init__(parent)
         self._palette = palette
         self._bar_style = "blocks"
-        self._mode = "ram"  # "ram" | "cpu" | "vram"
+        self._mode = "ram"
         self._last_snap: ProcessDccSnapshot | None = None
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
 
@@ -1405,23 +1547,7 @@ class TopProcessesDccModuleBody(QWidget):
         self._dcc_bar.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self._dcc_bar.setVisible(False)
         lay.addWidget(self._dcc_bar)
-
-        ctrl = QHBoxLayout()
-        ctrl.setSpacing(4)
-        self._btns: dict[str, QPushButton] = {}
-        for key, lbl in (("ram", "RAM"), ("cpu", "CPU"), ("vram", "VRAM")):
-            b = QPushButton(lbl)
-            b.setCheckable(True)
-            b.setChecked(key == self._mode)
-            b.setFixedHeight(19)
-            b.clicked.connect(lambda _c, k=key: self.set_sort_mode(k))
-            self._btns[key] = b
-            ctrl.addWidget(b)
-        ctrl.addStretch(1)
-        self._shader_tag = StatusTag("", palette.warn)
-        self._shader_tag.setVisible(False)
-        ctrl.addWidget(self._shader_tag)
-        lay.addLayout(ctrl)
+        lay.addLayout(self._build_controls(palette))
 
         self._rows: list[_ProcRow] = []
         for _ in range(6):
@@ -1444,8 +1570,25 @@ class TopProcessesDccModuleBody(QWidget):
         self._cache_btn.clicked.connect(self.reclaim_requested.emit)
         self._cache_btn.setVisible(False)
         lay.addWidget(self._cache_btn)
-
         self.apply_theme(palette)
+
+    def _build_controls(self, palette: ThemePalette) -> QHBoxLayout:
+        ctrl = QHBoxLayout()
+        ctrl.setSpacing(4)
+        self._btns: dict[str, QPushButton] = {}
+        for key, lbl in (("ram", "RAM"), ("cpu", "CPU"), ("vram", "VRAM")):
+            b = QPushButton(lbl)
+            b.setCheckable(True)
+            b.setChecked(key == self._mode)
+            b.setFixedHeight(19)
+            b.clicked.connect(lambda _c, k=key: self.set_sort_mode(k))
+            self._btns[key] = b
+            ctrl.addWidget(b)
+        ctrl.addStretch(1)
+        self._shader_tag = StatusTag("", palette.warn)
+        self._shader_tag.setVisible(False)
+        ctrl.addWidget(self._shader_tag)
+        return ctrl
 
     def set_sort_mode(self, mode: str) -> None:
         if mode not in ("ram", "cpu", "vram"):
@@ -1476,32 +1619,33 @@ class TopProcessesDccModuleBody(QWidget):
                 row.setVisible(False)
         self._empty_lbl.setVisible(len(items) == 0)
 
+    def _update_dcc_banner(self, snap: ProcessDccSnapshot) -> None:
+        pal = self._palette
+        if not snap.active_dccs:
+            self._dcc_bar.setVisible(False)
+            return
+        parts = []
+        for d in snap.active_dccs[:3]:
+            inst = f"×{d.instances}" if d.instances > 1 else ""
+            mem_s = f"{d.ram_gib:.1f}G" if d.ram_gib >= 0.5 else f"{d.vram_mib / 1024.0:.1f}G V"
+            parts.append(f"{d.app.upper()}{inst} [{d.role} · {mem_s}]")
+        self._dcc_bar.setText("✦ DCC // " + " · ".join(parts))
+        set_style_cached(
+            self._dcc_bar,
+            f"color: {pal.ok}; background: {hex_rgba(pal.ok, 0.13)};"
+            f"border-left: 3px solid {pal.ok}; padding: 2px 6px;",
+        )
+        self._dcc_bar.setVisible(True)
+
     def update_processes(self, snap: ProcessDccSnapshot, animate: bool = True) -> tuple[str, str | None]:
         self._last_snap = snap
         pal = self._palette
+        self._update_dcc_banner(snap)
 
-        if snap.active_dccs:
-            parts = []
-            for d in snap.active_dccs[:3]:
-                inst = f"×{d.instances}" if d.instances > 1 else ""
-                mem_s = f"{d.ram_gib:.1f}G" if d.ram_gib >= 0.5 else f"{d.vram_mib / 1024.0:.1f}G V"
-                parts.append(f"{d.app.upper()}{inst} [{d.role} · {mem_s}]")
-            self._dcc_bar.setText("✦ DCC // " + " · ".join(parts))
-            set_style_cached(
-                self._dcc_bar,
-                f"color: {pal.ok}; background: {hex_rgba(pal.ok, 0.13)};"
-                f"border-left: 3px solid {pal.ok}; padding: 2px 6px;",
-            )
-            self._dcc_bar.setVisible(True)
-        else:
-            self._dcc_bar.setVisible(False)
-
+        self._shader_tag.setVisible(snap.shader_workers > 0)
         if snap.shader_workers > 0:
             self._shader_tag.setText(f"SHADERS ×{snap.shader_workers}")
             self._shader_tag.set_tag_color(pal.warn)
-            self._shader_tag.setVisible(True)
-        else:
-            self._shader_tag.setVisible(False)
 
         self._render_rows(snap, animate=animate)
 
@@ -1515,12 +1659,10 @@ class TopProcessesDccModuleBody(QWidget):
         if snap.active_dccs:
             top_d = snap.active_dccs[0]
             s_sh = f" · SHADERS×{snap.shader_workers}" if snap.shader_workers > 0 else ""
-            summary = f"DCC: {top_d.app.upper()} {top_d.ram_gib:.1f}G{s_sh}"
-            return summary, None
+            return f"DCC: {top_d.app.upper()} {top_d.ram_gib:.1f}G{s_sh}", None
         if snap.top_ram:
             top_p = snap.top_ram[0]
-            summary = f"TOP: {top_p.name.upper()[:11]} {top_p.ram_gib:.1f}G"
-            return summary, None
+            return f"TOP: {top_p.name.upper()[:11]} {top_p.ram_gib:.1f}G", None
         return "IDLE", None
 
     def step_animation(self, dt: float, elapsed: float) -> bool:
@@ -1536,777 +1678,17 @@ class TopProcessesDccModuleBody(QWidget):
         self._empty_lbl.setStyleSheet(f"color: {palette.text_muted};")
         for r in self._rows:
             r.apply_theme(palette, design.bar_style)
-        if self._last_snap is not None:
-            if self._last_snap.active_dccs:
-                set_style_cached(
-                    self._dcc_bar,
-                    f"color: {palette.ok}; background: {hex_rgba(palette.ok, 0.13)};"
-                    f"border-left: 3px solid {palette.ok}; padding: 2px 6px;",
-                )
-            if self._last_snap.shader_workers > 0:
-                self._shader_tag.set_tag_color(palette.warn)
-            self._render_rows(self._last_snap, animate=False)
-
-    def apply_theme(self, palette: ThemePalette) -> None:
-        self.apply_design_and_theme(DESIGNS["romulus"], palette)
-
-
-# ==============================================================================
-# 7. DISK SPACE BREAKDOWN MODULE (Lazy-loaded on expand!)
-# ==============================================================================
-
-
-_DETACHED_WORKERS: list[QThread] = []
-
-
-def _retire_qthread(worker: QThread | None, wait_ms: int = 800) -> None:
-    """Cancel and wait on a QThread; if still running, detach from parent so Qt never aborts on widget destroy."""
-    if worker is None:
-        return
-    for sig_name in ("finished_entries", "loaded"):
-        sig = getattr(worker, sig_name, None)
-        if sig is not None:
-            try:
-                sig.disconnect()
-            except (TypeError, RuntimeError):
-                pass
-    cancel_fn = getattr(worker, "cancel", None)
-    if callable(cancel_fn):
-        cancel_fn()
-    if worker.isRunning():
-        worker.wait(wait_ms)
-    if worker.isRunning():
-        worker.setParent(None)
-        if worker not in _DETACHED_WORKERS:
-            _DETACHED_WORKERS.append(worker)
-
-        cleaned = False
-
-        def _cleanup(w: QThread = worker) -> None:
-            nonlocal cleaned
-            if cleaned:
-                return
-            cleaned = True
-            if w in _DETACHED_WORKERS:
-                _DETACHED_WORKERS.remove(w)
-            w.deleteLater()
-
-        worker.finished.connect(_cleanup)
-        if not worker.isRunning():
-            _cleanup()
-    else:
-        worker.deleteLater()
-
-
-class _ScanWorker(QThread):
-    finished_entries = pyqtSignal(str, list)
-
-    def __init__(self, mode: str, target_path: str = "", parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self._mode = mode
-        self._target = target_path
-        self.cancel_event = threading.Event()
-
-    def cancel(self) -> None:
-        self.cancel_event.set()
-
-    def run(self) -> None:
-        if self._mode == "hotspots":
-            entries = DiskUsageScanner.scan_hotspots(self.cancel_event)
-            if not self.cancel_event.is_set():
-                self.finished_entries.emit("hotspots", entries)
-        elif self._mode == "reclaim":
-            items = DiskUsageScanner.scan_reclaimable(self.cancel_event)
-            if not self.cancel_event.is_set():
-                self.finished_entries.emit("reclaim", items)
-        else:
-            entries = DiskUsageScanner.scan_directory(self._target, self.cancel_event, limit=30)
-            if not self.cancel_event.is_set():
-                self.finished_entries.emit(self._target, entries)
-
-
-class _ReclaimRow(QFrame):
-    """Read-only reclaimable space candidate row with 1-click copy-to-clipboard command."""
-
-    command_copied = pyqtSignal(str)
-
-    def __init__(self, item: ReclaimItem, max_bytes: int, palette: ThemePalette, bar_style: str = "blocks") -> None:
-        super().__init__()
-        self._item = item
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        self.setToolTip(f"Safe cleanup command (click to copy):\n{item.command}")
-
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(4, 3, 4, 3)
-        lay.setSpacing(2)
-
-        top = QHBoxLayout()
-        top.setSpacing(5)
-        tag_col = (
-            palette.warn
-            if item.category == "KERNEL"
-            else (palette.ok if item.category == "DCC" else (palette.accent2 if item.category == "APT" else palette.accent))
-        )
-        top.addWidget(StatusTag(item.category, tag_col))
-
-        nm = QLabel(item.label)
-        nm.setFont(mono_font(8, bold=True))
-        nm.setStyleSheet(f"color: {palette.text_primary};")
-        top.addWidget(nm, 1)
-
-        sz_txt = f"≥ {fmt_bytes(item.size_bytes)}" if item.truncated else fmt_bytes(item.size_bytes)
-        sz = QLabel(sz_txt)
-        sz.setFont(mono_font(8, bold=True))
-        sz.setStyleSheet(f"color: {palette.warn};")
-        if item.truncated:
-            sz.setToolTip("Lower bound: scan capped at entry limit for speed")
-        top.addWidget(sz)
-
-        btn_cp = QPushButton("COPY CMD")
-        btn_cp.setFixedHeight(17)
-        btn_cp.clicked.connect(self._copy_cmd)
-        top.addWidget(btn_cp)
-        lay.addLayout(top)
-
-        sub = QLabel(f"$ {item.command}   ({item.detail})")
-        sub.setFont(mono_font(7))
-        sub.setMinimumWidth(0)
-        sub.setStyleSheet(f"color: {palette.text_muted};")
-        lay.addWidget(sub)
-
-        bar = PhosphorBar(palette, height=5, segments=22, bar_style=bar_style)
-        rel = (item.size_bytes / max_bytes * 100.0) if max_bytes > 0 else 0.0
-        bar.set_value(rel, color_start=palette.accent, color_end=palette.warn, animate=False)
-        lay.addWidget(bar)
-
-        self.setStyleSheet(f"_ReclaimRow:hover {{ background: {hex_rgba(palette.warn, 0.12)}; }}")
-
-    def _copy_cmd(self) -> None:
-        cb = QApplication.clipboard()
-        if cb:
-            cb.setText(self._item.command)
-        self.command_copied.emit(self._item.command)
-
-    def mousePressEvent(self, event) -> None:  # noqa: N802
-        if event.button() == Qt.MouseButton.LeftButton:
-            event.accept()
-        else:
-            super().mousePressEvent(event)
-
-    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
-        if event.button() == Qt.MouseButton.LeftButton:
-            if self.rect().contains(event.position().toPoint()):
-                self._copy_cmd()
-            event.accept()
-        else:
-            super().mouseReleaseEvent(event)
-
-
-class _UsageRow(QFrame):
-    drill_requested = pyqtSignal(str)
-
-    def __init__(self, entry: DirEntryUsage, max_bytes: int, total_bytes: int, palette: ThemePalette, bar_style: str = "blocks") -> None:
-        super().__init__()
-        self._entry = entry
-        self.setCursor(Qt.CursorShape.PointingHandCursor if entry.is_dir else Qt.CursorShape.ArrowCursor)
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(4, 3, 4, 3)
-        lay.setSpacing(2)
-
-        top = QHBoxLayout()
-        top.setSpacing(5)
-        if entry.category:
-            top.addWidget(StatusTag(entry.category, palette.accent2 if entry.category == "LLM" else palette.accent))
-        else:
-            ic = QLabel("▸" if entry.is_dir else "·")
-            ic.setFont(mono_font(8, bold=True))
-            ic.setStyleSheet(f"color: {palette.accent if entry.is_dir else palette.text_muted};")
-            top.addWidget(ic)
-
-        nm = QLabel(entry.name)
-        nm.setFont(mono_font(8, bold=entry.is_dir))
-        nm.setStyleSheet(f"color: {palette.text_primary};")
-        nm.setToolTip(entry.path)
-        top.addWidget(nm, 1)
-
-        pct = (entry.size_bytes / total_bytes * 100.0) if total_bytes > 0 else 0.0
-        sz_txt = f"≥ {fmt_bytes(entry.size_bytes)}" if entry.truncated else fmt_bytes(entry.size_bytes)
-        sz = QLabel(sz_txt)
-        sz.setFont(mono_font(8, bold=True))
-        sz.setStyleSheet(f"color: {palette.accent};")
-        if entry.truncated:
-            sz.setToolTip("Lower bound: scan capped at entry limit for speed")
-        pl = QLabel(f"~{pct:4.1f}%" if entry.truncated else f"{pct:4.1f}%")
-        pl.setFont(mono_font(8))
-        pl.setStyleSheet(f"color: {palette.text_muted};")
-        top.addWidget(sz)
-        top.addWidget(pl)
-        lay.addLayout(top)
-
-        bar = PhosphorBar(palette, height=5, segments=22, bar_style=bar_style)
-        rel = (entry.size_bytes / max_bytes * 100.0) if max_bytes > 0 else 0.0
-        bar.set_value(rel, color_start=palette.accent, color_end=palette.accent2, animate=False)
-        lay.addWidget(bar)
-
-        self.setStyleSheet(f"_UsageRow:hover {{ background: {hex_rgba(palette.accent, 0.12)}; }}")
-
-    def mousePressEvent(self, event) -> None:  # noqa: N802
-        if event.button() in (Qt.MouseButton.LeftButton, Qt.MouseButton.RightButton):
-            event.accept()
-        else:
-            super().mousePressEvent(event)
-
-    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
-        if event.button() == Qt.MouseButton.LeftButton and self._entry.is_dir:
-            if self.rect().contains(event.position().toPoint()):
-                self.drill_requested.emit(self._entry.path)
-            event.accept()
-        elif event.button() == Qt.MouseButton.RightButton:
-            if self.rect().contains(event.position().toPoint()):
-                menu = QMenu(self)
-                if self._entry.is_dir:
-                    menu.addAction("Inspect Inside", lambda: self.drill_requested.emit(self._entry.path))
-                menu.addAction("Open in File Manager", self._open_fm)
-                menu.addAction("Copy Path", self._copy_path)
-                menu.exec(event.globalPosition().toPoint())
-                menu.deleteLater()
-            event.accept()
-        else:
-            super().mouseReleaseEvent(event)
-
-    def _open_fm(self) -> None:
-        target = self._entry.path if self._entry.is_dir else os.path.dirname(self._entry.path)
-        open_path(target)
-
-    def _copy_path(self) -> None:
-        cb = QApplication.clipboard()
-        if cb:
-            cb.setText(self._entry.path)
-
-
-class DiskBreakdownModuleBody(QWidget):
-    """Collapsible disk space explorer: Hotspots + clickable directory drill-down."""
-
-    summary_changed = pyqtSignal(str)
-
-    def __init__(self, palette: ThemePalette, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self._palette = palette
-        self._bar_style = "blocks"
-        self._mode = "hotspots"
-        self._current_path = str(Path.home())
-        self._worker: _ScanWorker | None = None
-        self._last_entries: list[DirEntryUsage] = []
-        self._last_reclaim: list[ReclaimItem] = []
-        self._has_scanned = False
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(5)
-
-        ctrl = QHBoxLayout()
-        ctrl.setSpacing(4)
-        self._btn_hot = QPushButton("HOTSPOTS")
-        self._btn_hot.setCheckable(True)
-        self._btn_hot.setChecked(True)
-        self._btn_hot.clicked.connect(self.show_hotspots)
-
-        self._btn_reclaim = QPushButton("RECLAIM")
-        self._btn_reclaim.setCheckable(True)
-        self._btn_reclaim.setToolTip("Safe reclaimable space advisor (old kernels, APT/pip caches, logs — read-only copyable commands)")
-        self._btn_reclaim.clicked.connect(self.show_reclaimable)
-
-        self._btn_home = QPushButton("~ HOME")
-        self._btn_home.clicked.connect(lambda: self.explore_path(str(Path.home())))
-
-        root_dir = (os.environ.get("SystemDrive", "C:") + "\\") if IS_WINDOWS else "/"
-        self._btn_root = QPushButton("C:\\ ROOT" if IS_WINDOWS else "/ ROOT")
-        self._btn_root.clicked.connect(lambda: self.explore_path(root_dir))
-
-        self._btn_up = QPushButton("↑ UP")
-        self._btn_up.setVisible(False)
-        self._btn_up.clicked.connect(self._go_up)
-
-        self._btn_re = QPushButton("↻")
-        self._btn_re.setFixedWidth(24)
-        self._btn_re.clicked.connect(self.rescan)
-
-        for b in (self._btn_hot, self._btn_reclaim, self._btn_home, self._btn_root, self._btn_up):
-            ctrl.addWidget(b)
-        ctrl.addStretch(1)
-        ctrl.addWidget(self._btn_re)
-        lay.addLayout(ctrl)
-
-        self._path_lbl = QLabel("Expand to scan LLM caches, games, repos & directories…")
-        self._path_lbl.setFont(mono_font(8))
-        self._path_lbl.setMinimumWidth(0)
-        lay.addWidget(self._path_lbl)
-
-        self._scroll = QScrollArea()
-        self._scroll.setWidgetResizable(True)
-        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self._scroll.setFrameShape(QFrame.Shape.NoFrame)
-        self._scroll.setFixedHeight(250)
-        self._scroll.viewport().setAutoFillBackground(False)
-
-        self._host = QWidget()
-        self._host.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        self._list_lay = QVBoxLayout(self._host)
-        self._list_lay.setContentsMargins(0, 0, 2, 0)
-        self._list_lay.setSpacing(2)
-        self._list_lay.addStretch(1)
-        self._scroll.setWidget(self._host)
-        lay.addWidget(self._scroll)
-
-        self.apply_theme(palette)
-
-    def ensure_loaded(self) -> None:
-        if not self._has_scanned:
-            self.show_hotspots()
-
-    def _start(self, mode: str, path: str = "") -> None:
-        if self._worker is not None:
-            _retire_qthread(self._worker, wait_ms=0)
-            self._worker = None
-        self._has_scanned = True
-        self.summary_changed.emit("SCANNING…")
-        w = _ScanWorker(mode, path, self)
-        w.finished_entries.connect(self._on_done)
-        self._worker = w
-        w.start()
-
-    def show_hotspots(self) -> None:
-        self._mode = "hotspots"
-        self._btn_hot.setChecked(True)
-        self._btn_reclaim.setChecked(False)
-        self._btn_up.setVisible(False)
-        self._path_lbl.setStyleSheet(f"color: {self._palette.text_muted};")
-        self._path_lbl.setText("HOTSPOTS // LLM, GAMES, FLATPAK, REPOS, /VAR, /USR")
-        self._start("hotspots")
-
-    def show_reclaimable(self) -> None:
-        self._mode = "reclaim"
-        self._btn_hot.setChecked(False)
-        self._btn_reclaim.setChecked(True)
-        self._btn_up.setVisible(False)
-        self._path_lbl.setStyleSheet(f"color: {self._palette.text_muted};")
-        self._path_lbl.setText("RECLAIM ADVISOR // CLICK ANY ROW TO COPY SAFE CLEANUP CMD")
-        self._start("reclaim")
-
-    def explore_path(self, path: str) -> None:
-        self._mode = "dir"
-        self._current_path = os.path.abspath(os.path.expanduser(path))
-        self._btn_hot.setChecked(False)
-        self._btn_reclaim.setChecked(False)
-        p = Path(self._current_path)
-        self._btn_up.setVisible(p.parent != p)
-        self._path_lbl.setStyleSheet(f"color: {self._palette.text_muted};")
-        self._path_lbl.setText(f"DIR // {self._current_path}")
-        self._start("dir", self._current_path)
-
-    def _go_up(self) -> None:
-        p = Path(self._current_path)
-        self.explore_path(str(p.parent))
-
-    def rescan(self) -> None:
-        if self._mode == "hotspots":
-            self.show_hotspots()
-        elif self._mode == "reclaim":
-            self.show_reclaimable()
-        else:
-            self.explore_path(self._current_path)
-
-    def _on_done(self, label: str, entries: list) -> None:
-        if label == "reclaim":
-            self._last_reclaim = entries
-            self._render_reclaim()
-        else:
-            self._last_entries = entries
-            self._render()
-
-    def _on_reclaim_copied(self, cmd: str) -> None:
-        self._path_lbl.setText(f"COPIED TO CLIPBOARD: {cmd}")
-        self._path_lbl.setStyleSheet(f"color: {self._palette.ok};")
-
-    def _render_reclaim(self) -> None:
-        while self._list_lay.count():
-            it = self._list_lay.takeAt(0)
-            w = it.widget()
-            if w is not None:
-                w.hide()
-                w.setParent(None)
-                w.deleteLater()
-
-        items = self._last_reclaim
-        tot = sum(x.size_bytes for x in items)
-        any_trunc = any(x.truncated for x in items)
-        mx = max((x.size_bytes for x in items), default=1)
-        prefix = "≥ " if any_trunc else ""
-        self.summary_changed.emit(f"RECLAIM {prefix}{fmt_bytes(tot)} ({len(items)})")
-
-        if not items:
-            lbl = QLabel("System is clean — no major reclaimable caches or old kernels found.")
-            lbl.setFont(mono_font(8))
-            lbl.setStyleSheet(f"color: {self._palette.ok}; padding: 10px;")
-            self._list_lay.addWidget(lbl)
-        else:
-            for item in items:
-                row = _ReclaimRow(item, mx, self._palette, bar_style=self._bar_style)
-                row.command_copied.connect(self._on_reclaim_copied)
-                self._list_lay.addWidget(row)
-        self._list_lay.addStretch(1)
-
-    def _render(self) -> None:
-        while self._list_lay.count():
-            it = self._list_lay.takeAt(0)
-            w = it.widget()
-            if w is not None:
-                w.hide()
-                w.setParent(None)
-                w.deleteLater()
-
-        entries = self._last_entries
-        tot = sum(e.size_bytes for e in entries)
-        any_trunc = any(e.truncated for e in entries)
-        mx = max((e.size_bytes for e in entries), default=1)
-        prefix = "≥ " if any_trunc else ""
-        self.summary_changed.emit(f"{len(entries)} ITEMS · {prefix}{fmt_bytes(tot)}")
-
-        if not entries:
-            lbl = QLabel("No readable entries here.")
-            lbl.setFont(mono_font(8))
-            lbl.setStyleSheet(f"color: {self._palette.text_muted}; padding: 10px;")
-            self._list_lay.addWidget(lbl)
-        else:
-            for e in entries:
-                row = _UsageRow(e, mx, tot, self._palette, bar_style=self._bar_style)
-                row.drill_requested.connect(self.explore_path)
-                self._list_lay.addWidget(row)
-        self._list_lay.addStretch(1)
-
-    def shutdown(self) -> None:
-        if self._worker is not None:
-            _retire_qthread(self._worker, wait_ms=800)
-            self._worker = None
-
-    def apply_design_and_theme(self, design: UIDesignSpec, palette: ThemePalette) -> None:
-        self._palette = palette
-        self._bar_style = design.bar_style
-        self._path_lbl.setStyleSheet(f"color: {palette.text_muted};")
-        if self._mode == "reclaim" and self._last_reclaim:
-            self._render_reclaim()
-        elif self._last_entries:
-            self._render()
-
-    def apply_theme(self, palette: ThemePalette) -> None:
-        self.apply_design_and_theme(DESIGNS["romulus"], palette)
-
-
-# ==============================================================================
-# 8. INSTALLED PACKAGES MODULE (Lazy-loaded, auto-adapted to detected managers!)
-# ==============================================================================
-
-
-class _PkgWorker(QThread):
-    loaded = pyqtSignal(object)
-
-    def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.cancel_event = threading.Event()
-
-    def cancel(self) -> None:
-        self.cancel_event.set()
-
-    def run(self) -> None:
-        inv = PackageCollector.collect_all(cancel=self.cancel_event)
-        if not self.cancel_event.is_set():
-            self.loaded.emit(inv)
-
-
-class _PkgModel(QAbstractTableModel):
-    COLUMNS = ("PACKAGE", "VERSION", "SIZE")
-
-    def __init__(self, palette: ThemePalette, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self._palette = palette
-        self._rows: list[PackageEntry] = []
-        self._max_kb = 1
-
-    def set_rows(self, rows: list[PackageEntry]) -> None:
-        self.beginResetModel()
-        self._rows = rows
-        self._max_kb = max((r.size_kb for r in rows), default=1) or 1
-        self.endResetModel()
-
-    def set_palette(self, palette: ThemePalette) -> None:
-        self._palette = palette
-        if self._rows:
-            self.dataChanged.emit(self.index(0, 0), self.index(len(self._rows) - 1, 2))
-
-    def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:  # noqa: N802
-        return 0 if parent.isValid() else len(self._rows)
-
-    def columnCount(self, parent: QModelIndex = QModelIndex()) -> int:  # noqa: N802
-        return 3
-
-    def headerData(self, section: int, orientation: Qt.Orientation, role: int = Qt.ItemDataRole.DisplayRole):  # noqa: N802
-        if orientation == Qt.Orientation.Horizontal and role == Qt.ItemDataRole.DisplayRole:
-            return self.COLUMNS[section]
-        return None
-
-    def data(self, index: QModelIndex, role: int = Qt.ItemDataRole.DisplayRole):
-        if not index.isValid() or index.row() >= len(self._rows):
-            return None
-        e = self._rows[index.row()]
-        c = index.column()
-        if role == Qt.ItemDataRole.DisplayRole:
-            return e.name if c == 0 else (e.version[:18] if c == 1 else fmt_kb(e.size_kb))
-        if role == Qt.ItemDataRole.ToolTipRole:
-            lines = [f"{e.name} {e.version} [{e.source}]"]
-            if e.size_kb:
-                lines.append(f"Size: {fmt_kb(e.size_kb)}")
-            if e.summary:
-                lines.append(e.summary)
-            return "\n".join(lines)
-        if role == Qt.ItemDataRole.TextAlignmentRole:
-            return int(
-                (Qt.AlignmentFlag.AlignRight if c == 2 else Qt.AlignmentFlag.AlignLeft)
-                | Qt.AlignmentFlag.AlignVCenter
+        if self._last_snap is None:
+            return
+        if self._last_snap.active_dccs:
+            set_style_cached(
+                self._dcc_bar,
+                f"color: {palette.ok}; background: {hex_rgba(palette.ok, 0.13)};"
+                f"border-left: 3px solid {palette.ok}; padding: 2px 6px;",
             )
-        if role == Qt.ItemDataRole.ForegroundRole:
-            if c == 0:
-                return QColor(self._palette.text_primary)
-            if c == 1:
-                return QColor(self._palette.text_muted)
-            return QColor(self._palette.accent if e.size_kb >= 50 * 1024 else self._palette.text_secondary)
-        if role == Qt.ItemDataRole.FontRole:
-            return mono_font(8, bold=(c == 0))
-        if role == Qt.ItemDataRole.UserRole:
-            return (e.size_kb / self._max_kb) if self._max_kb > 0 else 0.0
-        return None
-
-
-class _PkgBarDelegate(QStyledItemDelegate):
-    def __init__(self, palette: ThemePalette, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self._palette = palette
-
-    def set_palette(self, palette: ThemePalette) -> None:
-        self._palette = palette
-
-    def paint(self, painter: QPainter, option, index: QModelIndex) -> None:
-        if index.column() == 2:
-            frac = float(index.data(Qt.ItemDataRole.UserRole) or 0.0)
-            if frac > 0.01:
-                painter.save()
-                r = option.rect.adjusted(2, option.rect.height() - 3, -3, -1)
-                w = max(3, int(r.width() * min(1.0, frac)))
-                c = QColor(self._palette.accent2 if frac > 0.45 else self._palette.accent)
-                c.setAlpha(165)
-                painter.fillRect(r.right() - w, r.top(), w, 2, c)
-                painter.restore()
-        super().paint(painter, option, index)
-
-
-class PackagesModuleBody(QWidget):
-    """Collapsible installed-package inspector auto-configured to detected package ecosystems."""
-
-    summary_changed = pyqtSignal(str)
-
-    LABELS = {
-        "apt-manual": "Manual",
-        "apt-all": "All",
-        "snap": "Snap",
-        "flatpak": "Flatpak",
-        "rpm": "RPM",
-        "pacman": "Pacman",
-        "win": "Apps",
-        "scoop": "Scoop",
-        "brew": "Brew",
-        "app": "Apps",
-        "pip": "Pip",
-        "cargo": "Cargo",
-    }
-
-    def __init__(self, palette: ThemePalette, sources: list[str], parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self._palette = palette
-        self._sources = sources or ["apt-manual", "apt-all", "pip"]
-        self._active = self._sources[0]
-        self._inv: PackageInventory | None = None
-        self._sort_size = True
-        self._worker: _PkgWorker | None = None
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(5)
-
-        pills = QHBoxLayout()
-        pills.setSpacing(4)
-        self._btns: dict[str, QPushButton] = {}
-        for k in self._sources:
-            b = QPushButton(self.LABELS.get(k, k))
-            b.setCheckable(True)
-            b.setChecked(k == self._active)
-            b.clicked.connect(lambda _c, key=k: self._select(key))
-            self._btns[k] = b
-            pills.addWidget(b)
-        lay.addLayout(pills)
-
-        self._filter_timer = QTimer(self)
-        self._filter_timer.setSingleShot(True)
-        self._filter_timer.setInterval(120)
-        self._filter_timer.timeout.connect(self._filter)
-
-        srow = QHBoxLayout()
-        srow.setSpacing(4)
-        self._search = QLineEdit()
-        self._search.setPlaceholderText("Filter package, section, summary…")
-        self._search.setClearButtonEnabled(True)
-        self._search.textChanged.connect(lambda _t: self._filter_timer.start())
-        self._btn_sort = QPushButton("SIZE ↓")
-        self._btn_sort.setFixedWidth(52)
-        self._btn_sort.clicked.connect(self._toggle_sort)
-        self._btn_re = QPushButton("↻")
-        self._btn_re.setFixedWidth(24)
-        self._btn_re.clicked.connect(self.reload_packages)
-        srow.addWidget(self._search, 1)
-        srow.addWidget(self._btn_sort)
-        srow.addWidget(self._btn_re)
-        lay.addLayout(srow)
-
-        self._model = _PkgModel(palette, self)
-        self._delegate = _PkgBarDelegate(palette, self)
-
-        self._view = QTreeView()
-        self._view.setModel(self._model)
-        self._view.setItemDelegate(self._delegate)
-        self._view.setRootIsDecorated(False)
-        self._view.setItemsExpandable(False)
-        self._view.setUniformRowHeights(True)
-        self._view.setFrameShape(QFrame.Shape.NoFrame)
-        self._view.setFixedHeight(270)
-        self._view.viewport().setAutoFillBackground(False)
-
-        hdr = self._view.header()
-        hdr.setStretchLastSection(False)
-        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
-        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
-        self._view.setColumnWidth(1, 90)
-        self._view.setColumnWidth(2, 72)
-        lay.addWidget(self._view)
-
-        self.apply_theme(palette)
-
-    def ensure_loaded(self) -> None:
-        if self._inv is None and (self._worker is None or not self._worker.isRunning()):
-            self.reload_packages()
-
-    def reload_packages(self) -> None:
-        if self._worker is not None and self._worker.isRunning():
-            return
-        if self._worker is not None:
-            self._worker.deleteLater()
-            self._worker = None
-        self.summary_changed.emit("INDEXING…")
-        w = _PkgWorker(self)
-        w.loaded.connect(self._on_loaded)
-        self._worker = w
-        w.start()
-
-    def _on_loaded(self, inv: PackageInventory) -> None:
-        self._inv = inv
-        for k, b in self._btns.items():
-            b.setText(f"{self.LABELS.get(k, k)} {inv.counts.get(k, 0)}")
-        self._filter_timer.stop()
-        self._filter()
-
-    def _select(self, key: str) -> None:
-        self._active = key
-        for k, b in self._btns.items():
-            b.setChecked(k == key)
-        self._filter_timer.stop()
-        self._filter()
-
-    def _toggle_sort(self) -> None:
-        self._sort_size = not self._sort_size
-        self._btn_sort.setText("SIZE ↓" if self._sort_size else "A–Z ↑")
-        self._filter_timer.stop()
-        self._filter()
-
-    def _filter(self) -> None:
-        if self._inv is None:
-            return
-        q = self._search.text().strip().lower()
-        src = self._active
-        rows = []
-        for e in self._inv.entries:
-            if src == "apt-manual" and e.source != "apt-manual":
-                continue
-            elif src == "apt-all" and e.source not in ("apt-manual", "apt"):
-                continue
-            elif src not in ("apt-manual", "apt-all") and e.source != src:
-                continue
-            if q and q not in e.name.lower() and q not in e.section.lower() and q not in e.summary.lower():
-                continue
-            rows.append(e)
-
-        if self._sort_size:
-            rows.sort(key=lambda e: (-e.size_kb, e.name.lower()))
-        else:
-            rows.sort(key=lambda e: e.name.lower())
-
-        tot_kb = sum(r.size_kb for r in rows)
-        self.summary_changed.emit(f"{len(rows)} PKGS · {fmt_kb(tot_kb)}")
-        self._model.set_rows(rows)
-
-    def shutdown(self) -> None:
-        self._filter_timer.stop()
-        if self._worker is not None:
-            _retire_qthread(self._worker, wait_ms=800)
-            self._worker = None
+        if self._last_snap.shader_workers > 0:
+            self._shader_tag.set_tag_color(palette.warn)
+        self._render_rows(self._last_snap, animate=False)
 
     def apply_theme(self, palette: ThemePalette) -> None:
-        self._palette = palette
-        self._model.set_palette(palette)
-        self._delegate.set_palette(palette)
-        set_style_cached(
-            self._view,
-            f"""
-            QTreeView {{
-                background: transparent;
-                border: none;
-                outline: none;
-            }}
-            QTreeView::item {{
-                padding: 2px 2px;
-                border-bottom: 1px solid {hex_rgba(palette.border_subtle, 0.35)};
-            }}
-            QTreeView::item:hover {{
-                background: {hex_rgba(palette.accent, 0.12)};
-            }}
-            QTreeView::item:selected {{
-                background: {hex_rgba(palette.accent, 0.24)};
-            }}
-            QHeaderView {{
-                background: transparent;
-                border: none;
-            }}
-            QHeaderView::section {{
-                background: {hex_rgba(palette.bg_track, 0.58)};
-                color: {palette.text_muted};
-                border: none;
-                border-bottom: 1px solid {hex_rgba(palette.border_subtle, 0.85)};
-                padding: 3px 4px;
-                font-family: {mono_css_stack()};
-                font-size: 8px;
-                font-weight: bold;
-            }}
-            """,
-        )
+        self.apply_design_and_theme(DESIGNS["romulus"], palette)
