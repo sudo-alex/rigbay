@@ -29,6 +29,7 @@ from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication, QWidget
 
 from ..config import RigbayConfig
+from ..platform_os import IS_LINUX
 from ..theme import pick_mono_font_family
 from ..x11_effects import (
     X11DiagInfo,
@@ -91,67 +92,43 @@ def _run_cmd(cmd: list[str], timeout: float = 2.0) -> str:
         return ""
 
 
-def _capture_live_screen_region(x: int, y: int, w: int, h: int, tmp_png: Path) -> QImage | None:
-    """
-    Capture ACTUAL composited pixels visible on the monitor at (x, y, w, h).
-    Prefers ImageMagick `import -window root` (reads real X11 composite output),
-    then `scrot`, then Qt `QScreen.grabWindow(0)`.
-    """
-    if is_wayland_platform():
-        if shutil.which("spectacle"):
-            try:
-                rc = subprocess.run(
-                    ["spectacle", "-b", "-n", "-f", "-o", str(tmp_png)],
-                    capture_output=True,
-                    timeout=5,
-                    check=False,
-                )
-                if rc.returncode == 0 and tmp_png.exists():
-                    full = QImage(str(tmp_png))
-                    if not full.isNull():
-                        cropped = full.copy(x, y, w, h)
-                        if not cropped.isNull():
-                            return cropped.convertToFormat(QImage.Format.Format_ARGB32)
-            except (OSError, subprocess.TimeoutExpired):
-                pass
+def _run_capture_tool(cmd: list[str], tmp_png: Path) -> QImage | None:
+    try:
+        rc = subprocess.run(cmd, capture_output=True, timeout=5, check=False)
+        if rc.returncode != 0 or not tmp_png.exists():
+            return None
+        img = QImage(str(tmp_png))
+        return None if img.isNull() else img.convertToFormat(QImage.Format.Format_ARGB32)
+    except (OSError, subprocess.TimeoutExpired):
         return None
 
+
+def _capture_live_screen_region(x: int, y: int, w: int, h: int, tmp_png: Path) -> QImage | None:
+    """Capture actual composited pixels visible on the monitor at (x, y, w, h)."""
+    if is_wayland_platform():
+        if not shutil.which("spectacle"):
+            return None
+        full = _run_capture_tool(["spectacle", "-b", "-n", "-f", "-o", str(tmp_png)], tmp_png)
+        if full is None:
+            return None
+        cropped = full.copy(x, y, w, h)
+        return None if cropped.isNull() else cropped.convertToFormat(QImage.Format.Format_ARGB32)
+
     if shutil.which("import"):
-        try:
-            rc = subprocess.run(
-                ["import", "-window", "root", "-crop", f"{w}x{h}+{x}+{y}", str(tmp_png)],
-                capture_output=True,
-                timeout=5,
-                check=False,
-            )
-            if rc.returncode == 0 and tmp_png.exists():
-                img = QImage(str(tmp_png))
-                if not img.isNull():
-                    return img.convertToFormat(QImage.Format.Format_ARGB32)
-        except (OSError, subprocess.TimeoutExpired):
-            pass
+        img = _run_capture_tool(["import", "-window", "root", "-crop", f"{w}x{h}+{x}+{y}", str(tmp_png)], tmp_png)
+        if img is not None:
+            return img
 
     if shutil.which("scrot"):
-        try:
-            rc = subprocess.run(
-                ["scrot", "-a", f"{x},{y},{w},{h}", "-o", str(tmp_png)],
-                capture_output=True,
-                timeout=5,
-                check=False,
-            )
-            if rc.returncode == 0 and tmp_png.exists():
-                img = QImage(str(tmp_png))
-                if not img.isNull():
-                    return img.convertToFormat(QImage.Format.Format_ARGB32)
-        except (OSError, subprocess.TimeoutExpired):
-            pass
+        img = _run_capture_tool(["scrot", "-a", f"{x},{y},{w},{h}", "-o", str(tmp_png)], tmp_png)
+        if img is not None:
+            return img
 
     scr = QApplication.primaryScreen()
-    if scr is not None:
-        pm = scr.grabWindow(0, x, y, w, h)
-        if not pm.isNull():
-            return pm.toImage().convertToFormat(QImage.Format.Format_ARGB32)
-    return None
+    if scr is None:
+        return None
+    pm = scr.grabWindow(0, x, y, w, h)
+    return None if pm.isNull() else pm.toImage().convertToFormat(QImage.Format.Format_ARGB32)
 
 
 def _argb_memory(img: QImage) -> tuple[QImage, memoryview, int]:
@@ -323,124 +300,79 @@ def _probe_environment() -> dict:
         "XDG_CURRENT_DESKTOP": os.environ.get("XDG_CURRENT_DESKTOP", ""),
         "QT_QPA_PLATFORM": os.environ.get("QT_QPA_PLATFORM", ""),
     }
-    if sys.platform.startswith("linux") and os.environ.get("DISPLAY") and not is_wayland_platform() and os.environ.get("QT_QPA_PLATFORM", "") != "offscreen":
-        info["wm_check"] = _run_cmd(["xprop", "-root", "_NET_SUPPORTING_WM_CHECK"])
-        info["kwin_dbus_compositing"] = (
-            _run_cmd(["qdbus6", "org.kde.KWin", "/Compositor", "active"])
-            or _run_cmd(["qdbus", "org.kde.KWin", "/Compositor", "active"])
-        )
-        # Find any already-running live Rigbay windows
-        tree = _run_cmd(["xwininfo", "-root", "-tree"])
-        live_wins = []
-        for line in tree.splitlines():
-            if '"Rigbay"' in line:
-                tok = line.strip().split()[0]
-                props = _run_cmd(["xprop", "-id", tok, "_NET_WM_WINDOW_TYPE", "_NET_WM_WINDOW_OPACITY", "_KDE_NET_WM_BLUR_BEHIND_REGION"])
-                winfo = _run_cmd(["xwininfo", "-id", tok])
-                depth_line = next((l.strip() for l in winfo.splitlines() if "Depth:" in l), "")
-                live_wins.append({"wid": tok, "depth": depth_line, "props": props})
-        info["existing_live_rigbay_windows"] = live_wins
+    if not (IS_LINUX and os.environ.get("DISPLAY") and not is_wayland_platform() and os.environ.get("QT_QPA_PLATFORM", "") != "offscreen"):
+        return info
+    info["wm_check"] = _run_cmd(["xprop", "-root", "_NET_SUPPORTING_WM_CHECK"])
+    info["kwin_dbus_compositing"] = (
+        _run_cmd(["qdbus6", "org.kde.KWin", "/Compositor", "active"])
+        or _run_cmd(["qdbus", "org.kde.KWin", "/Compositor", "active"])
+    )
+    tree = _run_cmd(["xwininfo", "-root", "-tree"])
+    live_wins = []
+    for line in tree.splitlines():
+        if '"Rigbay"' not in line:
+            continue
+        tok = line.strip().split()[0]
+        props = _run_cmd(["xprop", "-id", tok, "_NET_WM_WINDOW_TYPE", "_NET_WM_WINDOW_OPACITY", "_KDE_NET_WM_BLUR_BEHIND_REGION"])
+        winfo = _run_cmd(["xwininfo", "-id", tok])
+        depth_line = next((ln.strip() for ln in winfo.splitlines() if "Depth:" in ln), "")
+        live_wins.append({"wid": tok, "depth": depth_line, "props": props})
+    info["existing_live_rigbay_windows"] = live_wins
     return info
 
 
-def run_verify(live: bool, out_dir: Path, opacity: float = 0.55) -> int:
-    out_dir.mkdir(parents=True, exist_ok=True)
-    if not live:
-        os.environ["QT_QPA_PLATFORM"] = "offscreen"
+def _pump_events(app: QApplication, steps: int = 10, delay_s: float = 0.03) -> None:
+    for _ in range(steps):
+        app.processEvents()
+        time.sleep(delay_s)
 
-    fmt = QSurfaceFormat.defaultFormat()
-    fmt.setAlphaBufferSize(8)
-    QSurfaceFormat.setDefaultFormat(fmt)
 
-    app = QApplication.instance() or QApplication([sys.argv[0]])
-    app.setStyle("Fusion")
-
-    from ..ui.main_window import RigbayWindow
-
-    env_info = _probe_environment()
-    tw, th = 472, 540
-    scr = app.primaryScreen()
-    if live and scr is not None:
-        sgeo = scr.availableGeometry()
-        tx = sgeo.left() + 120
-        ty = sgeo.top() + 120
-    else:
-        tx, ty = 120, 120
-
-    # Prepare backdrop (real window in --live, synthetic QImage in --offline)
-    backdrop_win: _CalibrationBackdrop | None = None
+def _create_backdrop(app: QApplication, live: bool, tx: int, ty: int, tw: int, th: int, out_dir: Path) -> tuple[_CalibrationBackdrop | None, QImage]:
     backdrop_img = QImage(tw, th, QImage.Format.Format_ARGB32)
     bp = QPainter(backdrop_img)
     _paint_checkerboard(bp, tw, th)
     bp.end()
+    if not live:
+        return None, backdrop_img
+    backdrop_win = _CalibrationBackdrop(tx, ty, tw, th)
+    backdrop_win.show()
+    backdrop_win.raise_()
+    _pump_events(app)
+    captured_bg = _capture_live_screen_region(tx, ty, tw, th, out_dir / "_tmp_bg.png")
+    return backdrop_win, (captured_bg if captured_bg is not None else backdrop_img)
 
-    if live:
-        backdrop_win = _CalibrationBackdrop(tx, ty, tw, th)
-        backdrop_win.show()
-        backdrop_win.raise_()
-        for _ in range(10):
-            app.processEvents()
-            time.sleep(0.03)
-        captured_bg = _capture_live_screen_region(tx, ty, tw, th, out_dir / "_tmp_bg.png")
-        if captured_bg is not None:
-            backdrop_img = captured_bg
 
-    cfg = RigbayConfig(
-        x=tx,
-        y=ty,
-        width=tw,
-        height=th,
-        show_tray=False,
-        kwin_blur=False,
-        auto_fit=False,
-        boot_animation=False,
-        design="romulus",
-        palette="romulus-crt",
-        opacity=opacity,
-        opacity_mode="glass",
-        window_mode="top",
-        _ephemeral=True,
+def _sync_live_backdrop(
+    app: QApplication,
+    backdrop_win: _CalibrationBackdrop | None,
+    win: QWidget,
+    backdrop_img: QImage,
+    phys_rect: tuple[int, int, int, int],
+    geom: tuple[int, int, int, int],
+    out_dir: Path,
+) -> QImage:
+    if backdrop_win is None:
+        return backdrop_img
+    gx, gy, gw, gh = geom
+    px, py, pw_phys, ph_phys = phys_rect
+    backdrop_win.setGeometry(gx, gy, gw, gh)
+    backdrop_win.show()
+    backdrop_win.raise_()
+    win.hide()
+    _pump_events(app)
+    captured_bg = grab_x11_root_region(px, py, pw_phys, ph_phys) or _capture_live_screen_region(
+        px, py, pw_phys, ph_phys, out_dir / "_tmp_bg.png"
     )
-    win = RigbayWindow(cfg)
-    win.setGeometry(tx, ty, tw, th)
+    if captured_bg is not None:
+        backdrop_img = captured_bg.scaled(gw, gh, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
+    win.setGeometry(gx, gy, gw, gh)
     win.show()
     win.raise_()
-    for _ in range(12):
-        win.tick()
-        win.step_animations_once(0.04)
-        app.processEvents()
-        time.sleep(0.03)
+    _pump_events(app)
+    return backdrop_img
 
-    # Sync calibration backdrop directly behind Rigbay at its EXACT physical X11 rect!
-    is_wl = live and is_wayland_platform()
-    is_x11_live = live and sys.platform.startswith("linux") and not is_wl
-    fg = win.frameGeometry()
-    gx, gy, gw, gh = fg.x(), fg.y(), fg.width(), fg.height()
-    phys = get_physical_window_rect(int(win.winId())) if is_x11_live else None
-    px, py, pw_phys, ph_phys = phys if phys else (gx, gy, gw, gh)
 
-    if live and backdrop_win is not None:
-        backdrop_win.setGeometry(gx, gy, gw, gh)
-        backdrop_win.show()
-        backdrop_win.raise_()
-        win.hide()
-        for _ in range(10):
-            app.processEvents()
-            time.sleep(0.03)
-        captured_bg = grab_x11_root_region(px, py, pw_phys, ph_phys) or _capture_live_screen_region(
-            px, py, pw_phys, ph_phys, out_dir / "_tmp_bg.png"
-        )
-        if captured_bg is not None:
-            backdrop_img = captured_bg.scaled(gw, gh, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
-        win.setGeometry(gx, gy, gw, gh)
-        win.show()
-        win.raise_()
-        for _ in range(10):
-            app.processEvents()
-            time.sleep(0.03)
-
-    # Test real click-to-collapse while live!
-    click_collapse_ok = False
+def _test_click_collapse(app: QApplication, win) -> bool:
     first_sec = next(iter(win._sections.values()))
     was_exp = first_sec.is_expanded
     QTest.mouseClick(first_sec._header, Qt.MouseButton.LeftButton, pos=QPoint(10, 12))
@@ -448,138 +380,146 @@ def run_verify(live: bool, out_dir: Path, opacity: float = 0.55) -> int:
     after_1 = first_sec.is_expanded
     QTest.mouseClick(first_sec._header, Qt.MouseButton.LeftButton, pos=QPoint(10, 12))
     app.processEvents()
-    after_2 = first_sec.is_expanded
-    click_collapse_ok = (after_1 != was_exp) and (after_2 == was_exp)
+    return (after_1 != was_exp) and (first_sec.is_expanded == was_exp)
 
-    # Test all 3 clean transparency modes: off (100% solid), glass, window
-    modes = ["off", "glass", "window"]
-    results: list[ModeResult] = []
-    sheet_panels: list[tuple[str, QImage]] = []
-    primary_saved = False
-    any_capture_failed = False
 
-    for mode in modes:
-        win.set_opacity_mode(mode)
-        win.set_opacity(1.0 if mode == "off" else opacity)
-        if backdrop_win is not None:
-            backdrop_win.setGeometry(gx, gy, gw, gh)
-            backdrop_win.raise_()
-        win.setGeometry(gx, gy, gw, gh)
-        win.raise_()
-        for _ in range(10):
-            app.processEvents()
-            time.sleep(0.025)
+def _evaluate_mode_capture(
+    mode: str,
+    internal_alpha: float,
+    sim_img: QImage,
+    live_img: QImage,
+    capture_failed: bool,
+    live: bool,
+    diag: X11DiagInfo,
+) -> tuple[float, float, QImage, bool, str]:
+    if capture_failed:
+        return 0.0, 255.0, live_img, False, "FAIL: live screen capture failed (no compositor/capture tool available)"
+    bleed = _measure_checkerboard_bleed(live_img)
+    mae, heat = _image_mae_and_heatmap(sim_img, live_img)
+    if mode == "off":
+        passed = internal_alpha >= 250.0 and bleed <= 2.0
+        msg = (
+            f"PASS: 100% solid opaque (alpha={internal_alpha:.0f}, bleed={bleed:.1f}%)"
+            if passed
+            else f"FAIL: expected solid opaque in off mode (alpha={internal_alpha:.0f}, bleed={bleed:.1f}%)"
+        )
+        return bleed, mae, heat, passed, msg
+    passed = bleed >= 12.0
+    if passed:
+        return bleed, mae, heat, True, f"PASS: real backdrop bleed={bleed:.1f}% (MAE vs ref={mae})"
+    if live and diag.is_x11 and not diag.compositor_active:
+        return bleed, mae, heat, False, "INFO: X11 compositor is OFF — Glass/Window require KDE Compositor or Wayland (use Mode: Off for solid)"
+    if live and diag.is_x11 and diag.window_depth != 32 and mode == "glass":
+        return bleed, mae, heat, False, f"FAIL: X11 assigned {diag.window_depth}-bit opaque visual instead of 32-bit ARGB"
+    return bleed, mae, heat, False, f"FAIL: backdrop bleed={bleed:.1f}% (<12% threshold); check compositor / KWin window rules"
 
-        wid = 0 if is_wl else int(win.winId())
-        diag: X11DiagInfo = inspect_x11_window(wid)
-        cur_phys = get_physical_window_rect(wid) if (live and not is_wl) else None
-        cpx, cpy, cpw, cph = cur_phys if cur_phys else (px, py, pw_phys, ph_phys)
 
-        qt_grab = win.grab().toImage().convertToFormat(QImage.Format.Format_ARGB32)
+def _grab_sim_and_live(
+    win,
+    backdrop_img: QImage,
+    mode: str,
+    opacity: float,
+    live: bool,
+    is_wl: bool,
+    wid: int,
+    gw: int,
+    gh: int,
+    phys_rect: tuple[int, int, int, int],
+    out_dir: Path,
+) -> tuple[float, QImage, QImage, bool]:
+    qt_grab = win.grab().toImage().convertToFormat(QImage.Format.Format_ARGB32)
+    qt_grab.setDevicePixelRatio(1.0)
+    if qt_grab.width() != gw or qt_grab.height() != gh:
+        qt_grab = qt_grab.scaled(gw, gh, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
         qt_grab.setDevicePixelRatio(1.0)
-        if qt_grab.width() != gw or qt_grab.height() != gh:
-            qt_grab = qt_grab.scaled(gw, gh, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
-            qt_grab.setDevicePixelRatio(1.0)
-        internal_alpha = _measure_internal_bg_alpha(qt_grab)
+    internal_alpha = _measure_internal_bg_alpha(qt_grab)
+    sim_img = _composite_reference(backdrop_img, qt_grab, opacity if mode == "window" else 1.0)
+    if not live:
+        return internal_alpha, sim_img, sim_img, False
+    cpx, cpy, cpw, cph = (get_physical_window_rect(wid) if not is_wl else None) or phys_rect
+    raw_live = grab_x11_root_region(cpx, cpy, cpw, cph) or _capture_live_screen_region(
+        cpx, cpy, cpw, cph, out_dir / f"_tmp_live_{mode}.png"
+    )
+    if raw_live is not None:
+        return internal_alpha, sim_img, raw_live.scaled(gw, gh, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation), False
+    err_img = QImage(gw, gh, QImage.Format.Format_ARGB32)
+    err_img.fill(QColor(32, 0, 0, 255))
+    return internal_alpha, sim_img, err_img, True
 
-        win_op_expected = opacity if mode == "window" else 1.0
-        sim_img = _composite_reference(backdrop_img, qt_grab, win_op_expected)
 
-        capture_failed = False
-        if live:
-            raw_live = grab_x11_root_region(cpx, cpy, cpw, cph) or _capture_live_screen_region(
-                cpx, cpy, cpw, cph, out_dir / f"_tmp_live_{mode}.png"
-            )
-            if raw_live is not None:
-                live_img = raw_live.scaled(gw, gh, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
-            else:
-                capture_failed = True
-                any_capture_failed = True
-                live_img = QImage(gw, gh, QImage.Format.Format_ARGB32)
-                live_img.fill(QColor(32, 0, 0, 255))
-        else:
-            live_img = sim_img
-
-        if capture_failed:
-            bleed = 0.0
-            mae = 255.0
-            heat = live_img
-            passed = False
-            reason = "FAIL: live screen capture failed (no compositor/capture tool available)"
-        else:
-            bleed = _measure_checkerboard_bleed(live_img)
-            mae, heat = _image_mae_and_heatmap(sim_img, live_img)
-
-            if mode == "off":
-                passed = internal_alpha >= 250.0 and bleed <= 2.0
-                reason = (
-                    f"PASS: 100% solid opaque (alpha={internal_alpha:.0f}, bleed={bleed:.1f}%)"
-                    if passed
-                    else f"FAIL: expected solid opaque in off mode (alpha={internal_alpha:.0f}, bleed={bleed:.1f}%)"
-                )
-            else:
-                passed = bleed >= 12.0
-                if passed:
-                    reason = f"PASS: real backdrop bleed={bleed:.1f}% (MAE vs ref={mae})"
-                elif live and diag.is_x11 and not diag.compositor_active:
-                    reason = "INFO: X11 compositor is OFF — Glass/Window require KDE Compositor or Wayland (use Mode: Off for solid)"
-                elif live and diag.is_x11 and diag.window_depth != 32 and mode == "glass":
-                    reason = f"FAIL: X11 assigned {diag.window_depth}-bit opaque visual instead of 32-bit ARGB"
-                else:
-                    reason = f"FAIL: backdrop bleed={bleed:.1f}% (<12% threshold); check compositor / KWin window rules"
-
-        results.append(
-            ModeResult(
-                mode=mode,
-                opacity_requested=1.0 if mode == "off" else opacity,
-                internal_alpha_avg=internal_alpha,
-                live_bleed_pct=bleed,
-                sim_vs_live_mae=mae,
-                x11_depth=diag.window_depth,
-                x11_compositor_active=diag.compositor_active,
-                x11_opacity_atom_pct=diag.opacity_atom_pct,
-                passed=passed,
-                diagnosis=reason,
-            )
-        )
-
-        if not primary_saved or (mode == "glass" and passed):
-            primary_saved = True
-            sim_img.save(str(out_dir / ("live_reference.png" if live else "offline_reference.png")))
-            live_img.save(str(out_dir / ("live_capture.png" if live else "offline_capture.png")))
-            sheet_panels = [
-                ("1. CALIBRATION BACKDROP", backdrop_img),
-                ("2. SIMULATED REFERENCE (QT)", sim_img),
-                (
-                    "3. LIVE CAPTURE FAILED" if capture_failed else (f"3. ACTUAL LIVE ({mode.upper()})" if live else "3. OFFLINE COMPOSITE"),
-                    live_img,
-                ),
-                (f"4. DIFF x3 (MAE={mae})", heat),
-            ]
-
-    # Extra xprop capture of test window in live X11 mode
-    xprop_dump = ""
-    if is_x11_live:
-        xprop_dump = _run_cmd(["xprop", "-id", str(int(win.winId()))])
-
-    win.close()
+def _verify_single_mode(
+    app: QApplication,
+    win,
+    backdrop_win: _CalibrationBackdrop | None,
+    backdrop_img: QImage,
+    mode: str,
+    opacity: float,
+    live: bool,
+    is_wl: bool,
+    geom: tuple[int, int, int, int],
+    phys_rect: tuple[int, int, int, int],
+    out_dir: Path,
+) -> tuple[ModeResult, QImage, QImage, QImage, bool]:
+    gx, gy, gw, gh = geom
+    win.set_opacity_mode(mode)
+    win.set_opacity(1.0 if mode == "off" else opacity)
     if backdrop_win is not None:
-        backdrop_win.close()
-    app.processEvents()
+        backdrop_win.setGeometry(gx, gy, gw, gh)
+        backdrop_win.raise_()
+    win.setGeometry(gx, gy, gw, gh)
+    win.raise_()
+    _pump_events(app, steps=10, delay_s=0.025)
 
-    # Clean temp captures
-    for tmp in out_dir.glob("_tmp_*.png"):
-        tmp.unlink(missing_ok=True)
+    wid = 0 if is_wl else int(win.winId())
+    diag: X11DiagInfo = inspect_x11_window(wid)
+    internal_alpha, sim_img, live_img, capture_failed = _grab_sim_and_live(
+        win, backdrop_img, mode, opacity, live, is_wl, wid, gw, gh, phys_rect, out_dir
+    )
+    bleed, mae, heat, passed, reason = _evaluate_mode_capture(
+        mode, internal_alpha, sim_img, live_img, capture_failed, live, diag
+    )
+    res = ModeResult(
+        mode=mode,
+        opacity_requested=1.0 if mode == "off" else opacity,
+        internal_alpha_avg=internal_alpha,
+        live_bleed_pct=bleed,
+        sim_vs_live_mae=mae,
+        x11_depth=diag.window_depth,
+        x11_compositor_active=diag.compositor_active,
+        x11_opacity_atom_pct=diag.opacity_atom_pct,
+        passed=passed,
+        diagnosis=reason,
+    )
+    return res, sim_img, live_img, heat, capture_failed
 
-    scorecard = [
-        f"SESSION: {'LIVE' if live else 'OFFLINE'} | QPA={active_qt_platform()} | DISPLAY={env_info['DISPLAY'] or 'none'} | DE={env_info['XDG_CURRENT_DESKTOP'] or 'none'} | CLICK-COLLAPSE: {'PASS' if click_collapse_ok else 'FAIL'}",
-    ]
+
+def _format_scorecard(live: bool, env_info: dict, click_collapse_ok: bool, results: list[ModeResult]) -> list[str]:
+    mode_tag = "LIVE" if live else "OFFLINE"
+    disp = env_info["DISPLAY"] or "none"
+    de = env_info["XDG_CURRENT_DESKTOP"] or "none"
+    cc_tag = "PASS" if click_collapse_ok else "FAIL"
+    lines = [f"SESSION: {mode_tag} | QPA={active_qt_platform()} | DISPLAY={disp} | DE={de} | CLICK-COLLAPSE: {cc_tag}"]
     for r in results:
-        scorecard.append(
+        cm_tag = "ON" if r.x11_compositor_active else "OFF"
+        lines.append(
             f"MODE={r.mode:<6} | alpha={r.internal_alpha_avg:5.1f} | bleed={r.live_bleed_pct:5.1f}% | "
-            f"MAE={r.sim_vs_live_mae:5.1f} | depth={r.x11_depth}b | cm={'ON' if r.x11_compositor_active else 'OFF'} | {r.diagnosis}"
+            f"MAE={r.sim_vs_live_mae:5.1f} | depth={r.x11_depth}b | cm={cm_tag} | {r.diagnosis}"
         )
+    return lines
 
+
+def _emit_verify_outputs(
+    out_dir: Path,
+    live: bool,
+    env_info: dict,
+    click_collapse_ok: bool,
+    any_capture_failed: bool,
+    results: list[ModeResult],
+    sheet_panels: list[tuple[str, QImage]],
+    xprop_dump: str,
+    is_x11_live: bool,
+) -> int:
+    scorecard = _format_scorecard(live, env_info, click_collapse_ok, results)
     sheet_path = out_dir / ("verify_live_compare.png" if live else "verify_offline_compare.png")
     _build_comparison_sheet(sheet_panels, scorecard, sheet_path)
 
@@ -595,7 +535,6 @@ def run_verify(live: bool, out_dir: Path, opacity: float = 0.55) -> int:
     report_path = out_dir / ("verify_live_report.json" if live else "verify_offline_report.json")
     report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
-    # Print crisp human-readable summary
     print("=" * 78)
     print(f"RIGBAY VERIFY ({'LIVE DESKTOP' if live else 'OFFLINE HEADLESS'})")
     print("=" * 78)
@@ -606,12 +545,109 @@ def run_verify(live: bool, out_dir: Path, opacity: float = 0.55) -> int:
     print(f"Comparison Sheet: {sheet_path}")
     print("=" * 78)
 
-    expected_results = [
-        r for r in results
-        if not (live and is_x11_live and not r.x11_compositor_active and r.mode != "off")
-    ]
-    all_ok = click_collapse_ok and not any_capture_failed and bool(expected_results) and all(r.passed for r in expected_results)
+    expected = [r for r in results if not (live and is_x11_live and not r.x11_compositor_active and r.mode != "off")]
+    all_ok = click_collapse_ok and not any_capture_failed and bool(expected) and all(r.passed for r in expected)
     return 0 if all_ok else 2
+
+
+def _init_verify_window(app: QApplication, tx: int, ty: int, tw: int, th: int, opacity: float):
+    from ..ui.main_window import RigbayWindow
+
+    cfg = RigbayConfig(
+        x=tx, y=ty, width=tw, height=th, show_tray=False, kwin_blur=False, auto_fit=False,
+        boot_animation=False, design="romulus", palette="romulus-crt", opacity=opacity,
+        opacity_mode="glass", window_mode="top", _ephemeral=True,
+    )
+    win = RigbayWindow(cfg)
+    win.setGeometry(tx, ty, tw, th)
+    win.show()
+    win.raise_()
+    for _ in range(12):
+        win.tick()
+        win.step_animations_once(0.04)
+        _pump_events(app, steps=1, delay_s=0.03)
+    return win
+
+
+def _run_verify_modes(
+    app: QApplication,
+    win,
+    backdrop_win: _CalibrationBackdrop | None,
+    backdrop_img: QImage,
+    opacity: float,
+    live: bool,
+    is_wl: bool,
+    geom: tuple[int, int, int, int],
+    phys_rect: tuple[int, int, int, int],
+    out_dir: Path,
+) -> tuple[list[ModeResult], list[tuple[str, QImage]], bool]:
+    results: list[ModeResult] = []
+    sheet_panels: list[tuple[str, QImage]] = []
+    primary_saved = False
+    any_capture_failed = False
+
+    for mode in ("off", "glass", "window"):
+        res, sim_img, live_img, heat, cap_fail = _verify_single_mode(
+            app, win, backdrop_win, backdrop_img, mode, opacity, live, is_wl, geom, phys_rect, out_dir
+        )
+        any_capture_failed = any_capture_failed or cap_fail
+        results.append(res)
+        if not primary_saved or (mode == "glass" and res.passed):
+            primary_saved = True
+            sim_img.save(str(out_dir / ("live_reference.png" if live else "offline_reference.png")))
+            live_img.save(str(out_dir / ("live_capture.png" if live else "offline_capture.png")))
+            lbl3 = "3. LIVE CAPTURE FAILED" if cap_fail else (f"3. ACTUAL LIVE ({mode.upper()})" if live else "3. OFFLINE COMPOSITE")
+            sheet_panels = [
+                ("1. CALIBRATION BACKDROP", backdrop_img),
+                ("2. SIMULATED REFERENCE (QT)", sim_img),
+                (lbl3, live_img),
+                (f"4. DIFF x3 (MAE={res.sim_vs_live_mae})", heat),
+            ]
+    return results, sheet_panels, any_capture_failed
+
+
+def run_verify(live: bool, out_dir: Path, opacity: float = 0.55) -> int:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if not live:
+        os.environ["QT_QPA_PLATFORM"] = "offscreen"
+
+    fmt = QSurfaceFormat.defaultFormat()
+    fmt.setAlphaBufferSize(8)
+    QSurfaceFormat.setDefaultFormat(fmt)
+    app = QApplication.instance() or QApplication([sys.argv[0]])
+    app.setStyle("Fusion")
+
+    env_info = _probe_environment()
+    tw, th = 472, 540
+    scr = app.primaryScreen()
+    tx, ty = ((scr.availableGeometry().left() + 120, scr.availableGeometry().top() + 120) if (live and scr is not None) else (120, 120))
+    backdrop_win, backdrop_img = _create_backdrop(app, live, tx, ty, tw, th, out_dir)
+    win = _init_verify_window(app, tx, ty, tw, th, opacity)
+
+    is_wl = live and is_wayland_platform()
+    is_x11_live = live and IS_LINUX and not is_wl
+    fg = win.frameGeometry()
+    geom = (fg.x(), fg.y(), fg.width(), fg.height())
+    phys_rect = (get_physical_window_rect(int(win.winId())) if is_x11_live else None) or geom
+    if live:
+        backdrop_img = _sync_live_backdrop(app, backdrop_win, win, backdrop_img, phys_rect, geom, out_dir)
+
+    click_collapse_ok = _test_click_collapse(app, win)
+    results, sheet_panels, any_capture_failed = _run_verify_modes(
+        app, win, backdrop_win, backdrop_img, opacity, live, is_wl, geom, phys_rect, out_dir
+    )
+
+    xprop_dump = _run_cmd(["xprop", "-id", str(int(win.winId()))]) if is_x11_live else ""
+    win.close()
+    if backdrop_win is not None:
+        backdrop_win.close()
+    app.processEvents()
+    for tmp in out_dir.glob("_tmp_*.png"):
+        tmp.unlink(missing_ok=True)
+
+    return _emit_verify_outputs(
+        out_dir, live, env_info, click_collapse_ok, any_capture_failed, results, sheet_panels, xprop_dump, is_x11_live
+    )
 
 
 def run_compare(ref_path: Path, live_path: Path, out_path: Path) -> int:

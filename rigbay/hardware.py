@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 import glob
 import logging
 from pathlib import Path
+import re
 import shutil
 import sys
 
@@ -13,9 +14,10 @@ import psutil
 
 from .collectors import GpuCollector, NetworkCollector, StorageCollector, SystemCollector
 from .collectors.system import wait_initial_hwmon
-from .platform_os import IS_LINUX, IS_MACOS
+from .platform_os import IS_LINUX, IS_MACOS, IS_WINDOWS
 
 logger = logging.getLogger(__name__)
+_GPU_SUFFIX_RE = re.compile(r"\s+(?:Max-Q|Workstation\s+Edition|Laptop\s+GPU)\b", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -88,43 +90,48 @@ def _combine_battery_statuses(statuses: list[str]) -> str:
     return "UNKNOWN"
 
 
+def _read_single_battery(bdir: Path) -> tuple[str, float, float | None, str] | None:
+    if _read_sys_text(bdir / "present") == "0":
+        return None
+    cap_s = _read_sys_text(bdir / "capacity")
+    if cap_s is None:
+        return None
+    try:
+        cap = max(0.0, min(100.0, float(cap_s)))
+    except ValueError as exc:
+        logger.debug("Invalid battery capacity %r in %s: %s", cap_s, bdir, exc)
+        return None
+
+    weight: float | None = None
+    for wfile in ("energy_full", "charge_full"):
+        w_s = _read_sys_text(bdir / wfile)
+        if w_s is None:
+            continue
+        try:
+            w_val = float(w_s)
+            if w_val > 0.0:
+                weight = w_val
+                break
+        except ValueError:
+            pass
+    status_s = (_read_sys_text(bdir / "status") or "UNKNOWN").upper()
+    return bdir.name, cap, weight, status_s
+
+
 def read_linux_battery_summary(base_glob: str = "/sys/class/power_supply/BAT*") -> tuple[str, float, str] | None:
     """Aggregate capacity and status across all present Linux BAT* power_supply entries."""
     entries: list[tuple[str, float, float | None, str]] = []
     for raw_path in sorted(glob.glob(base_glob)):
-        bdir = Path(raw_path)
-        present_s = _read_sys_text(bdir / "present")
-        if present_s == "0":
-            continue
-        cap_s = _read_sys_text(bdir / "capacity")
-        if cap_s is None:
-            continue
-        try:
-            cap = max(0.0, min(100.0, float(cap_s)))
-        except ValueError as exc:
-            logger.debug("Invalid battery capacity %r in %s: %s", cap_s, bdir, exc)
-            continue
-        weight: float | None = None
-        for wfile in ("energy_full", "charge_full"):
-            w_s = _read_sys_text(bdir / wfile)
-            if w_s is not None:
-                try:
-                    w_val = float(w_s)
-                    if w_val > 0.0:
-                        weight = w_val
-                        break
-                except ValueError:
-                    pass
-        status_s = (_read_sys_text(bdir / "status") or "UNKNOWN").upper()
-        entries.append((bdir.name, cap, weight, status_s))
+        item = _read_single_battery(Path(raw_path))
+        if item is not None:
+            entries.append(item)
 
     if not entries:
         return None
 
     names = [e[0] for e in entries]
     label = names[0] if len(names) == 1 else ("+".join(names) if len(names) <= 2 else f"BATx{len(names)}")
-    use_weights = all(e[2] is not None and e[2] > 0.0 for e in entries)
-    if use_weights:
+    if all(e[2] is not None and e[2] > 0.0 for e in entries):
         total_w = sum(float(e[2] or 0.0) for e in entries)
         avg_cap = sum(e[1] * float(e[2] or 0.0) for e in entries) / total_w
     else:
@@ -133,53 +140,117 @@ def read_linux_battery_summary(base_glob: str = "/sys/class/power_supply/BAT*") 
 
 
 def _detect_battery() -> bool:
-    if IS_LINUX or sys.platform.startswith("linux"):
-        if read_linux_battery_summary() is not None:
-            return True
+    if IS_LINUX and read_linux_battery_summary() is not None:
+        return True
     try:
-        bat = psutil.sensors_battery()
-        if bat is not None:
-            return True
+        return psutil.sensors_battery() is not None
     except (OSError, RuntimeError, NotImplementedError) as exc:
         logger.debug("psutil.sensors_battery() failed: %s", exc)
     return False
 
 
-def _detect_pkg_sources() -> list[str]:
-    sources: list[str] = []
-    if sys.platform == "win32":
-        sources.append("win")
-        if (Path.home() / "scoop" / "apps").is_dir():
-            sources.append("scoop")
-        sources.append("pip")
-        if (Path.home() / ".cargo").exists() or shutil.which("cargo"):
-            sources.append("cargo")
-        return sources
-    if sys.platform == "darwin":
-        if shutil.which("brew"):
-            sources.append("brew")
-        if Path("/Applications").is_dir():
-            sources.append("app")
-        sources.append("pip")
-        if (Path.home() / ".cargo").exists() or shutil.which("cargo"):
-            sources.append("cargo")
-        return sources
+def _has_cargo() -> bool:
+    return (Path.home() / ".cargo").exists() or bool(shutil.which("cargo"))
 
+
+def _detect_linux_pkg_sources() -> list[str]:
+    sources: list[str] = []
     if shutil.which("dpkg-query"):
         sources.extend(["apt-manual", "apt-all"])
     elif shutil.which("rpm"):
         sources.append("rpm")
     elif shutil.which("pacman"):
         sources.append("pacman")
-    if shutil.which("snap"):
-        sources.append("snap")
-    if shutil.which("flatpak"):
-        sources.append("flatpak")
+    for mgr in ("snap", "flatpak"):
+        if shutil.which(mgr):
+            sources.append(mgr)
     if shutil.which("python3") or sys.executable:
         sources.append("pip")
-    if (Path.home() / ".cargo").exists() or shutil.which("cargo"):
+    if _has_cargo():
         sources.append("cargo")
     return sources
+
+
+def _detect_pkg_sources() -> list[str]:
+    if IS_WINDOWS:
+        sources = ["win"]
+        if (Path.home() / "scoop" / "apps").is_dir():
+            sources.append("scoop")
+        sources.append("pip")
+        if _has_cargo():
+            sources.append("cargo")
+        return sources
+    if IS_MACOS:
+        sources = []
+        if shutil.which("brew"):
+            sources.append("brew")
+        if Path("/Applications").is_dir():
+            sources.append("app")
+        sources.append("pip")
+        if _has_cargo():
+            sources.append("cargo")
+        return sources
+    return _detect_linux_pkg_sources()
+
+
+def _concise_gpu_title(short_name: str) -> str:
+    stripped = _GPU_SUFFIX_RE.sub("", short_name).strip()
+    return (stripped or short_name).upper()
+
+
+def _build_module_specs(
+    gpus: list,
+    sys_snap,
+    sto_snap,
+    has_battery: bool,
+    has_network: bool,
+    has_thermals: bool,
+    pkg_sources: list[str],
+) -> list[ModuleSpec]:
+    specs: list[tuple[str, str, str, bool, int]] = []
+    for g in gpus:
+        specs.append((f"gpu:{g.index}", "gpu", f"GPU {g.index} // {_concise_gpu_title(g.short_name)}", True, g.index))
+    specs.append(("cpu", "cpu", f"CPU // {sys_snap.cpu.model.upper()}", True, -1))
+    if has_thermals:
+        specs.append(("thermals", "thermals", "THERMALS & FANS", False, -1))
+    mem_title = "MEMORY & SWAP" if sys_snap.memory.swap_total_gib > 0.05 else "MEMORY"
+    specs.append(("memory", "memory", mem_title, True, -1))
+    if has_battery:
+        specs.append(("battery", "battery", "POWER & BATTERY", True, -1))
+    if sto_snap.disks or sto_snap.mounts:
+        specs.append(("storage", "storage", "STORAGE & IOPS", True, -1))
+    if has_network:
+        specs.append(("network", "network", "NETWORK & SERVICES", False, -1))
+    specs.append(("processes", "processes", "TOP PROCESSES & DCC", False, -1))
+    specs.append(("diskmap", "diskmap", "DISK SPACE BREAKDOWN", False, -1))
+    if pkg_sources:
+        specs.append(("packages", "packages", "INSTALLED PACKAGES", False, -1))
+
+    return [
+        ModuleSpec(id=mid, code=f"{idx:02d}", kind=kind, title=title, gpu_index=gpu_idx, default_expanded=exp)
+        for idx, (mid, kind, title, exp, gpu_idx) in enumerate(specs, start=1)
+    ]
+
+
+def _build_preset_views(
+    modules: list[ModuleSpec],
+    gpus: list,
+    sys_snap,
+    total_vram_gib: float,
+) -> dict[str, dict[str, bool]]:
+    all_ids = [m.id for m in modules]
+    presets: dict[str, dict[str, bool]] = {
+        "ALL": {m.id: m.default_expanded for m in modules},
+        "DCC": {mid: (mid.startswith("gpu:") or mid in ("cpu", "memory", "storage", "processes")) for mid in all_ids},
+        "MINI": {mid: False for mid in all_ids},
+        "AUDIT": {mid: (mid in ("storage", "diskmap", "packages")) for mid in all_ids},
+    }
+    is_mac_unified = IS_MACOS and sys_snap.memory.total_gib >= 16.0
+    if gpus and (total_vram_gib >= 16.0 or len(gpus) >= 2 or is_mac_unified):
+        presets["LLM"] = {mid: (mid.startswith("gpu:") or mid in ("memory", "storage")) for mid in all_ids}
+    if gpus:
+        presets["GAME"] = {mid: (mid in ("gpu:0", "cpu", "thermals")) for mid in all_ids}
+    return presets
 
 
 def probe_hardware(
@@ -189,13 +260,11 @@ def probe_hardware(
     net_col: NetworkCollector | None = None,
 ) -> HardwareProfile:
     """Inspect real machine hardware once at startup and generate the optimal module layout."""
-    own_gpu = gpu_col is None
-    own_sto = sto_col is None
+    own_gpu, own_sto = gpu_col is None, sto_col is None
     gc = gpu_col or GpuCollector()
     sc = sys_col or SystemCollector()
     stc = sto_col or StorageCollector()
     nc = net_col or NetworkCollector()
-
     try:
         gc.wait_initial(0.6)
         wait_initial_hwmon(0.35)
@@ -219,104 +288,8 @@ def probe_hardware(
     non_cpu_sensors = [t for t in sys_snap.temps if t.category in ("board", "nic", "nvme")]
     has_thermals = bool(non_cpu_sensors or sys_snap.fans or sys_snap.cpu.temp_c is not None)
 
-    modules: list[ModuleSpec] = []
-    idx = 1
-
-    def add_mod(mid: str, kind: str, title: str, expanded: bool = True, gpu_index: int = -1) -> None:
-        nonlocal idx
-        modules.append(
-            ModuleSpec(
-                id=mid,
-                code=f"{idx:02d}",
-                kind=kind,
-                title=title,
-                gpu_index=gpu_index,
-                default_expanded=expanded,
-            )
-        )
-        idx += 1
-
-    # 1) One dedicated collapsible bay per detected GPU (concise header title)
-    for g in gpus:
-        concise = g.short_name.replace(" Blackwell Max-Q", "").replace(" Blackwell", "")
-        add_mod(
-            f"gpu:{g.index}",
-            "gpu",
-            f"GPU {g.index} // {concise.upper()}",
-            expanded=True,
-            gpu_index=g.index,
-        )
-
-    # 2) CPU bay
-    add_mod("cpu", "cpu", f"CPU // {sys_snap.cpu.model.upper()}", expanded=True)
-
-    # 3) Thermals & Fans (only if sensors/fans detected)
-    if has_thermals:
-        add_mod("thermals", "thermals", "THERMALS & FANS", expanded=False)
-
-    # 4) Memory & Swap
-    mem_title = "MEMORY & SWAP" if sys_snap.memory.swap_total_gib > 0.05 else "MEMORY"
-    add_mod("memory", "memory", mem_title, expanded=True)
-
-    # 5) Laptop Battery (only if present)
-    if has_battery:
-        add_mod("battery", "battery", "POWER & BATTERY", expanded=True)
-
-    # 6) Storage & Live IOPS (only if disks or mounts exist)
-    if sto_snap.disks or sto_snap.mounts:
-        add_mod("storage", "storage", "STORAGE & IOPS", expanded=True)
-
-    # 7) Network Throughput & Local Services (auto-detected)
-    if has_network:
-        add_mod("network", "network", "NETWORK & SERVICES", expanded=False)
-
-    # 8) Top Processes & Active VFX/3D DCC Pipeline Monitor
-    add_mod("processes", "processes", "TOP PROCESSES & DCC", expanded=False)
-
-    # 9) Disk Space Breakdown (lazy-loaded on expand)
-    add_mod("diskmap", "diskmap", "DISK SPACE BREAKDOWN", expanded=False)
-
-    # 10) Installed Packages (lazy-loaded on expand, only if package managers exist)
-    if pkg_sources:
-        add_mod("packages", "packages", "INSTALLED PACKAGES", expanded=False)
-
-    # Auto-generated smart view presets adapted to this machine's hardware!
-    all_ids = [m.id for m in modules]
-    presets: dict[str, dict[str, bool]] = {}
-
-    # ALL: primary live telemetry expanded, deep inspectors collapsed
-    presets["ALL"] = {m.id: m.default_expanded for m in modules}
-
-    # LLM preset (auto-generated if >= 16 GiB VRAM, multi-GPU, or Apple Silicon unified memory >= 16 GiB)
-    is_mac_unified = (IS_MACOS or sys.platform == "darwin") and sys_snap.memory.total_gib >= 16.0
-    if gpus and (total_vram_gib >= 16.0 or len(gpus) >= 2 or is_mac_unified):
-        presets["LLM"] = {
-            mid: (mid.startswith("gpu:") or mid in ("memory", "storage"))
-            for mid in all_ids
-        }
-
-    # DCC preset (Workstation / VFX / 3D: GPUs if present + CPU + Memory/Swap + Storage IOPS + Top Processes & DCC)
-    presets["DCC"] = {
-        mid: (mid.startswith("gpu:") or mid in ("cpu", "memory", "storage", "processes"))
-        for mid in all_ids
-    }
-
-    # GAME preset (primary GPU + CPU + Thermals)
-    if gpus:
-        presets["GAME"] = {
-            mid: (mid in ("gpu:0", "cpu", "thermals"))
-            for mid in all_ids
-        }
-
-    # MINI: every category collapsed to a crisp 1-line live telemetry bar!
-    presets["MINI"] = {mid: False for mid in all_ids}
-
-    # AUDIT: storage breakdown + packages + storage mounts
-    presets["AUDIT"] = {
-        mid: (mid in ("storage", "diskmap", "packages"))
-        for mid in all_ids
-    }
-
+    modules = _build_module_specs(gpus, sys_snap, sto_snap, has_battery, has_network, has_thermals, pkg_sources)
+    presets = _build_preset_views(modules, gpus, sys_snap, total_vram_gib)
     return HardwareProfile(
         hostname=sys_snap.hostname,
         cpu_model=sys_snap.cpu.model,

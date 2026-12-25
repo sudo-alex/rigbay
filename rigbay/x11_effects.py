@@ -27,8 +27,8 @@ def active_qt_platform() -> str:
             pname = (app.platformName() or "").lower()
             if pname:
                 return pname
-    except Exception:
-        pass
+    except (ImportError, AttributeError, RuntimeError) as exc:
+        logger.debug("QApplication.platformName() failed: %s", exc)
     env_plat = os.environ.get("QT_QPA_PLATFORM", "").lower().strip()
     if env_plat:
         return env_plat.split(";", 1)[0].strip()
@@ -68,78 +68,29 @@ def _x11_nonfatal_error_handler(_dpy: int | None, _err: int | None) -> int:
 
 
 def _configure_x11_signatures(x11: ctypes.CDLL) -> None:
-    x11.XSetErrorHandler.argtypes = [ctypes.c_void_p]
-    x11.XSetErrorHandler.restype = ctypes.c_void_p
-    x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
-    x11.XOpenDisplay.restype = ctypes.c_void_p
-    x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
-    x11.XCloseDisplay.restype = ctypes.c_int
-    x11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
-    x11.XInternAtom.restype = ctypes.c_ulong
-    x11.XDefaultScreen.argtypes = [ctypes.c_void_p]
-    x11.XDefaultScreen.restype = ctypes.c_int
-    x11.XRootWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
-    x11.XRootWindow.restype = ctypes.c_ulong
-    x11.XGetSelectionOwner.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
-    x11.XGetSelectionOwner.restype = ctypes.c_ulong
-    x11.XChangeProperty.argtypes = [
-        ctypes.c_void_p,
-        ctypes.c_ulong,
-        ctypes.c_ulong,
-        ctypes.c_ulong,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_void_p,
-        ctypes.c_int,
-    ]
-    x11.XChangeProperty.restype = ctypes.c_int
-    x11.XDeleteProperty.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong]
-    x11.XDeleteProperty.restype = ctypes.c_int
-    x11.XFlush.argtypes = [ctypes.c_void_p]
-    x11.XFlush.restype = ctypes.c_int
-    x11.XGetWindowProperty.argtypes = [
-        ctypes.c_void_p,
-        ctypes.c_ulong,
-        ctypes.c_ulong,
-        ctypes.c_long,
-        ctypes.c_long,
-        ctypes.c_int,
-        ctypes.c_ulong,
-        ctypes.POINTER(ctypes.c_ulong),
-        ctypes.POINTER(ctypes.c_int),
-        ctypes.POINTER(ctypes.c_ulong),
-        ctypes.POINTER(ctypes.c_ulong),
-        ctypes.POINTER(ctypes.c_void_p),
-    ]
-    x11.XGetWindowProperty.restype = ctypes.c_int
-    x11.XFree.argtypes = [ctypes.c_void_p]
-    x11.XFree.restype = ctypes.c_int
-    x11.XGetWindowAttributes.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(_XWindowAttributes)]
-    x11.XGetWindowAttributes.restype = ctypes.c_int
-    x11.XTranslateCoordinates.argtypes = [
-        ctypes.c_void_p,
-        ctypes.c_ulong,
-        ctypes.c_ulong,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.POINTER(ctypes.c_int),
-        ctypes.POINTER(ctypes.c_int),
-        ctypes.POINTER(ctypes.c_ulong),
-    ]
-    x11.XTranslateCoordinates.restype = ctypes.c_int
-    x11.XGetImage.argtypes = [
-        ctypes.c_void_p,
-        ctypes.c_ulong,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_uint,
-        ctypes.c_uint,
-        ctypes.c_ulong,
-        ctypes.c_int,
-    ]
-    x11.XGetImage.restype = ctypes.POINTER(_XImage)
-    x11.XDestroyImage.argtypes = [ctypes.POINTER(_XImage)]
-    x11.XDestroyImage.restype = ctypes.c_int
+    c_vp, c_ul, c_ip, c_ulp = ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_ulong)
+    specs = (
+        ("XSetErrorHandler", [c_vp], c_vp),
+        ("XOpenDisplay", [ctypes.c_char_p], c_vp),
+        ("XCloseDisplay", [c_vp], ctypes.c_int),
+        ("XInternAtom", [c_vp, ctypes.c_char_p, ctypes.c_int], c_ul),
+        ("XDefaultScreen", [c_vp], ctypes.c_int),
+        ("XRootWindow", [c_vp, ctypes.c_int], c_ul),
+        ("XGetSelectionOwner", [c_vp, c_ul], c_ul),
+        ("XChangeProperty", [c_vp, c_ul, c_ul, c_ul, ctypes.c_int, ctypes.c_int, c_vp, ctypes.c_int], ctypes.c_int),
+        ("XDeleteProperty", [c_vp, c_ul, c_ul], ctypes.c_int),
+        ("XFlush", [c_vp], ctypes.c_int),
+        ("XGetWindowProperty", [c_vp, c_ul, c_ul, ctypes.c_long, ctypes.c_long, ctypes.c_int, c_ul, c_ulp, c_ip, c_ulp, c_ulp, ctypes.POINTER(c_vp)], ctypes.c_int),
+        ("XFree", [c_vp], ctypes.c_int),
+        ("XGetWindowAttributes", [c_vp, c_ul, ctypes.POINTER(_XWindowAttributes)], ctypes.c_int),
+        ("XTranslateCoordinates", [c_vp, c_ul, c_ul, ctypes.c_int, ctypes.c_int, c_ip, c_ip, c_ulp], ctypes.c_int),
+        ("XGetImage", [c_vp, c_ul, ctypes.c_int, ctypes.c_int, ctypes.c_uint, ctypes.c_uint, c_ul, ctypes.c_int], ctypes.POINTER(_XImage)),
+        ("XDestroyImage", [ctypes.POINTER(_XImage)], ctypes.c_int),
+    )
+    for name, argtypes, restype in specs:
+        fn = getattr(x11, name)
+        fn.argtypes = argtypes
+        fn.restype = restype
 
 
 def _load_x11() -> ctypes.CDLL | None:
@@ -399,75 +350,84 @@ def _get_cardinal_prop(x11: ctypes.CDLL, dpy: int, win_id: int, atom_name: bytes
         x11.XFree(prop)
 
 
+def _non_x11_diag_info(disp: str) -> X11DiagInfo:
+    plat = active_qt_platform()
+    wl = plat.startswith("wayland")
+    note = (
+        "Native Wayland session (compositing always ON — true 32-bit ARGB glass active; "
+        "for permanent Always-on-Top / saved position in KDE Plasma Wayland, add a Window Rule: "
+        "System Settings → Window Management → Window Rules → Window Title = Rigbay)."
+        if wl
+        else f"Not running on X11 (platform={plat})"
+    )
+    return X11DiagInfo(
+        is_x11=False,
+        display=os.environ.get("WAYLAND_DISPLAY", "") if wl else disp,
+        compositor_active=wl,
+        compositor_owner_id=0,
+        window_depth=32 if wl else 0,
+        opacity_atom_pct=None,
+        root_pixmap_id=0,
+        note=note,
+    )
+
+
+def _format_x11_notes(cm_owner: int, depth: int) -> str:
+    notes: list[str] = []
+    if cm_owner == 0:
+        notes.append("X11 compositor is INACTIVE (_NET_WM_CM_S0 has no owner — e.g. Unreal/Game blocked KWin; press Alt+Shift+F12 in KDE)")
+    if depth and depth != 32:
+        notes.append(f"Window depth is {depth}-bit (not 32-bit ARGB)")
+    if cm_owner != 0 and depth == 32:
+        notes.append("X11 32-bit ARGB + active compositor OK")
+    return "; ".join(notes)
+
+
+def _inspect_x11_live(x11: ctypes.CDLL, dpy: int, win_id: int, disp: str) -> X11DiagInfo:
+    scr = x11.XDefaultScreen(ctypes.c_void_p(dpy))
+    root = int(x11.XRootWindow(ctypes.c_void_p(dpy), scr))
+    cm_atom = _intern(x11, dpy, f"_NET_WM_CM_S{scr}".encode("ascii"))
+    cm_owner = int(x11.XGetSelectionOwner(ctypes.c_void_p(dpy), ctypes.c_ulong(cm_atom)))
+
+    depth = 0
+    op_pct: float | None = None
+    if win_id:
+        attrs = _XWindowAttributes()
+        if x11.XGetWindowAttributes(ctypes.c_void_p(dpy), ctypes.c_ulong(win_id), ctypes.byref(attrs)) != 0:
+            depth = int(attrs.depth)
+        raw_op = _get_cardinal_prop(x11, dpy, win_id, b"_NET_WM_WINDOW_OPACITY")
+        if raw_op is not None:
+            op_pct = round((raw_op / 0xFFFFFFFF) * 100.0, 1)
+
+    root_pmap = (
+        _get_cardinal_prop(x11, dpy, root, b"_XROOTPMAP_ID")
+        or _get_cardinal_prop(x11, dpy, root, b"ESETROOT_PMAP_ID")
+        or 0
+    )
+    return X11DiagInfo(
+        is_x11=True,
+        display=disp,
+        compositor_active=(cm_owner != 0),
+        compositor_owner_id=cm_owner,
+        window_depth=depth,
+        opacity_atom_pct=op_pct,
+        root_pixmap_id=root_pmap,
+        note=_format_x11_notes(cm_owner, depth),
+    )
+
+
 def inspect_x11_window(win_id: int) -> X11DiagInfo:
     """Return live X11 diagnostic metadata for a mapped window (depth, compositor, opacity, root pmap)."""
     disp = os.environ.get("DISPLAY", "")
     x11 = _load_x11()
     if x11 is None:
-        plat = active_qt_platform()
-        wl = plat.startswith("wayland")
-        note = (
-            "Native Wayland session (compositing always ON — true 32-bit ARGB glass active; "
-            "for permanent Always-on-Top / saved position in KDE Plasma Wayland, add a Window Rule: "
-            "System Settings → Window Management → Window Rules → Window Title = Rigbay)."
-            if wl
-            else f"Not running on X11 (platform={plat})"
-        )
-        return X11DiagInfo(
-            is_x11=False,
-            display=os.environ.get("WAYLAND_DISPLAY", "") if wl else disp,
-            compositor_active=wl,
-            compositor_owner_id=0,
-            window_depth=32 if wl else 0,
-            opacity_atom_pct=None,
-            root_pixmap_id=0,
-            note=note,
-        )
-
+        return _non_x11_diag_info(disp)
     with _X11_LOCK:
         dpy = _get_cached_display(x11)
         if not dpy:
             return X11DiagInfo(False, disp, False, 0, 0, None, 0, "XOpenDisplay failed")
         try:
-            scr = x11.XDefaultScreen(ctypes.c_void_p(dpy))
-            root = int(x11.XRootWindow(ctypes.c_void_p(dpy), scr))
-            cm_atom = _intern(x11, dpy, f"_NET_WM_CM_S{scr}".encode("ascii"))
-            cm_owner = int(x11.XGetSelectionOwner(ctypes.c_void_p(dpy), ctypes.c_ulong(cm_atom)))
-
-            depth = 0
-            op_pct: float | None = None
-            if win_id:
-                attrs = _XWindowAttributes()
-                if x11.XGetWindowAttributes(ctypes.c_void_p(dpy), ctypes.c_ulong(win_id), ctypes.byref(attrs)) != 0:
-                    depth = int(attrs.depth)
-                raw_op = _get_cardinal_prop(x11, dpy, win_id, b"_NET_WM_WINDOW_OPACITY")
-                if raw_op is not None:
-                    op_pct = round((raw_op / 0xFFFFFFFF) * 100.0, 1)
-
-            root_pmap = (
-                _get_cardinal_prop(x11, dpy, root, b"_XROOTPMAP_ID")
-                or _get_cardinal_prop(x11, dpy, root, b"ESETROOT_PMAP_ID")
-                or 0
-            )
-
-            notes: list[str] = []
-            if cm_owner == 0:
-                notes.append("X11 compositor is INACTIVE (_NET_WM_CM_S0 has no owner — e.g. Unreal/Game blocked KWin; press Alt+Shift+F12 in KDE)")
-            if depth and depth != 32:
-                notes.append(f"Window depth is {depth}-bit (not 32-bit ARGB)")
-            if cm_owner != 0 and depth == 32:
-                notes.append("X11 32-bit ARGB + active compositor OK")
-
-            return X11DiagInfo(
-                is_x11=True,
-                display=disp,
-                compositor_active=(cm_owner != 0),
-                compositor_owner_id=cm_owner,
-                window_depth=depth,
-                opacity_atom_pct=op_pct,
-                root_pixmap_id=root_pmap,
-                note="; ".join(notes),
-            )
+            return _inspect_x11_live(x11, dpy, win_id, disp)
         except (OSError, ctypes.ArgumentError, ValueError) as exc:
             _close_cached_display()
             return X11DiagInfo(True, disp, False, 0, 0, None, 0, f"inspect error: {exc}")
@@ -542,6 +502,38 @@ def get_physical_window_rect(win_id: int) -> tuple[int, int, int, int] | None:
             return None
 
 
+def _get_root_window_and_attrs(x11: ctypes.CDLL) -> tuple[int, int, _XWindowAttributes] | None:
+    dpy = _get_cached_display(x11)
+    if not dpy:
+        return None
+    scr = x11.XDefaultScreen(ctypes.c_void_p(dpy))
+    root = int(x11.XRootWindow(ctypes.c_void_p(dpy), scr))
+    rattrs = _XWindowAttributes()
+    if x11.XGetWindowAttributes(ctypes.c_void_p(dpy), ctypes.c_ulong(root), ctypes.byref(rattrs)) != 0:
+        return dpy, root, rattrs
+    _close_cached_display()
+    dpy = _get_cached_display(x11)
+    if not dpy:
+        return None
+    scr = x11.XDefaultScreen(ctypes.c_void_p(dpy))
+    root = int(x11.XRootWindow(ctypes.c_void_p(dpy), scr))
+    if x11.XGetWindowAttributes(ctypes.c_void_p(dpy), ctypes.c_ulong(root), ctypes.byref(rattrs)) == 0:
+        return None
+    return dpy, root, rattrs
+
+
+def _ximage_to_qimage(x11: ctypes.CDLL, ximg_ptr: ctypes.POINTER(_XImage)) -> QImage | None:
+    try:
+        ximg = ximg_ptr.contents
+        if ximg.bits_per_pixel != 32 or not ximg.data:
+            return None
+        nbytes = ximg.bytes_per_line * ximg.height
+        buf = ctypes.string_at(ximg.data, nbytes)
+        return QImage(buf, ximg.width, ximg.height, ximg.bytes_per_line, QImage.Format.Format_RGB32).copy()
+    finally:
+        x11.XDestroyImage(ximg_ptr)
+
+
 def grab_x11_root_region(x: int, y: int, width: int, height: int) -> QImage | None:
     """Grab exact physical pixel region directly from the X11 root framebuffer via XGetImage."""
     if width <= 0 or height <= 0:
@@ -550,54 +542,26 @@ def grab_x11_root_region(x: int, y: int, width: int, height: int) -> QImage | No
     if x11 is None:
         return None
     with _X11_LOCK:
-        dpy = _get_cached_display(x11)
-        if not dpy:
-            return None
         try:
-            scr = x11.XDefaultScreen(ctypes.c_void_p(dpy))
-            root = int(x11.XRootWindow(ctypes.c_void_p(dpy), scr))
-            rattrs = _XWindowAttributes()
-            if x11.XGetWindowAttributes(ctypes.c_void_p(dpy), ctypes.c_ulong(root), ctypes.byref(rattrs)) == 0:
-                _close_cached_display()
-                dpy = _get_cached_display(x11)
-                if not dpy:
-                    return None
-                scr = x11.XDefaultScreen(ctypes.c_void_p(dpy))
-                root = int(x11.XRootWindow(ctypes.c_void_p(dpy), scr))
-                if x11.XGetWindowAttributes(ctypes.c_void_p(dpy), ctypes.c_ulong(root), ctypes.byref(rattrs)) == 0:
-                    return None
-
-            sx = max(0, x)
-            sy = max(0, y)
-            ex = min(int(rattrs.width), x + width)
-            ey = min(int(rattrs.height), y + height)
+            root_info = _get_root_window_and_attrs(x11)
+            if root_info is None:
+                return None
+            dpy, root, rattrs = root_info
+            sx, sy = max(0, x), max(0, y)
+            ex, ey = min(int(rattrs.width), x + width), min(int(rattrs.height), y + height)
             if ex <= sx or ey <= sy:
                 return None
-            cw = ex - sx
-            ch = ey - sy
-
             ximg_ptr = x11.XGetImage(
                 ctypes.c_void_p(dpy),
                 ctypes.c_ulong(root),
                 sx,
                 sy,
-                cw,
-                ch,
+                ex - sx,
+                ey - sy,
                 ctypes.c_ulong(0xFFFFFFFF),
                 2,  # ZPixmap
             )
-            if not ximg_ptr:
-                return None
-            try:
-                ximg = ximg_ptr.contents
-                if ximg.bits_per_pixel != 32 or not ximg.data:
-                    return None
-                nbytes = ximg.bytes_per_line * ximg.height
-                buf = ctypes.string_at(ximg.data, nbytes)
-                img = QImage(buf, ximg.width, ximg.height, ximg.bytes_per_line, QImage.Format.Format_RGB32)
-                return img.copy()
-            finally:
-                x11.XDestroyImage(ximg_ptr)
+            return _ximage_to_qimage(x11, ximg_ptr) if ximg_ptr else None
         except (OSError, ctypes.ArgumentError, ValueError) as exc:
             logger.debug("grab_x11_root_region failed: %s", exc)
             _close_cached_display()

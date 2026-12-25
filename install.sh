@@ -12,8 +12,17 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LAUNCHER_SRC="${SCRIPT_DIR}/bin/rigbay"
 ICON_SRC="${SCRIPT_DIR}/rigbay/assets/rigbay.svg"
 
-XDG_DATA_HOME_EFF="${XDG_DATA_HOME:-${HOME}/.local/share}"
-XDG_CONFIG_HOME_EFF="${XDG_CONFIG_HOME:-${HOME}/.config}"
+if [[ -n "${XDG_DATA_HOME:-}" && "${XDG_DATA_HOME}" == /* ]]; then
+    XDG_DATA_HOME_EFF="${XDG_DATA_HOME}"
+else
+    XDG_DATA_HOME_EFF="${HOME}/.local/share"
+fi
+
+if [[ -n "${XDG_CONFIG_HOME:-}" && "${XDG_CONFIG_HOME}" == /* ]]; then
+    XDG_CONFIG_HOME_EFF="${XDG_CONFIG_HOME}"
+else
+    XDG_CONFIG_HOME_EFF="${HOME}/.config"
+fi
 
 BIN_DIR="${HOME}/.local/bin"
 APP_DIR="${XDG_DATA_HOME_EFF}/applications"
@@ -68,27 +77,33 @@ check_deps() {
 }
 
 quote_desktop_arg() {
-    local arg="${1//%/%%}"
+    local arg="$1"
     if [[ "$arg" =~ [[:space:]\"\'\\\$\`\&\|\;\(\)\<\>\~\*\?\#] ]]; then
         arg="${arg//\\/\\\\}"
         arg="${arg//\"/\\\"}"
         arg="${arg//\$/\\\$}"
         arg="${arg//\`/\\\`}"
-        printf '"%s"' "$arg"
-    else
-        printf '%s' "$arg"
+        arg="\"${arg}\""
     fi
+    printf '%s' "${arg//%/%%}"
 }
 
 desktop_content() {
+    if command -v python3 >/dev/null 2>&1; then
+        local generated=""
+        if generated="$(PYTHONPATH="${SCRIPT_DIR}${PYTHONPATH:+:${PYTHONPATH}}" python3 -m rigbay.desktop --print-desktop "${BIN_DST}" 2>/dev/null)" && [[ -n "${generated}" ]]; then
+            printf '%s\n' "${generated}"
+            return 0
+        fi
+    fi
     local exec_quoted
     exec_quoted="$(quote_desktop_arg "${BIN_DST}")"
     cat <<EOF
 [Desktop Entry]
 Type=Application
 Name=Rigbay
-GenericName=System Resource HUD
-Comment=Conky-light multi-design GPU, CPU, thermal, IOPS, LLM & DCC HUD
+GenericName=System Telemetry HUD
+Comment=Conky-light, multi-design workstation HUD for GPUs, LLMs, VFX/DCCs & CPU cores
 Exec=${exec_quoted}
 Icon=rigbay
 Terminal=false
@@ -97,6 +112,12 @@ Keywords=monitor;gpu;nvidia;amd;conky;hud;temps;iops;llm;dcc;htop;wayland;
 StartupNotify=false
 StartupWMClass=rigbay
 EOF
+}
+
+refresh_desktop_db() {
+    if command -v update-desktop-database >/dev/null 2>&1 && [[ -d "${APP_DIR}" ]]; then
+        update-desktop-database "${APP_DIR}" >/dev/null 2>&1 || true
+    fi
 }
 
 if [[ "$UNINSTALL" -eq 1 ]]; then
@@ -110,6 +131,13 @@ if [[ "$UNINSTALL" -eq 1 ]]; then
             fi
         fi
     done
+    if [[ "$PLAN" -eq 1 ]]; then
+        if command -v update-desktop-database >/dev/null 2>&1 && [[ -d "${APP_DIR}" ]]; then
+            echo "[plan] update-desktop-database ${APP_DIR}"
+        fi
+    else
+        refresh_desktop_db
+    fi
     exit 0
 fi
 
@@ -142,6 +170,8 @@ if [[ "$AUTOSTART" -eq 1 ]]; then
     desktop_content > "${AUTOSTART_DST}"
     echo "Enabled autostart:  ${AUTOSTART_DST}"
 fi
+
+refresh_desktop_db
 
 if [[ ":${PATH}:" != *":${BIN_DIR}:"* ]]; then
     echo "Note: add ${BIN_DIR} to your PATH to run 'rigbay' from any shell."

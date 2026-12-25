@@ -10,6 +10,7 @@ import ctypes
 import getpass
 import logging
 import os
+from pathlib import Path
 import re
 import subprocess
 import sys
@@ -17,6 +18,22 @@ import threading
 from urllib.parse import urlparse
 
 logger = logging.getLogger(__name__)
+
+
+def xdg_config_home() -> Path:
+    """Return XDG_CONFIG_HOME if absolute, else ~/.config (per XDG Base Dir spec)."""
+    val = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    if val and os.path.isabs(val):
+        return Path(val)
+    return Path.home() / ".config"
+
+
+def xdg_data_home() -> Path:
+    """Return XDG_DATA_HOME if absolute, else ~/.local/share (per XDG Base Dir spec)."""
+    val = os.environ.get("XDG_DATA_HOME", "").strip()
+    if val and os.path.isabs(val):
+        return Path(val)
+    return Path.home() / ".local" / "share"
 
 
 def _has_control_chars(value: str) -> bool:
@@ -63,11 +80,12 @@ def current_user_tag() -> str:
     if hasattr(os, "getuid"):
         try:
             return str(os.getuid())
-        except OSError:
-            pass
+        except OSError as exc:
+            logger.debug("os.getuid() failed: %s", exc)
     try:
         raw = getpass.getuser()
-    except Exception:
+    except (OSError, KeyError, ImportError) as exc:
+        logger.debug("getpass.getuser() failed: %s", exc)
         raw = os.environ.get("USERNAME") or os.environ.get("USER") or "user"
     cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "_", raw).strip("_")
     return cleaned or "user"
@@ -140,63 +158,50 @@ def set_windows_dwm_blur(hwnd: int, enabled: bool) -> bool:
         return False
 
 
+def _load_win32_window_fns():
+    user32 = ctypes.WinDLL("user32", use_last_error=True)  # type: ignore[attr-defined]
+    get_fn = getattr(user32, "GetWindowLongPtrW", None) or user32.GetWindowLongW
+    set_fn = getattr(user32, "SetWindowLongPtrW", None) or user32.SetWindowLongW
+    set_pos = user32.SetWindowPos
+    get_fn.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    get_fn.restype = ctypes.c_ssize_t
+    set_fn.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_ssize_t]
+    set_fn.restype = ctypes.c_ssize_t
+    set_pos.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_uint,
+    ]
+    set_pos.restype = ctypes.c_int
+    return get_fn, set_fn, set_pos
+
+
 def set_windows_click_through(hwnd: int, enabled: bool) -> bool:
     """Toggle Win32 WS_EX_TRANSPARENT | WS_EX_LAYERED for reliable click-through Ghost Mode."""
     if not IS_WINDOWS or not hwnd:
         return False
     try:
-        user32 = ctypes.WinDLL("user32", use_last_error=True)  # type: ignore[attr-defined]
+        get_fn, set_fn, set_pos = _load_win32_window_fns()
         gwl_exstyle = -20
-        ws_ex_transparent = 0x00000020
-        ws_ex_layered = 0x00080000
-        swp_nosize = 0x0001
-        swp_nomove = 0x0002
-        swp_nozorder = 0x0004
-        swp_framechanged = 0x0020
-
-        get_fn = getattr(user32, "GetWindowLongPtrW", None) or user32.GetWindowLongW
-        set_fn = getattr(user32, "SetWindowLongPtrW", None) or user32.SetWindowLongW
-        set_pos = user32.SetWindowPos
-        get_fn.argtypes = [ctypes.c_void_p, ctypes.c_int]
-        get_fn.restype = ctypes.c_ssize_t
-        set_fn.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_ssize_t]
-        set_fn.restype = ctypes.c_ssize_t
-        set_pos.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.c_uint,
-        ]
-        set_pos.restype = ctypes.c_int
-
+        ws_ex_transparent, ws_ex_layered = 0x00000020, 0x00080000
+        swp_flags = 0x0001 | 0x0002 | 0x0004 | 0x0020  # NOSIZE | NOMOVE | NOZORDER | FRAMECHANGED
         hwnd_ptr = ctypes.c_void_p(int(hwnd))
+
         ctypes.set_last_error(0)
         style = int(get_fn(hwnd_ptr, gwl_exstyle))
         if style == 0 and ctypes.get_last_error() != 0:
             return False
 
-        if enabled:
-            new_style = style | ws_ex_transparent | ws_ex_layered
-        else:
-            new_style = style & ~ws_ex_transparent
-
+        new_style = (style | ws_ex_transparent | ws_ex_layered) if enabled else (style & ~ws_ex_transparent)
         ctypes.set_last_error(0)
-        prev = int(set_fn(hwnd_ptr, gwl_exstyle, new_style))
-        if prev == 0 and ctypes.get_last_error() != 0:
+        if int(set_fn(hwnd_ptr, gwl_exstyle, new_style)) == 0 and ctypes.get_last_error() != 0:
             return False
 
-        set_pos(
-            hwnd_ptr,
-            None,
-            0,
-            0,
-            0,
-            0,
-            swp_nomove | swp_nosize | swp_nozorder | swp_framechanged,
-        )
+        set_pos(hwnd_ptr, None, 0, 0, 0, 0, swp_flags)
         return True
     except (OSError, AttributeError, ValueError, ctypes.ArgumentError) as exc:
         logger.debug("set_windows_click_through failed: %s", exc)
@@ -218,5 +223,6 @@ def read_windows_accent_hex() -> str | None:
         g = (abgr >> 8) & 0xFF
         b = (abgr >> 16) & 0xFF
         return f"#{r:02x}{g:02x}{b:02x}"
-    except Exception:
+    except (OSError, ImportError, ValueError, TypeError) as exc:
+        logger.debug("read_windows_accent_hex failed: %s", exc)
         return None

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import argparse
+import logging
 import os
 from pathlib import Path
 import plistlib
@@ -9,26 +11,20 @@ import shutil
 import subprocess
 import sys
 
-from .platform_os import NO_WINDOW_FLAGS
+from .platform_os import IS_MACOS, IS_WINDOWS, NO_WINDOW_FLAGS, xdg_config_home, xdg_data_home
 
-
-def _xdg_data_home() -> Path:
-    val = os.environ.get("XDG_DATA_HOME", "").strip()
-    return Path(val) if val else (Path.home() / ".local" / "share")
-
-
-def _xdg_config_home() -> Path:
-    val = os.environ.get("XDG_CONFIG_HOME", "").strip()
-    return Path(val) if val else (Path.home() / ".config")
+logger = logging.getLogger(__name__)
 
 
 def _quote_desktop_arg(arg: str) -> str:
-    """Quote a path for FreeDesktop Exec= if it contains spaces or reserved chars."""
-    escaped = arg.replace("%", "%%")
-    if not any(ch in escaped for ch in ' \t\n"\'\\$`<>~|&;()*?#'):
-        return escaped
-    escaped = escaped.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$").replace("`", "\\`")
-    return f'"{escaped}"'
+    """Two-pass FreeDesktop Exec= escaping: (1) quote/escape arg, (2) escape % -> %%."""
+    needs_quote = any(ch in arg for ch in ' \t\n"\'\\$`<>~|&;()*?#')
+    if needs_quote:
+        escaped = arg.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$").replace("`", "\\`")
+        quoted = f'"{escaped}"'
+    else:
+        quoted = arg
+    return quoted.replace("%", "%%")
 
 
 def _resolve_exec_cmd() -> str:
@@ -38,20 +34,31 @@ def _resolve_exec_cmd() -> str:
     return f"{_quote_desktop_arg(sys.executable)} -m rigbay"
 
 
-def _desktop_entry_text(exec_cmd: str) -> str:
+def generate_desktop_entry(
+    exec_cmd: str,
+    *,
+    generic_name: str = "System Telemetry HUD",
+    comment: str = "Conky-light, multi-design workstation HUD for GPUs, LLMs, VFX/DCCs & CPU cores",
+    keywords: str = "monitor;gpu;nvidia;amd;conky;hud;temps;iops;llm;dcc;htop;wayland;",
+) -> str:
+    """Build canonical FreeDesktop .desktop entry content."""
     return (
         "[Desktop Entry]\n"
         "Type=Application\n"
         "Name=Rigbay\n"
-        "GenericName=System Telemetry HUD\n"
-        "Comment=Conky-light, multi-design Linux workstation HUD for GPUs, LLMs, VFX/DCCs & CPU cores\n"
+        f"GenericName={generic_name}\n"
+        f"Comment={comment}\n"
         f"Exec={exec_cmd}\n"
         "Icon=rigbay\n"
         "Terminal=false\n"
         "Categories=System;Monitor;Utility;\n"
+        f"Keywords={keywords}\n"
         "StartupNotify=false\n"
         "StartupWMClass=rigbay\n"
     )
+
+
+_desktop_entry_text = generate_desktop_entry
 
 
 def bundled_icon_path() -> Path:
@@ -124,8 +131,8 @@ def _install_windows(autostart: bool = False) -> list[Path]:
             ) as key:
                 winreg.SetValueEx(key, "Rigbay", 0, winreg.REG_SZ, run_val)
             written.append(Path(r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Rigbay"))
-        except Exception:
-            pass
+        except (OSError, ImportError, ValueError) as exc:
+            logger.debug("Windows autostart registry write failed: %s", exc)
     return written
 
 
@@ -137,8 +144,8 @@ def _uninstall_windows() -> list[Path]:
         try:
             lnk_path.unlink()
             removed.append(lnk_path)
-        except OSError:
-            pass
+        except OSError as exc:
+            logger.debug("Failed removing %s: %s", lnk_path, exc)
     try:
         import winreg  # type: ignore[import-not-found]
 
@@ -150,8 +157,8 @@ def _uninstall_windows() -> list[Path]:
         ) as key:
             winreg.DeleteValue(key, "Rigbay")
         removed.append(Path(r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Rigbay"))
-    except Exception:
-        pass
+    except (OSError, ImportError, ValueError) as exc:
+        logger.debug("Windows autostart registry cleanup skipped: %s", exc)
     return removed
 
 
@@ -182,20 +189,35 @@ def _uninstall_macos() -> list[Path]:
         try:
             plist_path.unlink()
             removed.append(plist_path)
-        except OSError:
-            pass
+        except OSError as exc:
+            logger.debug("Failed removing %s: %s", plist_path, exc)
     return removed
+
+
+def _update_desktop_database(apps_dir: Path) -> None:
+    if not shutil.which("update-desktop-database") or not apps_dir.is_dir():
+        return
+    try:
+        subprocess.run(
+            ["update-desktop-database", str(apps_dir)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        logger.debug("update-desktop-database failed: %s", exc)
 
 
 def install_desktop_integration(autostart: bool = False) -> list[Path]:
     """Install OS-native user app launcher/shortcut and optional login autostart."""
-    if sys.platform == "win32":
+    if IS_WINDOWS:
         return _install_windows(autostart=autostart)
-    if sys.platform == "darwin":
+    if IS_MACOS:
         return _install_macos(autostart=autostart)
 
     written: list[Path] = []
-    data_home = _xdg_data_home()
+    data_home = xdg_data_home()
     apps_dir = data_home / "applications"
     icon_dir = data_home / "icons" / "hicolor" / "scalable" / "apps"
     apps_dir.mkdir(parents=True, exist_ok=True)
@@ -207,45 +229,35 @@ def install_desktop_integration(autostart: bool = False) -> list[Path]:
         shutil.copy2(icon_src, icon_dst)
         written.append(icon_dst)
 
-    entry = _desktop_entry_text(_resolve_exec_cmd())
+    entry = generate_desktop_entry(_resolve_exec_cmd())
     app_desktop = apps_dir / "rigbay.desktop"
     app_desktop.write_text(entry, encoding="utf-8")
     written.append(app_desktop)
 
     if autostart:
-        auto_dir = _xdg_config_home() / "autostart"
+        auto_dir = xdg_config_home() / "autostart"
         auto_dir.mkdir(parents=True, exist_ok=True)
         auto_desktop = auto_dir / "rigbay.desktop"
         auto_desktop.write_text(entry, encoding="utf-8")
         written.append(auto_desktop)
 
-    if shutil.which("update-desktop-database"):
-        try:
-            subprocess.run(
-                ["update-desktop-database", str(apps_dir)],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=3,
-                check=False,
-            )
-        except (OSError, subprocess.TimeoutExpired):
-            pass
-
+    _update_desktop_database(apps_dir)
     return written
 
 
 def uninstall_desktop_integration() -> list[Path]:
     """Remove OS-native user app launcher/shortcut and autostart entry."""
-    if sys.platform == "win32":
+    if IS_WINDOWS:
         return _uninstall_windows()
-    if sys.platform == "darwin":
+    if IS_MACOS:
         return _uninstall_macos()
 
-    data_home = _xdg_data_home()
+    data_home = xdg_data_home()
+    apps_dir = data_home / "applications"
     candidates = [
-        data_home / "applications" / "rigbay.desktop",
+        apps_dir / "rigbay.desktop",
         data_home / "icons" / "hicolor" / "scalable" / "apps" / "rigbay.svg",
-        _xdg_config_home() / "autostart" / "rigbay.desktop",
+        xdg_config_home() / "autostart" / "rigbay.desktop",
     ]
     removed: list[Path] = []
     for p in candidates:
@@ -253,6 +265,20 @@ def uninstall_desktop_integration() -> list[Path]:
             try:
                 p.unlink()
                 removed.append(p)
-            except OSError:
-                pass
+            except OSError as exc:
+                logger.debug("Failed removing %s: %s", p, exc)
+    if removed:
+        _update_desktop_database(apps_dir)
     return removed
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="rigbay.desktop", description="Rigbay desktop entry helper.")
+    parser.add_argument("--print-desktop", metavar="EXEC", required=True, help="Print .desktop file for executable")
+    args = parser.parse_args(argv)
+    sys.stdout.write(generate_desktop_entry(_quote_desktop_arg(args.print_desktop)))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

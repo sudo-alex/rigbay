@@ -17,7 +17,7 @@ from typing import Any
 from . import __version__
 from .config import RigbayConfig, config_dir
 from .desktop import bundled_icon_path, install_desktop_integration, uninstall_desktop_integration
-from .platform_os import IS_WINDOWS, current_user_tag
+from .platform_os import IS_WINDOWS, current_user_tag, xdg_data_home
 from .theme import DESIGN_ORDER, PALETTE_ORDER, THEME_ALIASES
 
 logger = logging.getLogger(__name__)
@@ -181,24 +181,22 @@ def _collect_cli_baseline(cfg: RigbayConfig, args: argparse.Namespace) -> dict[s
     return baseline
 
 
-def _apply_cli_to_cfg(cfg: RigbayConfig, args: argparse.Namespace) -> None:
-    """Apply explicit CLI flags onto cfg before RigbayWindow construction."""
-    if args.design:
-        cfg.design = args.design
-    if args.palette:
-        cfg.palette = args.palette
-    if args.accent:
-        cfg.accent_override = args.accent
-    if args.mode:
-        cfg.window_mode = args.mode
-    if args.dock_edge:
-        cfg.dock_edge = args.dock_edge
-    if args.bar:
-        cfg.dock_mode = True
-    if args.cpu_view:
-        cfg.cpu_view = args.cpu_view
-    if args.peaks:
-        cfg.show_peaks = True
+def _apply_cli_strings_and_opacity(cfg: RigbayConfig, args: argparse.Namespace) -> None:
+    str_fields = (
+        ("design", args.design),
+        ("palette", args.palette),
+        ("accent_override", args.accent),
+        ("window_mode", args.mode),
+        ("dock_edge", args.dock_edge),
+        ("cpu_view", args.cpu_view),
+        ("llm_endpoint", args.llm_endpoint),
+        ("background_preset", args.bg_preset),
+    )
+    for attr, val in str_fields:
+        if val:
+            setattr(cfg, attr, val)
+    if args.bg_image is not None:
+        cfg.background_image = args.bg_image
     if args.opacity is not None:
         cfg.opacity = args.opacity
         if args.opacity < 0.99 and cfg.opacity_mode == "off":
@@ -208,8 +206,15 @@ def _apply_cli_to_cfg(cfg: RigbayConfig, args: argparse.Namespace) -> None:
     if args.opaque:
         cfg.opacity_mode = "off"
         cfg.opacity = 1.0
-    if args.llm_endpoint:
-        cfg.llm_endpoint = args.llm_endpoint
+
+
+def _apply_cli_to_cfg(cfg: RigbayConfig, args: argparse.Namespace) -> None:
+    """Apply explicit CLI flags onto cfg before RigbayWindow construction."""
+    _apply_cli_strings_and_opacity(cfg, args)
+    if args.bar:
+        cfg.dock_mode = True
+    if args.peaks:
+        cfg.show_peaks = True
     if args.refresh_ms is not None:
         cfg.refresh_ms = args.refresh_ms
     if args.no_animations:
@@ -220,14 +225,10 @@ def _apply_cli_to_cfg(cfg: RigbayConfig, args: argparse.Namespace) -> None:
         cfg.scanlines = False
     if args.tray:
         cfg.show_tray = True
-    if args.no_tray:
+    elif args.no_tray:
         cfg.show_tray = False
     if args.no_blur:
         cfg.kwin_blur = False
-    if args.bg_image is not None:
-        cfg.background_image = args.bg_image
-    if args.bg_preset:
-        cfg.background_preset = args.bg_preset
     if args.snapshot:
         cfg.show_tray = False
         cfg._ephemeral = True
@@ -321,34 +322,24 @@ def _acquire_single_instance_server(app: Any, sock_name: str) -> tuple[Any | Non
     return None, False
 
 
-def main(argv: list[str] | None = None) -> int:
-    args = parse_args(argv)
+def _handle_desktop_cli(args: argparse.Namespace) -> int | None:
     if args.uninstall_desktop:
         removed = uninstall_desktop_integration()
-        if removed:
-            for p in removed:
-                print(f"Removed {p}")
-        else:
+        for p in removed:
+            print(f"Removed {p}")
+        if not removed:
             print("No user desktop entries found for Rigbay.")
         return 0
     if args.install_desktop:
-        written = install_desktop_integration(autostart=args.autostart)
-        for p in written:
+        for p in install_desktop_integration(autostart=args.autostart):
             print(f"Installed {p}")
         return 0
+    return None
 
-    if not _ensure_runtime_deps():
-        return 1
 
+def _setup_app_and_ipc(cfg: RigbayConfig, args: argparse.Namespace, argv: list[str] | None) -> tuple[Any, Any | None, bool]:
     from PyQt6.QtGui import QIcon, QSurfaceFormat
     from PyQt6.QtWidgets import QApplication
-    from .ui.main_window import RigbayWindow
-
-    cfg = RigbayConfig.load()
-    cli_baseline = {} if args.snapshot else _collect_cli_baseline(cfg, args)
-    was_ephemeral = cfg._ephemeral
-    cfg._ephemeral = True
-    _apply_cli_to_cfg(cfg, args)
 
     fmt = QSurfaceFormat.defaultFormat()
     fmt.setAlphaBufferSize(8)
@@ -361,7 +352,6 @@ def main(argv: list[str] | None = None) -> int:
     app.setDesktopFileName("rigbay")
     app.setQuitOnLastWindowClosed(not cfg.show_tray)
 
-    # Single-instance guard: re-launching Rigbay raises the running instance instead of duplicating
     ipc_server = None
     is_offscreen = os.environ.get("QT_QPA_PLATFORM", "").lower() in ("offscreen", "minimal")
     if not args.snapshot and not args.new_instance and not is_offscreen:
@@ -370,22 +360,81 @@ def main(argv: list[str] | None = None) -> int:
             if sock_name:
                 ipc_server, should_exit = _acquire_single_instance_server(app, sock_name)
                 if should_exit:
-                    return 0
+                    return app, None, True
         except (OSError, RuntimeError) as exc:
             logger.debug("IPC single-instance setup skipped: %s", exc)
             ipc_server = None
 
-    icon_candidates = [
-        bundled_icon_path(),
-        Path.home() / ".local" / "share" / "icons" / "hicolor" / "scalable" / "apps" / "rigbay.svg",
-    ]
     app_icon = QIcon.fromTheme("rigbay")
-    for ic_path in icon_candidates:
+    for ic_path in (bundled_icon_path(), xdg_data_home() / "icons" / "hicolor" / "scalable" / "apps" / "rigbay.svg"):
         if ic_path.exists():
             app_icon = QIcon(str(ic_path))
             break
     if not app_icon.isNull():
         app.setWindowIcon(app_icon)
+    return app, ipc_server, False
+
+
+def _attach_ipc_handler(ipc_server: Any, win: Any, cfg: RigbayConfig) -> None:
+    if ipc_server is None:
+        return
+
+    def _on_ipc_conn() -> None:
+        while ipc_server.hasPendingConnections():
+            conn = ipc_server.nextPendingConnection()
+            if conn is None:
+                break
+            if conn.waitForReadyRead(50):
+                conn.read(64)
+            conn.close()
+            conn.deleteLater()
+        active_w = win.dock_bar if cfg.dock_mode else win
+        active_w.showNormal()
+        active_w.show()
+        active_w.raise_()
+        active_w.activateWindow()
+
+    ipc_server.newConnection.connect(_on_ipc_conn)
+
+
+def _run_snapshot_mode(app: Any, win: Any, cfg: RigbayConfig, out_path: str) -> int:
+    for _ in range(8):
+        win.tick()
+        win.step_animations_once(0.05)
+        app.processEvents()
+    target_w = win.dock_bar if cfg.dock_mode else win
+    if cfg.dock_mode:
+        win.dock_bar.snap_to_edge()
+    target_w.show()
+    app.processEvents()
+    pm = target_w.grab()
+    win._quitting = True
+    win.close()
+    if not pm.save(out_path):
+        print(f"Error: failed to write snapshot to {out_path}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    desktop_rc = _handle_desktop_cli(args)
+    if desktop_rc is not None:
+        return desktop_rc
+    if not _ensure_runtime_deps():
+        return 1
+
+    from .ui.main_window import RigbayWindow
+
+    cfg = RigbayConfig.load()
+    cli_baseline = {} if args.snapshot else _collect_cli_baseline(cfg, args)
+    was_ephemeral = cfg._ephemeral
+    cfg._ephemeral = True
+    _apply_cli_to_cfg(cfg, args)
+
+    app, ipc_server, should_exit = _setup_app_and_ipc(cfg, args, argv)
+    if should_exit:
+        return 0
 
     try:
         signal.signal(signal.SIGINT, signal.SIG_DFL)
@@ -397,24 +446,7 @@ def main(argv: list[str] | None = None) -> int:
         win._cli_baseline = cli_baseline  # type: ignore[attr-defined]
         win._cli_overridden = set(cli_baseline.keys())  # type: ignore[attr-defined]
         cfg._cli_baseline = cli_baseline  # type: ignore[attr-defined]
-
-    if ipc_server is not None:
-        def _on_ipc_conn() -> None:
-            while ipc_server.hasPendingConnections():
-                conn = ipc_server.nextPendingConnection()
-                if conn is None:
-                    break
-                if conn.waitForReadyRead(50):
-                    conn.read(64)
-                conn.close()
-                conn.deleteLater()
-            active_w = win.dock_bar if cfg.dock_mode else win
-            active_w.showNormal()
-            active_w.show()
-            active_w.raise_()
-            active_w.activateWindow()
-
-        ipc_server.newConnection.connect(_on_ipc_conn)
+    _attach_ipc_handler(ipc_server, win, cfg)
 
     if args.profile:
         if not win.apply_profile(args.profile, animate=False, persist=False):
@@ -431,26 +463,8 @@ def main(argv: list[str] | None = None) -> int:
     win._save_debounce_timer.stop()
     if not args.snapshot:
         cfg._ephemeral = was_ephemeral
-
     if args.snapshot:
-        for _ in range(8):
-            win.tick()
-            win.step_animations_once(0.05)
-            app.processEvents()
-        target_w = win.dock_bar if cfg.dock_mode else win
-        if cfg.dock_mode:
-            win.dock_bar.snap_to_edge()
-        target_w.show()
-        app.processEvents()
-        pm = target_w.grab()
-        if not pm.save(args.snapshot):
-            print(f"Error: failed to write snapshot to {args.snapshot}", file=sys.stderr)
-            win._quitting = True
-            win.close()
-            return 1
-        win._quitting = True
-        win.close()
-        return 0
+        return _run_snapshot_mode(app, win, cfg, args.snapshot)
 
     if cfg.dock_mode:
         if not win.dock_bar.isVisible():

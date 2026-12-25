@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import colorsys
 from dataclasses import dataclass
-import os
+import logging
 from pathlib import Path
 import re
-import sys
+
+from .platform_os import IS_MACOS, IS_WINDOWS, read_windows_accent_hex, xdg_config_home
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -27,6 +30,8 @@ class UIDesignSpec:
     top_widget: str          # "corp_banner" | "pipboy_banner" | "magi_banner" | "lcars_elbow" | "analog_cluster" | "dot_hero" | "eink_masthead" | "cyber_pulse"
     use_dot_grid: bool
     default_scanlines: bool
+    short_tag: str
+    brand_glyph: str
 
 
 DESIGNS: dict[str, UIDesignSpec] = {
@@ -44,6 +49,8 @@ DESIGNS: dict[str, UIDesignSpec] = {
         top_widget="corp_banner",
         use_dot_grid=False,
         default_scanlines=True,
+        short_tag="CRT",
+        brand_glyph="■",
     ),
     "fallout": UIDesignSpec(
         id="fallout",
@@ -59,6 +66,8 @@ DESIGNS: dict[str, UIDesignSpec] = {
         top_widget="pipboy_banner",
         use_dot_grid=False,
         default_scanlines=True,
+        short_tag="PIP",
+        brand_glyph="■",
     ),
     "nerv": UIDesignSpec(
         id="nerv",
@@ -74,6 +83,8 @@ DESIGNS: dict[str, UIDesignSpec] = {
         top_widget="magi_banner",
         use_dot_grid=False,
         default_scanlines=True,
+        short_tag="MAGI",
+        brand_glyph="■",
     ),
     "lcars": UIDesignSpec(
         id="lcars",
@@ -89,6 +100,8 @@ DESIGNS: dict[str, UIDesignSpec] = {
         top_widget="lcars_elbow",
         use_dot_grid=False,
         default_scanlines=False,
+        short_tag="LCARS",
+        brand_glyph="●",
     ),
     "braun": UIDesignSpec(
         id="braun",
@@ -104,6 +117,8 @@ DESIGNS: dict[str, UIDesignSpec] = {
         top_widget="analog_cluster",
         use_dot_grid=True,
         default_scanlines=False,
+        short_tag="OP1",
+        brand_glyph="◈",
     ),
     "dotmatrix": UIDesignSpec(
         id="dotmatrix",
@@ -119,6 +134,8 @@ DESIGNS: dict[str, UIDesignSpec] = {
         top_widget="dot_hero",
         use_dot_grid=True,
         default_scanlines=False,
+        short_tag="DOT",
+        brand_glyph="●",
     ),
     "eink": UIDesignSpec(
         id="eink",
@@ -134,6 +151,8 @@ DESIGNS: dict[str, UIDesignSpec] = {
         top_widget="eink_masthead",
         use_dot_grid=True,
         default_scanlines=False,
+        short_tag="INK",
+        brand_glyph="■",
     ),
     "cyberdeck": UIDesignSpec(
         id="cyberdeck",
@@ -149,6 +168,8 @@ DESIGNS: dict[str, UIDesignSpec] = {
         top_widget="cyber_pulse",
         use_dot_grid=False,
         default_scanlines=False,
+        short_tag="CYB",
+        brand_glyph="◈",
     ),
 }
 
@@ -526,9 +547,8 @@ def _parse_kde_rgb(val: str) -> tuple[int, int, int] | None:
 
 
 def _read_kdeglobals() -> dict[str, dict[str, str]]:
-    cfg_home = os.environ.get("XDG_CONFIG_HOME")
     candidates = [
-        (Path(cfg_home) / "kdeglobals") if cfg_home else (Path.home() / ".config" / "kdeglobals"),
+        xdg_config_home() / "kdeglobals",
         Path.home() / ".kde" / "share" / "config" / "kdeglobals",
     ]
     data: dict[str, dict[str, str]] = {}
@@ -555,54 +575,47 @@ def _read_kdeglobals() -> dict[str, dict[str, str]]:
     return data
 
 
+def _read_macos_accent_rgb() -> tuple[int, int, int] | None:
+    try:
+        from PyQt6.QtGui import QPalette
+        from PyQt6.QtWidgets import QApplication
+
+        app = QApplication.instance()
+        if app is None:
+            return None
+        c = app.palette().color(QPalette.ColorRole.Highlight)
+        return (c.red(), c.green(), c.blue()) if c.isValid() else None
+    except (ImportError, AttributeError, RuntimeError) as exc:
+        logger.debug("macOS QPalette accent lookup failed: %s", exc)
+        return None
+
+
+def _resolve_os_adaptive_meta(has_override: bool) -> tuple[str, str, str, tuple[int, int, int] | None]:
+    if IS_WINDOWS:
+        win_hex = None if has_override else read_windows_accent_hex()
+        rgb = _hex_to_rgb(win_hex) if win_hex else None
+        return "Windows Adaptive", ("Custom Accent" if has_override else "DWM Accent"), "WINDOWS", rgb
+
+    if IS_MACOS:
+        rgb = None if has_override else _read_macos_accent_rgb()
+        return "macOS Adaptive", ("Custom Accent" if has_override else "System Accent"), "MACOS", rgb
+
+    kde = _read_kdeglobals()
+    scheme_name = kde.get("General", {}).get("ColorScheme", "")
+    clean_scheme = re.sub(r"([a-z])([A-Z])", r"\1 \2", scheme_name).strip() if scheme_name else "KDE"
+    if has_override:
+        return "KDE Adaptive", clean_scheme, "KDE PLASMA", None
+    accent_kde = _parse_kde_rgb(kde.get("General", {}).get("AccentColor", ""))
+    sel_bg = _parse_kde_rgb(kde.get("Colors:Selection", {}).get("BackgroundNormal", ""))
+    return "KDE Adaptive", clean_scheme, "KDE PLASMA", (accent_kde if accent_kde is not None else sel_bg)
+
+
 def _build_kde_adaptive(accent_override: str = "") -> ThemePalette:
     base = PRESETS["cyber-neon"]
-    accent_rgb: tuple[int, int, int] | None = None
     has_override = bool(accent_override and re.fullmatch(r"#?[0-9a-fA-F]{6}", accent_override))
+    brand_title, clean_scheme, banner_prefix, accent_rgb = _resolve_os_adaptive_meta(has_override)
     if has_override:
         accent_rgb = _hex_to_rgb(accent_override)
-
-    brand_title = "KDE Adaptive"
-    clean_scheme = "KDE"
-    banner_prefix = "KDE PLASMA"
-
-    if sys.platform == "win32":
-        from .platform_os import read_windows_accent_hex
-
-        brand_title = "Windows Adaptive"
-        clean_scheme = "Custom Accent" if has_override else "DWM Accent"
-        banner_prefix = "WINDOWS"
-        if not has_override:
-            win_hex = read_windows_accent_hex()
-            if win_hex:
-                accent_rgb = _hex_to_rgb(win_hex)
-    elif sys.platform == "darwin":
-        brand_title = "macOS Adaptive"
-        clean_scheme = "Custom Accent" if has_override else "System Accent"
-        banner_prefix = "MACOS"
-        if not has_override:
-            try:
-                from PyQt6.QtGui import QPalette
-                from PyQt6.QtWidgets import QApplication
-
-                app = QApplication.instance()
-                if app is not None:
-                    c = app.palette().color(QPalette.ColorRole.Highlight)
-                    if c.isValid():
-                        accent_rgb = (c.red(), c.green(), c.blue())
-            except Exception:
-                pass
-    else:
-        kde = _read_kdeglobals()
-        scheme_name = kde.get("General", {}).get("ColorScheme", "")
-        clean_scheme = re.sub(r"([a-z])([A-Z])", r"\1 \2", scheme_name).strip() if scheme_name else "KDE"
-        if not has_override:
-            sel_bg = _parse_kde_rgb(kde.get("Colors:Selection", {}).get("BackgroundNormal", ""))
-            accent_kde = _parse_kde_rgb(kde.get("General", {}).get("AccentColor", ""))
-            if accent_kde is not None:
-                accent_rgb = accent_kde
-            elif sel_bg is not None:
-                accent_rgb = sel_bg
 
     if accent_rgb is None:
         return ThemePalette(**{**base.__dict__, "id": "kde-adaptive", "name": brand_title, "subtitle": "Desktop Fallback"})
@@ -671,7 +684,7 @@ def load_color(pct: float, palette: ThemePalette) -> str:
 
 
 _MONO_FONT_CACHE: str | None = None
-if sys.platform == "win32":
+if IS_WINDOWS:
     _PREFERRED_MONO_FONTS: tuple[str, ...] = (
         "Cascadia Mono",
         "JetBrains Mono",
@@ -680,7 +693,7 @@ if sys.platform == "win32":
         "Courier New",
         "Monospace",
     )
-elif sys.platform == "darwin":
+elif IS_MACOS:
     _PREFERRED_MONO_FONTS = (
         "SF Mono",
         "JetBrains Mono",
@@ -711,6 +724,7 @@ def pick_mono_font_family() -> str:
     try:
         from PyQt6.QtGui import QFontDatabase
         from PyQt6.QtWidgets import QApplication
+
         if QApplication.instance() is not None:
             installed = {f.lower(): f for f in QFontDatabase.families()}
             for cand in _PREFERRED_MONO_FONTS:
@@ -718,11 +732,11 @@ def pick_mono_font_family() -> str:
                 if hit:
                     _MONO_FONT_CACHE = hit
                     return hit
-    except Exception:
-        pass
-    if sys.platform == "win32":
+    except (ImportError, AttributeError, RuntimeError) as exc:
+        logger.debug("pick_mono_font_family fallback: %s", exc)
+    if IS_WINDOWS:
         return "Consolas"
-    if sys.platform == "darwin":
+    if IS_MACOS:
         return "Menlo"
     return "DejaVu Sans Mono"
 
@@ -730,9 +744,9 @@ def pick_mono_font_family() -> str:
 def mono_css_stack() -> str:
     """Return an OS-appropriate CSS font-family stack without missing-font lookup stalls."""
     mono_fam = pick_mono_font_family()
-    if sys.platform == "win32":
+    if IS_WINDOWS:
         return f'"{mono_fam}", "Cascadia Mono", "Consolas", monospace'
-    if sys.platform == "darwin":
+    if IS_MACOS:
         return f'"{mono_fam}", "Menlo", "Monaco", monospace'
     return f'"{mono_fam}", "Hack", "Ubuntu Mono", "DejaVu Sans Mono", monospace'
 
@@ -753,31 +767,23 @@ def _relative_luminance(hex_color: str) -> float:
     return 0.2126 * _lin(r) + 0.7152 * _lin(g) + 0.0722 * _lin(b)
 
 
-def build_stylesheet(palette: ThemePalette, design: UIDesignSpec | None = None) -> str:
-    """Design-aware transparent QSS adapting radii, button weight, and dark/light ink contrast."""
-    d = design or DESIGNS["romulus"]
-    br = d.button_radius
-    light = is_light_palette(palette)
-    btn_bg = hex_rgba(palette.bg_card_alt, 0.72 if light else 0.42)
-    track_bg = hex_rgba(palette.bg_track, 0.82 if light else 0.58)
-    border_sub = hex_rgba(palette.border_subtle, 0.95 if light else 0.90)
-    accent_soft = hex_rgba(palette.accent, 0.18 if light else 0.22)
-    accent_med = hex_rgba(palette.accent, 0.32 if light else 0.40)
-
+def _checked_button_colors(palette: ThemePalette, design: UIDesignSpec, light: bool) -> tuple[str, str]:
     accent_lum = _relative_luminance(palette.accent)
-    # Inverted solid-fill checked buttons for Romulus, Fallout, NERV, LCARS, DotMatrix & Swiss E-Ink
-    if d.id in ("romulus", "fallout", "nerv", "lcars", "dotmatrix"):
-        checked_bg = palette.accent
-        checked_fg = "#050806" if accent_lum > 0.179 else "#f5f7fa"
-    elif d.id == "eink" or light:
-        checked_bg = palette.text_primary
-        checked_fg = palette.bg_shell
-    else:
-        checked_bg = hex_rgba(palette.accent, 0.24)
-        checked_fg = palette.accent if accent_lum > 0.179 else "#f5f7fa"
+    if design.id in ("romulus", "fallout", "nerv", "lcars", "dotmatrix"):
+        return palette.accent, ("#050806" if accent_lum > 0.179 else "#f5f7fa")
+    if design.id == "eink" or light:
+        return palette.text_primary, palette.bg_shell
+    return hex_rgba(palette.accent, 0.24), (palette.accent if accent_lum > 0.179 else "#f5f7fa")
 
-    font_stack = mono_css_stack()
 
+def _qss_base_and_inputs(
+    palette: ThemePalette,
+    br: int,
+    font_stack: str,
+    track_bg: str,
+    border_sub: str,
+    accent_med: str,
+) -> str:
     return f"""
     QWidget {{
         color: {palette.text_primary};
@@ -820,6 +826,20 @@ def build_stylesheet(palette: ThemePalette, design: UIDesignSpec | None = None) 
     QLineEdit:focus {{
         border: 1px solid {palette.accent};
     }}
+    """
+
+
+def _qss_buttons(
+    palette: ThemePalette,
+    br: int,
+    font_stack: str,
+    btn_bg: str,
+    border_sub: str,
+    accent_soft: str,
+    checked_bg: str,
+    checked_fg: str,
+) -> str:
+    return f"""
     QPushButton {{
         background: {btn_bg};
         border: 1px solid {border_sub};
@@ -840,6 +860,18 @@ def build_stylesheet(palette: ThemePalette, design: UIDesignSpec | None = None) 
         border-color: {palette.accent};
         color: {checked_fg};
     }}
+    """
+
+
+def _qss_menus_and_dialogs(
+    palette: ThemePalette,
+    br: int,
+    font_stack: str,
+    border_sub: str,
+    checked_bg: str,
+    checked_fg: str,
+) -> str:
+    return f"""
     QMenu {{
         background: {hex_rgba(palette.bg_shell, 0.96)};
         border: 1px solid {palette.border_outer};
@@ -876,3 +908,23 @@ def build_stylesheet(palette: ThemePalette, design: UIDesignSpec | None = None) 
         color: {palette.text_primary};
     }}
     """
+
+
+def build_stylesheet(palette: ThemePalette, design: UIDesignSpec | None = None) -> str:
+    """Design-aware transparent QSS adapting radii, button weight, and dark/light ink contrast."""
+    d = design or DESIGNS["romulus"]
+    br = d.button_radius
+    light = is_light_palette(palette)
+    btn_bg = hex_rgba(palette.bg_card_alt, 0.72 if light else 0.42)
+    track_bg = hex_rgba(palette.bg_track, 0.82 if light else 0.58)
+    border_sub = hex_rgba(palette.border_subtle, 0.95 if light else 0.90)
+    accent_soft = hex_rgba(palette.accent, 0.18 if light else 0.22)
+    accent_med = hex_rgba(palette.accent, 0.32 if light else 0.40)
+    checked_bg, checked_fg = _checked_button_colors(palette, d, light)
+    font_stack = mono_css_stack()
+
+    return (
+        _qss_base_and_inputs(palette, br, font_stack, track_bg, border_sub, accent_med)
+        + _qss_buttons(palette, br, font_stack, btn_bg, border_sub, accent_soft, checked_bg, checked_fg)
+        + _qss_menus_and_dialogs(palette, br, font_stack, border_sub, checked_bg, checked_fg)
+    )

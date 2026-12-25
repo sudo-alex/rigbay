@@ -3,7 +3,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="$(python3 -c "import sys; sys.path.insert(0, '${ROOT_DIR}'); import rigbay; print(rigbay.__version__)")"
+VERSION="$(RIGBAY_ROOT="${ROOT_DIR}" python3 -c 'import os, sys; sys.path.insert(0, os.environ["RIGBAY_ROOT"]); import rigbay; print(rigbay.__version__)')"
 OUT_DIR="${1:-${ROOT_DIR}/dist}"
 PKG_NAME="rigbay"
 STAGE="$(mktemp -d)"
@@ -37,19 +37,22 @@ chmod 0755 "${STAGE}/usr/bin/rigbay-verify"
 cp "${ROOT_DIR}/rigbay/assets/rigbay.svg" "${STAGE}/usr/share/icons/hicolor/scalable/apps/rigbay.svg"
 cp "${ROOT_DIR}/LICENSE" "${STAGE}/usr/share/doc/${PKG_NAME}/copyright"
 
-cat > "${STAGE}/usr/share/applications/rigbay.desktop" <<'EOF'
+if ! PYTHONPATH="${ROOT_DIR}${PYTHONPATH:+:${PYTHONPATH}}" python3 -m rigbay.desktop --print-desktop /usr/bin/rigbay > "${STAGE}/usr/share/applications/rigbay.desktop" 2>/dev/null; then
+    cat > "${STAGE}/usr/share/applications/rigbay.desktop" <<'EOF'
 [Desktop Entry]
 Type=Application
 Name=Rigbay
 GenericName=System Telemetry HUD
-Comment=Conky-light, multi-design Linux workstation HUD for GPUs, LLMs, VFX/DCCs & CPU cores
+Comment=Conky-light, multi-design workstation HUD for GPUs, LLMs, VFX/DCCs & CPU cores
 Exec=/usr/bin/rigbay
 Icon=rigbay
 Terminal=false
 Categories=System;Monitor;Utility;
+Keywords=monitor;gpu;nvidia;amd;conky;hud;temps;iops;llm;dcc;htop;wayland;
 StartupNotify=false
 StartupWMClass=rigbay
 EOF
+fi
 
 INSTALLED_KB="$(du -sk "${STAGE}/usr" | awk '{print $1}')"
 
@@ -75,5 +78,7 @@ EOF
 DEB_PATH="${OUT_DIR}/${PKG_NAME}_${VERSION}_all.deb"
 chmod 0755 "${STAGE}" "${STAGE}/DEBIAN"
 find "${STAGE}" -type d -exec chmod 0755 {} +
+find "${STAGE}" -type f -exec chmod 0644 {} +
+chmod 0755 "${STAGE}/usr/bin/rigbay" "${STAGE}/usr/bin/rigbay-verify"
 dpkg-deb --build --root-owner-group "${STAGE}" "${DEB_PATH}"
 echo "Built ${DEB_PATH}"
