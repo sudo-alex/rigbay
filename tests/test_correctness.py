@@ -920,11 +920,12 @@ class TestR1Regressions(unittest.TestCase):
 
             with (
                 patch("rigbay.config.config_path", return_value=cfg_file),
-                patch("PyQt6.QtWidgets.QApplication", return_value=app),
+                patch("PyQt6.QtWidgets.QApplication", return_value=app) as mock_qapp,
                 patch.object(app, "exec", side_effect=_fake_exec),
                 patch.object(app, "quit"),
                 patch.object(RigbayWindow, "show", _capture_show),
             ):
+                mock_qapp.instance.return_value = app
                 rc = cli_main(["--design", "nerv", "--opacity", "0.60", "--profile", "LCARS BRIDGE"])
 
             self.assertEqual(rc, 0)

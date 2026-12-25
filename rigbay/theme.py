@@ -583,8 +583,11 @@ def _read_macos_accent_rgb() -> tuple[int, int, int] | None:
         if app is None:
             return None
         c = app.palette().color(QPalette.ColorRole.Highlight)
-        return (c.red(), c.green(), c.blue()) if c.isValid() else None
-    except (ImportError, AttributeError, RuntimeError) as exc:
+        if not c.isValid():
+            return None
+        rgb = (c.red(), c.green(), c.blue())
+        return rgb if all(isinstance(v, int) and not isinstance(v, bool) for v in rgb) else None
+    except (ImportError, AttributeError, RuntimeError, TypeError) as exc:
         logger.debug("macOS QPalette accent lookup failed: %s", exc)
         return None
 
