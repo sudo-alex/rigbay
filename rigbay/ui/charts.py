@@ -6,9 +6,10 @@ import math
 from collections import deque
 from collections.abc import Callable
 
-from PyQt6.QtCore import QPointF, QRectF, Qt
+from PyQt6.QtCore import QLineF, QPointF, QRectF, Qt
 from PyQt6.QtGui import (
     QColor,
+    QFont,
     QLinearGradient,
     QPainter,
     QPainterPath,
@@ -205,6 +206,18 @@ def _paint_pbar_pipboy_ticks(bar: PhosphorBar, p: QPainter, w: float, h: float, 
             p.drawPoint(QPointF(tx, h * 0.5))
 
 
+def _draw_pbar_unlit_rects(p: QPainter, rects: list[QRectF], rad: float, rim_pen: QPen, c_off: QColor) -> None:
+    if not rects:
+        return
+    p.setPen(rim_pen)
+    p.setBrush(c_off)
+    if rad <= 0.0:
+        p.drawRects(rects)
+        return
+    for rect in rects:
+        p.drawRoundedRect(rect, rad, rad)
+
+
 def _paint_pbar_blocks_impl(bar: PhosphorBar, p: QPainter, w: float, h: float, c_start: QColor, c_end: QColor, rounded: bool) -> None:
     rad = min(2.4, h * 0.36) if rounded else 0.0
     segs = max(8, min(bar._segments, int(w // 6)))
@@ -214,38 +227,42 @@ def _paint_pbar_blocks_impl(bar: PhosphorBar, p: QPainter, w: float, h: float, c
     c_off.setAlpha(115)
     c_rim = QColor(bar._palette.border_subtle)
     c_rim.setAlpha(110)
+    rim_pen = QPen(c_rim, 0.6)
+    hi_brush = QColor(255, 255, 255, 65)
     lit_float = (bar._display / 100.0) * segs
     lit_full = int(lit_float)
     frac_tail = lit_float - lit_full
     peak_idx = int((bar._peak / 100.0) * segs) - 1
+    inv_span = 1.0 / max(1, segs - 1)
+    step = cell_w + gap
 
+    p.setPen(Qt.PenStyle.NoPen)
+    unlit_rects: list[QRectF] = []
     for i in range(segs):
-        x = i * (cell_w + gap)
+        x = i * step
         rect = QRectF(x, 0.5, cell_w, h - 1.0)
-        col = _lerp_color(c_start, c_end, i / max(1, segs - 1))
         if i < lit_full:
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(col)
-            p.drawRoundedRect(rect, rad, rad)
+            p.setBrush(_lerp_color(c_start, c_end, i * inv_span))
+            p.drawRoundedRect(rect, rad, rad) if rad > 0.0 else p.drawRect(rect)
             if rounded:
-                p.setBrush(QColor(255, 255, 255, 65))
+                p.setBrush(hi_brush)
                 p.drawRoundedRect(QRectF(x + 0.5, 1.0, max(1.0, cell_w - 1.0), max(1.2, (h - 2.0) * 0.32)), 1.0, 1.0)
         elif i == lit_full and frac_tail > 0.12:
-            p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(c_off)
-            p.drawRoundedRect(rect, rad, rad)
-            dim = QColor(col)
+            p.drawRoundedRect(rect, rad, rad) if rad > 0.0 else p.drawRect(rect)
+            dim = QColor(_lerp_color(c_start, c_end, i * inv_span))
             dim.setAlpha(int(230 * frac_tail))
             p.setBrush(dim)
-            p.drawRoundedRect(rect, rad, rad)
+            p.drawRoundedRect(rect, rad, rad) if rad > 0.0 else p.drawRect(rect)
         else:
-            p.setPen(QPen(c_rim, 0.6))
-            p.setBrush(c_off)
-            p.drawRoundedRect(rect, rad, rad)
-        if peak_idx == i and peak_idx >= lit_full and bar._peak > 4.0:
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor(bar._palette.text_primary))
-            p.drawRoundedRect(rect, rad, rad)
+            unlit_rects.append(rect)
+
+    _draw_pbar_unlit_rects(p, unlit_rects, rad, rim_pen, c_off)
+    if 0 <= peak_idx < segs and peak_idx >= lit_full and bar._peak > 4.0:
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(bar._palette.text_primary))
+        prect = QRectF(peak_idx * step, 0.5, cell_w, h - 1.0)
+        p.drawRoundedRect(prect, rad, rad) if rad > 0.0 else p.drawRect(prect)
 
 
 def _paint_pbar_blocks(bar: PhosphorBar, p: QPainter, w: float, h: float, c_start: QColor, c_end: QColor) -> None:
@@ -1194,28 +1211,36 @@ class HtopCoreMatrix(QWidget):
             self._paint_htop_bars(p, inner, n, cols, rows)
         self._paint_hover_pill(p, outer, rad)
 
-    def _draw_htop_ticks(self, p: QPainter, brect: QRectF, splits: tuple[float, float, float], colors: tuple[QColor, QColor, QColor, QColor]) -> None:
+    @staticmethod
+    def _draw_htop_ticks(
+        p: QPainter,
+        brect: QRectF,
+        splits: tuple[float, float, float],
+        pens: tuple[QPen, QPen, QPen, QPen],
+    ) -> None:
         u, s, iw = splits
-        c_usr, c_sys, c_iow, c_track = colors
+        pen_usr, pen_sys, pen_iow, pen_track = pens
         ticks = max(6, int(brect.width() // 3.4))
         step = brect.width() / ticks
-        u_n, s_n, iw_n = int(round((u / 100.0) * ticks)), int(round((s / 100.0) * ticks)), int(round((iw / 100.0) * ticks))
+        u_n = int(round((u / 100.0) * ticks))
+        s_n = int(round((s / 100.0) * ticks))
+        iw_n = int(round((iw / 100.0) * ticks))
         if min(100.0, u + s + iw) > 2.0 and (u_n + s_n + iw_n) == 0:
             u_n = 1
-        for ti in range(ticks):
-            tx = brect.left() + ti * step + step * 0.45
-            if ti < u_n:
-                p.setPen(QPen(c_usr, 1.8))
-                p.drawLine(QPointF(tx, brect.top() + 0.5), QPointF(tx, brect.bottom() - 0.5))
-            elif ti < u_n + s_n:
-                p.setPen(QPen(c_sys, 1.8))
-                p.drawLine(QPointF(tx, brect.top() + 0.5), QPointF(tx, brect.bottom() - 0.5))
-            elif ti < u_n + s_n + iw_n:
-                p.setPen(QPen(c_iow, 1.8))
-                p.drawLine(QPointF(tx, brect.top() + 0.5), QPointF(tx, brect.bottom() - 0.5))
-            else:
-                p.setPen(QPen(c_track, 1.0))
-                p.drawPoint(QPointF(tx, brect.center().y()))
+
+        left = brect.left() + step * 0.45
+        y0, y1, ym = brect.top() + 0.5, brect.bottom() - 0.5, brect.center().y()
+        end_u = min(ticks, u_n)
+        end_s = min(ticks, u_n + s_n)
+        end_iw = min(ticks, u_n + s_n + iw_n)
+
+        for lo, hi, pen in ((0, end_u, pen_usr), (end_u, end_s, pen_sys), (end_s, end_iw, pen_iow)):
+            if hi > lo:
+                p.setPen(pen)
+                p.drawLines([QLineF(left + ti * step, y0, left + ti * step, y1) for ti in range(lo, hi)])
+        if end_iw < ticks:
+            p.setPen(pen_track)
+            p.drawPoints([QPointF(left + ti * step, ym) for ti in range(end_iw, ticks)])
 
     def _draw_htop_dots(self, p: QPainter, brect: QRectF, splits: tuple[float, float, float], colors: tuple[QColor, QColor, QColor, QColor]) -> None:
         u, s, iw = splits
@@ -1260,12 +1285,15 @@ class HtopCoreMatrix(QWidget):
         pct_w: float,
         bar_mode: tuple[bool, bool, float],
         colors: tuple[QColor, QColor, QColor, QColor],
+        tick_pens: tuple[QPen, QPen, QPen, QPen],
+        fonts: tuple[QFont, QFont, QFont, QFont],
     ) -> None:
         pal = self._palette
         use_ticks, use_dots, bar_rad = bar_mode
+        idx_norm, idx_bold, pct_norm, pct_bold = fonts
         tot = min(100.0, sum(splits))
         p.setPen(QColor(pal.accent if tot >= 75.0 else pal.text_muted))
-        p.setFont(mono_font(7 if cols <= 4 else 6, bold=(tot >= 75.0)))
+        p.setFont(idx_bold if tot >= 75.0 else idx_norm)
         lbl = f"{i:02d}" if n < 100 else f"{i:03d}"
         p.drawText(QRectF(rc.left(), rc.top(), idx_w, rc.height()), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, lbl)
 
@@ -1274,7 +1302,7 @@ class HtopCoreMatrix(QWidget):
         bh = max(4.0, rc.height() - 3.0)
         brect = QRectF(bx, rc.top() + (rc.height() - bh) * 0.5, bw, bh)
         if use_ticks and bw >= 22.0:
-            self._draw_htop_ticks(p, brect, splits, colors)
+            self._draw_htop_ticks(p, brect, splits, tick_pens)
         elif use_dots and bw >= 20.0:
             self._draw_htop_dots(p, brect, splits, colors)
         else:
@@ -1283,7 +1311,7 @@ class HtopCoreMatrix(QWidget):
         if pct_w <= 0:
             return
         p.setPen(QColor(pal.hot if tot >= 90 else (pal.warn if tot >= 72 else pal.text_secondary)))
-        p.setFont(mono_font(7, bold=(tot >= 72)))
+        p.setFont(pct_bold if tot >= 72 else pct_norm)
         ptxt = f"{tot:3.0f}%" if cols <= 2 else f"{tot:2.0f}"
         p.drawText(QRectF(rc.right() - pct_w, rc.top(), pct_w, rc.height()), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, ptxt)
 
@@ -1305,6 +1333,9 @@ class HtopCoreMatrix(QWidget):
         c_track = QColor(pal.border_subtle)
         c_track.setAlpha(75 if not light else 115)
         colors = (QColor(pal.text_primary if light else pal.accent), QColor(pal.hot), QColor(pal.accent2 if light else pal.warn), c_track)
+        tick_pens = (QPen(colors[0], 1.8), QPen(colors[1], 1.8), QPen(colors[2], 1.8), QPen(colors[3], 1.0))
+        idx_sz = 7 if cols <= 4 else 6
+        fonts = (mono_font(idx_sz, bold=False), mono_font(idx_sz, bold=True), mono_font(7, bold=False), mono_font(7, bold=True))
 
         for i, splits in enumerate(self._display):
             col_i, row_i = (i // rows, i % rows) if (i // rows) < cols else (i % cols, i // cols)
@@ -1312,7 +1343,7 @@ class HtopCoreMatrix(QWidget):
             y = inner.top() + row_i * (cell_h + 2.0) + ((row_i // 8) * 3.0 if n >= 64 else 0.0)
             rc = QRectF(x, y, cell_w, cell_h)
             self._cell_rects.append(rc)
-            self._draw_htop_cell(p, i, n, cols, rc, splits, idx_w, pct_w, bar_mode, colors)
+            self._draw_htop_cell(p, i, n, cols, rc, splits, idx_w, pct_w, bar_mode, colors, tick_pens, fonts)
 
     @staticmethod
     def _heatmap_fill(tot: float, sys_pct: float, c_idle: QColor, c_low: QColor, c_mid: QColor, c_hot: QColor) -> QColor:

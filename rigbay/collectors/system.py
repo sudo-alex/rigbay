@@ -110,9 +110,17 @@ def _read_text(path: str | Path) -> str:
         return ""
 
 
+def _read_int_fast(path: str) -> int | None:
+    try:
+        with open(path, "rb") as fh:
+            raw = fh.read(32).strip()
+        return int(raw) if raw.isdigit() else None
+    except OSError:
+        return None
+
+
 def _clean_cpu_name(name: str) -> str:
     s = name.strip()
-    s = re.sub(r"\s+8-Core Processor$", "", s)
     s = re.sub(r"\s+\d+-Core Processor$", "", s)
     s = re.sub(r"^AMD\s+", "", s)
     s = re.sub(r"^Intel\(R\)\s+Core\(TM\)\s+", "Core ", s)
@@ -607,18 +615,26 @@ def _read_hwmon() -> tuple[list[TempReading], list[FanReading], dict[str, float]
     return _read_psutil_temps(), [], {}
 
 
+def _sample_even_subset(paths: list[str], limit: int = 16) -> list[str]:
+    if len(paths) <= limit:
+        return paths
+    step = len(paths) / limit
+    return [paths[int(i * step)] for i in range(limit)]
+
+
 def _read_cpu_freq_ghz() -> tuple[float, float]:
     global _CPUFREQ_CUR_PATHS, _CPUFREQ_MAX_GHZ
     if _CPUFREQ_CUR_PATHS is None:
-        _CPUFREQ_CUR_PATHS = sorted(glob.glob("/sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_cur_freq"))
+        all_paths = sorted(glob.glob("/sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_cur_freq"))
+        _CPUFREQ_CUR_PATHS = _sample_even_subset(all_paths, limit=16)
         max_vals = [
-            int(raw) / 1_000_000.0
+            val / 1_000_000.0
             for path in glob.glob("/sys/devices/system/cpu/cpu[0-9]*/cpufreq/cpuinfo_max_freq")
-            if (raw := _read_text(path)).isdigit()
+            if (val := _read_int_fast(path)) is not None
         ]
         _CPUFREQ_MAX_GHZ = max(max_vals) if max_vals else 0.0
 
-    cur_vals = [int(raw) / 1_000_000.0 for path in _CPUFREQ_CUR_PATHS if (raw := _read_text(path)).isdigit()]
+    cur_vals = [val / 1_000_000.0 for path in _CPUFREQ_CUR_PATHS if (val := _read_int_fast(path)) is not None]
     if cur_vals:
         return (sum(cur_vals) / len(cur_vals), _CPUFREQ_MAX_GHZ or max(cur_vals))
     if hasattr(psutil, "cpu_freq"):
