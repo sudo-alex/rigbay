@@ -2,6 +2,12 @@
 
 All notable changes to Rigbay are documented here.
 
+## [0.13.1] - 2026-12-25
+
+### Bug Fixes & Cross-Platform CI Hardening
+- **Deeply Nested JSON Config Resilience (Python 3.10)**: Caught `RecursionError` alongside `(OSError, ValueError, UnicodeDecodeError)` in `RigbayConfig._read_raw_json()` so hostile deeply-nested JSON configs recover cleanly on Python 3.10+.
+- **Cross-Platform Test Portability & Quality Gate**: Fixed unreferenced `QApplication` lifetime in `test_r4_clickable_banner_bounds_check`, removed Linux-only `/tmp` and `/proc/net/tcp` assumptions from `TestR2Regressions` on Windows/macOS, and installed `flake8` across Windows and macOS CI/release jobs so `scripts/check_quality.py` runs consistently on every platform.
+
 ## [0.13.0] - 2026-12-25
 
 ### Kernel-Inspired KISS Refactoring & Permanent Quality Gates
