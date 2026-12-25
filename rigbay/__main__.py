@@ -152,7 +152,17 @@ def _collect_cli_baseline(cfg: RigbayConfig, args: argparse.Namespace) -> dict[s
     overridden: set[str] = set()
     if args.profile:
         overridden.update(
-            ("active_profile", "design", "palette", "active_view", "expanded", "opacity", "window_mode", "dock_mode")
+            (
+                "active_profile",
+                "design",
+                "palette",
+                "active_view",
+                "expanded",
+                "opacity",
+                "opacity_mode",
+                "window_mode",
+                "dock_mode",
+            )
         )
     if args.view:
         overridden.update(("active_view", "expanded"))
@@ -455,9 +465,7 @@ def main(argv: list[str] | None = None) -> int:
 
     win = RigbayWindow(cfg)
     if cli_baseline:
-        win._cli_baseline = cli_baseline  # type: ignore[attr-defined]
-        win._cli_overridden = set(cli_baseline.keys())  # type: ignore[attr-defined]
-        cfg._cli_baseline = cli_baseline  # type: ignore[attr-defined]
+        cfg._cli_baseline = cli_baseline
     _attach_ipc_handler(ipc_server, win, cfg)
 
     if args.profile:

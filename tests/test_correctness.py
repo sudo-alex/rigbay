@@ -1739,6 +1739,136 @@ class TestR3R4Regressions(unittest.TestCase):
         ):
             self.assertTrue(hasattr(main_window, sym), f"Missing {sym} on rigbay.ui.main_window")
 
+    def test_r4_gate2_hardening_regressions(self) -> None:
+        """Verify backup 0600 mode, CLI --view height/mid-session preservation, in-place label restyling, and collector fixes."""
+        import json
+        import os
+        from pathlib import Path
+        import stat
+        import sys
+        import tempfile
+        from unittest.mock import patch
+
+        from PyQt6.QtWidgets import QApplication
+
+        from rigbay import __main__ as rigbay_main
+        from rigbay.collectors.dcc import ProcessDccCollector
+        from rigbay.collectors.network import ListeningService, NetworkSnapshot
+        from rigbay.collectors.storage import _linux_reclaim_buckets
+        from rigbay.collectors.system import CpuMetrics, MemoryMetrics, SystemSnapshot, TempReading
+        from rigbay.config import RigbayConfig
+        from rigbay.theme import get_design, get_theme
+        from rigbay.ui.main_window import RigbayWindow
+        from rigbay.ui.modules import GpuModuleBody, MemoryModuleBody, NetworkModuleBody, ThermalsModuleBody
+
+        app = QApplication.instance() or QApplication([])
+
+        # 1) Backup files created from 0644 hostile config must be 0600 on POSIX
+        with tempfile.TemporaryDirectory() as td:
+            cfg_p = Path(td) / "config.json"
+            cfg_p.write_text('{"config_version": 3, "width": 99999, "llm_api_key": "sk-secret"}\n', encoding="utf-8")
+            os.chmod(cfg_p, 0o644)
+            RigbayConfig.load(cfg_p)
+            baks = list(Path(td).glob("config.repaired-*.bak"))
+            self.assertTrue(baks, "Expected .repaired-*.bak file")
+            if sys.platform != "win32":
+                self.assertEqual(stat.S_IMODE(baks[0].stat().st_mode), 0o600)
+
+        # 2) CLI --view MINI + mid-session save + quit_app preserves disk height and CLI-overridden fields
+        with tempfile.TemporaryDirectory() as td:
+            cfg_p = Path(td) / "config.json"
+            base_cfg = RigbayConfig(
+                show_tray=False,
+                kwin_blur=False,
+                boot_animation=False,
+                animations=False,
+                auto_fit=True,
+                design="romulus",
+                palette="romulus-crt",
+                active_view="ALL",
+                height=860,
+            )
+            base_cfg.save(cfg_p)
+            args = rigbay_main.parse_args(["--design", "braun", "--view", "MINI", "--new-instance"])
+            with patch("rigbay.config.config_path", return_value=cfg_p):
+                loaded = RigbayConfig.load()
+                cli_base = rigbay_main._collect_cli_baseline(loaded, args)
+                loaded._ephemeral = True
+                rigbay_main._apply_cli_to_cfg(loaded, args)
+                win = RigbayWindow(loaded)
+                try:
+                    loaded._cli_baseline = cli_base
+                    win.apply_view("MINI", animate=False, persist=False)
+                    win._save_debounce_timer.stop()
+                    loaded._ephemeral = False
+                    app.processEvents()
+                    # Mid-session unrelated save must NOT leak CLI overrides onto disk
+                    win.toggle_lock()
+                    mid_disk = json.loads(cfg_p.read_text(encoding="utf-8"))
+                    self.assertEqual(mid_disk["design"], "romulus")
+                    self.assertEqual(mid_disk["active_view"], "ALL")
+                    self.assertEqual(mid_disk["height"], 860)
+                    with patch.object(app, "quit"):
+                        win.quit_app()
+                    end_disk = json.loads(cfg_p.read_text(encoding="utf-8"))
+                    self.assertEqual(end_disk["design"], "romulus")
+                    self.assertEqual(end_disk["active_view"], "ALL")
+                    self.assertEqual(end_disk["height"], 860)
+                finally:
+                    win._quitting = True
+                    win.close()
+                    app.processEvents()
+
+        # 3) _apply_design_and_theme & set_dock_mode(True) avoid telemetry push; Thermals/Network restyle in-place
+        cfg3 = RigbayConfig(show_tray=False, kwin_blur=False, boot_animation=False, animations=False)
+        win3 = RigbayWindow(cfg3)
+        try:
+            with patch.object(win3, "_apply_telemetry") as apply_mock:
+                win3._apply_design_and_theme()
+                win3.set_dock_mode(True, persist=False)
+            apply_mock.assert_not_called()
+        finally:
+            win3._quitting = True
+            win3.close()
+            app.processEvents()
+
+        pal_a = get_theme("romulus-crt", "", "romulus")
+        pal_b = get_theme("swiss-paper", "", "eink")
+        th_body = ThermalsModuleBody(pal_a)
+        cpu_m = CpuMetrics("TestCPU", 10.0, [10.0], 3.5, 4.5, 50.0, None, 0.2, 0.2, 0.2, 1, 1)
+        mem_m = MemoryMetrics(32.0, 8.0, 24.0, 16.0, 8.0, 0.5, 0.0, 0.0, 0.0)
+        th_body.update_thermals(
+            SystemSnapshot("host", "6.12", 100.0, cpu_m, mem_m, temps=[TempReading("k10temp", "CPU Tctl", 50.0, "cpu")])
+        )
+        lbl_k, lbl_v = th_body._cells[0][0], th_body._cells[0][1]
+        th_body.apply_design_and_theme(get_design("eink"), pal_b)
+        self.assertIn(pal_b.text_muted, lbl_k.styleSheet())
+        self.assertIn(pal_b.accent, lbl_v.styleSheet())
+
+        net_body = NetworkModuleBody(pal_a)
+        net_body.update_network(NetworkSnapshot(services=[ListeningService(8000, "vLLM", "127.0.0.1", "LLM")]))
+        svc_tag = net_body._svc_tags[0][0]
+        net_body.apply_design_and_theme(get_design("eink"), pal_b)
+        self.assertIn(net_body._svc_color("LLM", pal_b), svc_tag.styleSheet())
+
+        # 4) GpuModuleBody / MemoryModuleBody propagate thresholds to child bars
+        t_custom = RigbayConfig(warn_vram_pct=77.0).thresholds()
+        gpu_b = GpuModuleBody(pal_a)
+        gpu_b.set_thresholds(t_custom)
+        self.assertEqual(gpu_b._b_vram._thresholds.vram_pct, 77.0)
+        mem_b = MemoryModuleBody(pal_a)
+        mem_b.set_thresholds(t_custom)
+        self.assertEqual(mem_b._bar._thresholds.vram_pct, 77.0)
+
+        # 5) ProcessDccCollector(auto_start=False) does not spawn threads & Unreal DDC covers both paths
+        pc = ProcessDccCollector(scan_caches=True, auto_start=False)
+        self.assertIsNone(pc._cache_thread)
+        self.assertIsNone(pc._proc_thread)
+        pc.stop()
+        buckets, _nuke, _hou = _linux_reclaim_buckets(Path("/home/demo"), lambda _r, _p: [])
+        ue = [b for b in buckets if b[0] == "Unreal Engine DDC"][0]
+        self.assertIn(".config/Epic/UnrealEngine/Common/DerivedDataCache", ue[4])
+
     def test_r4_check_quality_script_passes(self) -> None:
         """scripts/check_quality.py --skip-tests passes with exit code 0."""
         from pathlib import Path

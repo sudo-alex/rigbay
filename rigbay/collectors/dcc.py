@@ -310,9 +310,6 @@ class ProcessDccCollector:
         self._wake_ev = threading.Event()
         self._cache_thread: threading.Thread | None = None
         self._proc_thread: threading.Thread | None = None
-        if self._scan_caches:
-            self._cache_thread = threading.Thread(target=self._cache_loop, name="rigbay-dcc-cache", daemon=True)
-            self._cache_thread.start()
         if auto_start:
             self.start()
 

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import asdict, dataclass, field, fields, replace
 import json
 import logging
 import math
@@ -10,7 +10,6 @@ import os
 from pathlib import Path
 import re
 import secrets
-import shutil
 import sys
 import time
 from typing import Any
@@ -363,8 +362,9 @@ class RigbayConfig:
     history_points: int = 48
     show_tray: bool = True
 
-    # Runtime-only flag (never serialized): prevents --snapshot / rigbay-verify from overwriting user config
+    # Runtime-only fields (never serialized): prevents --snapshot / CLI overrides from overwriting user config
     _ephemeral: bool = field(default=False, repr=False, compare=False)
+    _cli_baseline: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
 
     def thresholds(self) -> AlertThresholds:
         """Return authoritative warning thresholds sourced from RigbayConfig.warn_*."""
@@ -377,17 +377,32 @@ class RigbayConfig:
         )
 
     @staticmethod
-    def _backup_file(src: Path, suffix: str) -> Path | None:
-        """Preserve a safety copy of a legacy or corrupt config without clobbering existing backups."""
+    def _unlink_quiet(path: Path) -> None:
         try:
-            dst = src.with_name(f"{src.stem}.{suffix}")
-            if dst.exists():
-                return dst
-            shutil.copy2(src, dst)
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    @staticmethod
+    def _backup_file(src: Path, suffix: str) -> Path | None:
+        """Preserve a 0600 safety copy of a legacy or corrupt config without clobbering existing backups."""
+        dst = src.with_name(f"{src.stem}.{suffix}")
+        if dst.exists():
+            return dst
+        tmp: Path | None = None
+        try:
+            raw_bytes = src.read_bytes()
+            tmp = dst.with_name(f".{dst.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+            RigbayConfig._write_atomic_bytes(tmp, raw_bytes)
+            tmp.replace(dst)
+            tmp = None
             return dst
         except OSError as exc:
             _log.debug("Config backup failed for %s: %s", src, exc)
             return None
+        finally:
+            if tmp is not None:
+                RigbayConfig._unlink_quiet(tmp)
 
     @classmethod
     def _resolve_load_target(cls, path: Path | None) -> tuple[Path | None, bool]:
@@ -595,6 +610,21 @@ class RigbayConfig:
             raise
 
     @staticmethod
+    def _write_atomic_bytes(tmp: Path, raw_bytes: bytes) -> None:
+        if sys.platform == "win32":
+            tmp.write_bytes(raw_bytes)
+            return
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(raw_bytes)
+                fh.flush()
+                os.fsync(fh.fileno())
+        except (OSError, ValueError, TypeError):
+            RigbayConfig._safe_close_fd(fd)
+            raise
+
+    @staticmethod
     def _write_atomic_payload(tmp: Path, payload: str) -> None:
         if sys.platform == "win32":
             with open(tmp, "w", encoding="utf-8") as fh:
@@ -607,6 +637,17 @@ class RigbayConfig:
             fh.write(payload)
             fh.flush()
             os.fsync(fh.fileno())
+
+    def _effective_save_data(self, explicit_path: Path | None) -> dict[str, Any]:
+        if explicit_path is not None or not self._cli_baseline:
+            return {k: v for k, v in asdict(self).items() if not k.startswith("_")}
+        field_names = {f.name for f in fields(self)}
+        overrides = {
+            k: v for k, v in self._cli_baseline.items() if k in field_names and not k.startswith("_")
+        }
+        effective = replace(self, _cli_baseline={}, **overrides) if overrides else self
+        effective.clamp()
+        return {k: v for k, v in asdict(effective).items() if not k.startswith("_")}
 
     @staticmethod
     def _fsync_dir_best_effort(directory: Path) -> None:
@@ -628,7 +669,7 @@ class RigbayConfig:
         if self._ephemeral and path is None:
             return True
         target = path or config_path()
-        data = {k: v for k, v in asdict(self).items() if not k.startswith("_")}
+        data = self._effective_save_data(path)
         payload = json.dumps(data, indent=2) + "\n"
         tmp: Path | None = None
         try:
@@ -650,7 +691,4 @@ class RigbayConfig:
             return False
         finally:
             if tmp is not None:
-                try:
-                    tmp.unlink(missing_ok=True)
-                except OSError:
-                    pass
+                self._unlink_quiet(tmp)

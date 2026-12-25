@@ -195,7 +195,9 @@ class GpuModuleBody(QWidget):
         grid.setVerticalSpacing(4)
 
         self._l_core, self._b_core, self._v_core = self._make_bar_row("CORE", "  0%", palette)
-        self._l_vram, self._b_vram, self._v_vram = self._make_bar_row("VRAM", "0/0G", palette)
+        self._l_vram, self._b_vram, self._v_vram = self._make_bar_row(
+            "VRAM", "0/0G", palette, thresholds=self._thresholds
+        )
         self._l_pwr, self._b_pwr, self._v_pwr = self._make_bar_row("PWR", "—W", palette)
         for r, (lbl, bar, val) in enumerate(
             (
@@ -219,10 +221,15 @@ class GpuModuleBody(QWidget):
         return mid
 
     @staticmethod
-    def _make_bar_row(title: str, init_val: str, palette: ThemePalette) -> tuple[QLabel, PhosphorBar, QLabel]:
+    def _make_bar_row(
+        title: str,
+        init_val: str,
+        palette: ThemePalette,
+        thresholds: AlertThresholds | None = None,
+    ) -> tuple[QLabel, PhosphorBar, QLabel]:
         lbl = QLabel(title)
         lbl.setFont(mono_font(8, bold=True))
-        bar = PhosphorBar(palette, height=7, segments=16)
+        bar = PhosphorBar(palette, height=7, segments=16, thresholds=thresholds)
         val = QLabel(init_val)
         val.setFont(mono_font(8, bold=True))
         val.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
@@ -231,6 +238,7 @@ class GpuModuleBody(QWidget):
 
     def set_thresholds(self, thresholds: AlertThresholds) -> None:
         self._thresholds = thresholds
+        self._b_vram.set_thresholds(thresholds)
         if self._last_gpu is not None:
             self._render_gpu(self._last_gpu, self._last_llm, animate=False)
 
@@ -730,7 +738,7 @@ class MemoryModuleBody(QWidget):
         top.addWidget(self._avail)
         lay.addLayout(top)
 
-        self._bar = SegmentedMemBar(palette, height=9)
+        self._bar = SegmentedMemBar(palette, height=9, thresholds=self._thresholds)
         lay.addWidget(self._bar)
 
         self._breakdown = QLabel("")
@@ -747,7 +755,7 @@ class MemoryModuleBody(QWidget):
         sw_lay.setSpacing(6)
         self._sw_lbl = QLabel("SWAP")
         self._sw_lbl.setFont(mono_font(8, bold=True))
-        self._sw_bar = PhosphorBar(palette, height=6, segments=20)
+        self._sw_bar = PhosphorBar(palette, height=6, segments=20, thresholds=self._thresholds)
         self._sw_val = QLabel("0/0G")
         self._sw_val.setFont(mono_font(8))
         sw_lay.addWidget(self._sw_lbl)
@@ -773,6 +781,8 @@ class MemoryModuleBody(QWidget):
 
     def set_thresholds(self, thresholds: AlertThresholds) -> None:
         self._thresholds = thresholds
+        self._bar.set_thresholds(thresholds)
+        self._sw_bar.set_thresholds(thresholds)
         if self._last_avail_gib is not None:
             col = self._avail_color(self._last_avail_gib, self._last_total_gib, self._palette)
             set_style_cached(self._avail, f"color: {col};")

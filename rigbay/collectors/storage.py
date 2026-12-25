@@ -664,7 +664,7 @@ def _linux_reclaim_buckets(home: Path, glob_fn) -> tuple[list[tuple[str, str, li
                 home / ".config" / "Epic" / "UnrealEngine" / "Common" / "DerivedDataCache",
             ],
             "Unreal DerivedDataCache",
-            "rm -rf ~/.cache/UnrealEngine/Common/DerivedDataCache/*",
+            "rm -rf ~/.cache/UnrealEngine/Common/DerivedDataCache/* ~/.config/Epic/UnrealEngine/Common/DerivedDataCache/*",
         ),
     ]
     nuke_paths = [Path(p) for p in glob_fn("/var/tmp", "nuke*") + glob_fn("/tmp", "nuke*")]

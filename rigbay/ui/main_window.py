@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-import dataclasses
 import logging
 import os
 import time
@@ -241,6 +240,7 @@ class RigbayWindow(QWidget):
         self._shell_cache_key: tuple | None = None
         self._shell_cache_pm: QPixmap | None = None
         self._in_auto_fit = False
+        self._auto_fit_target_h: int | None = None
 
         self._start_ts = time.monotonic()
         self._last_anim_ts = self._start_ts
@@ -563,6 +563,7 @@ class RigbayWindow(QWidget):
         if abs(target_h - self.height()) <= 6:
             return
         self._in_auto_fit = True
+        self._auto_fit_target_h = target_h
         try:
             self.resize(self.width(), target_h)
         finally:
@@ -960,7 +961,7 @@ class RigbayWindow(QWidget):
             self._auto_saved_baseline = None
 
     def _clear_cli_baseline(self, *keys: str) -> None:
-        cli_base = getattr(self, "_cli_baseline", None)
+        cli_base = getattr(self._cfg, "_cli_baseline", None)
         if isinstance(cli_base, dict):
             for k in keys:
                 cli_base.pop(k, None)
@@ -2344,7 +2345,10 @@ class RigbayWindow(QWidget):
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
         self._cfg.width = self.width()
-        if not self._in_auto_fit:
+        target_match = self._auto_fit_target_h is not None and event.size().height() == self._auto_fit_target_h
+        if target_match:
+            self._auto_fit_target_h = None
+        if not (self._in_auto_fit or target_match or not self._was_ever_shown):
             self._cfg.height = self.height()
         if self._boot_overlay.isVisible():
             self._boot_overlay.setGeometry(self.rect())
@@ -2434,14 +2438,7 @@ class RigbayWindow(QWidget):
             pos = self.pos()
             self._cfg.x = pos.x()
             self._cfg.y = pos.y()
-        cli_base = getattr(self, "_cli_baseline", None)
-        if isinstance(cli_base, dict) and cli_base and not self._cfg._ephemeral:
-            field_names = {f.name for f in dataclasses.fields(self._cfg)}
-            overrides = {k: v for k, v in cli_base.items() if k in field_names}
-            save_cfg = dataclasses.replace(self._cfg, **overrides) if overrides else self._cfg
-            save_cfg.save()
-        else:
-            self._cfg.save()
+        self._cfg.save()
         self._shutdown_workers()
         if self._tray is not None:
             self._tray.hide()
