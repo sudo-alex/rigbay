@@ -120,40 +120,62 @@ def _clean_cpu_name(name: str) -> str:
     return s or "CPU"
 
 
+def _detect_win_cpu_model() -> str | None:
+    try:
+        import winreg  # type: ignore[import-not-found]
+
+        with winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE,
+            r"HARDWARE\DESCRIPTION\System\CentralProcessor\0",
+        ) as key:
+            val, _ = winreg.QueryValueEx(key, "ProcessorNameString")
+            return _clean_cpu_name(str(val)) if val else None
+    except (ImportError, OSError, ValueError, TypeError) as exc:
+        logger.debug("Windows CPU model winreg read failed: %s", exc)
+        return None
+
+
+def _detect_macos_cpu_model() -> str | None:
+    try:
+        proc = subprocess.run(
+            ["sysctl", "-n", "machdep.cpu.brand_string"],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return _clean_cpu_name(proc.stdout.strip())
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return None
+
+
 def _detect_cpu_model() -> str:
     if IS_LINUX:
         for line in _read_text("/proc/cpuinfo").splitlines():
             if line.startswith("model name"):
-                _, val = line.split(":", 1)
-                return _clean_cpu_name(val)
+                return _clean_cpu_name(line.split(":", 1)[1])
     elif IS_WINDOWS:
-        try:
-            import winreg  # type: ignore[import-not-found]
-
-            with winreg.OpenKey(
-                winreg.HKEY_LOCAL_MACHINE,
-                r"HARDWARE\DESCRIPTION\System\CentralProcessor\0",
-            ) as key:
-                val, _ = winreg.QueryValueEx(key, "ProcessorNameString")
-                if val:
-                    return _clean_cpu_name(str(val))
-        except (ImportError, OSError, ValueError, TypeError) as exc:
-            logger.debug("Windows CPU model winreg read failed: %s", exc)
+        win_model = _detect_win_cpu_model()
+        if win_model:
+            return win_model
     elif IS_MACOS:
-        try:
-            proc = subprocess.run(
-                ["sysctl", "-n", "machdep.cpu.brand_string"],
-                capture_output=True,
-                text=True,
-                timeout=1.5,
-                check=False,
-            )
-            if proc.returncode == 0 and proc.stdout.strip():
-                return _clean_cpu_name(proc.stdout.strip())
-        except (OSError, subprocess.TimeoutExpired):
-            pass
+        mac_model = _detect_macos_cpu_model()
+        if mac_model:
+            return mac_model
     fallback = platform.processor() or platform.machine()
     return _clean_cpu_name(fallback) if fallback else "CPU"
+
+
+def _parse_meminfo_line(line: str, vals: dict[str, int]) -> None:
+    parts = line.split()
+    if len(parts) < 2:
+        return
+    try:
+        vals[parts[0].rstrip(":")] = int(parts[1])
+    except ValueError:
+        pass
 
 
 def _read_meminfo() -> MemoryMetrics:
@@ -180,12 +202,7 @@ def _read_meminfo() -> MemoryMetrics:
 
     vals: dict[str, int] = {}
     for line in _read_text("/proc/meminfo").splitlines():
-        parts = line.split()
-        if len(parts) >= 2:
-            try:
-                vals[parts[0].rstrip(":")] = int(parts[1])
-            except ValueError:
-                pass
+        _parse_meminfo_line(line, vals)
 
     kib_to_gib = 1.0 / (1024.0 * 1024.0)
     total = vals.get("MemTotal", 0)
@@ -491,25 +508,34 @@ class _WinLhmReader:
             self._poll_interval = max(2.0, float(interval_s))
         self._wake_ev.set()
 
+    def _read_lhm_json(self) -> dict:
+        req = urllib.request.Request(self._url, headers={"Accept": "application/json"})
+        with self._opener.open(req, timeout=0.25) as resp:
+            raw = resp.read(512 * 1024).decode("utf-8", errors="replace")
+        return json.loads(raw)
+
+    def _record_lhm_failure(self) -> float:
+        with self._lock:
+            self._fail_count += 1
+            if self._fail_count >= 3:
+                self._cached = ([], [], {})
+            idx = min(self._fail_count - 1, len(self._BACKOFF_STEPS) - 1)
+            return self._BACKOFF_STEPS[idx]
+
+    def _fetch_lhm_once(self) -> float:
+        try:
+            parsed = parse_librehardwaremonitor_json(self._read_lhm_json())
+            with self._lock:
+                self._cached = parsed
+                self._fail_count = 0
+                return self._poll_interval
+        except (urllib.error.URLError, http.client.HTTPException, OSError, json.JSONDecodeError, ValueError, TypeError) as exc:
+            logger.debug("LHM sensor fetch failed: %s", exc)
+            return self._record_lhm_failure()
+
     def _loop(self) -> None:
         while not self._stop_ev.is_set():
-            try:
-                req = urllib.request.Request(self._url, headers={"Accept": "application/json"})
-                with self._opener.open(req, timeout=0.25) as resp:
-                    raw = resp.read(512 * 1024).decode("utf-8", errors="replace")
-                parsed = parse_librehardwaremonitor_json(json.loads(raw))
-                with self._lock:
-                    self._cached = parsed
-                    self._fail_count = 0
-                    wait_s = self._poll_interval
-            except (urllib.error.URLError, http.client.HTTPException, OSError, json.JSONDecodeError, ValueError, TypeError) as exc:
-                logger.debug("LHM sensor fetch failed: %s", exc)
-                with self._lock:
-                    self._fail_count += 1
-                    if self._fail_count >= 3:
-                        self._cached = ([], [], {})
-                    idx = min(self._fail_count - 1, len(self._BACKOFF_STEPS) - 1)
-                    wait_s = self._BACKOFF_STEPS[idx]
+            wait_s = self._fetch_lhm_once()
             self._ready_ev.set()
             self._wake_ev.wait(wait_s)
             if not self._stop_ev.is_set():
@@ -544,6 +570,18 @@ _CPUFREQ_CUR_PATHS: list[str] | None = None
 _CPUFREQ_MAX_GHZ: float | None = None
 
 
+def _psutil_chip_temps(chip: str, entries: list) -> list[TempReading]:
+    out: list[TempReading] = []
+    for ent in entries:
+        tc = float(getattr(ent, "current", 0.0) or 0.0)
+        if not (1.0 < tc < 120.0):
+            continue
+        lbl = getattr(ent, "label", "") or chip
+        cat = "cpu" if any(k in f"{chip} {lbl}".lower() for k in ("cpu", "core", "package", "tdie")) else "board"
+        out.append(TempReading(source=chip[:12], label=lbl[:18], temp_c=tc, category=cat))
+    return out
+
+
 def _read_psutil_temps() -> list[TempReading]:
     temps: list[TempReading] = []
     if not hasattr(psutil, "sensors_temperatures"):
@@ -551,12 +589,7 @@ def _read_psutil_temps() -> list[TempReading]:
     try:
         raw = psutil.sensors_temperatures() or {}
         for chip, entries in raw.items():
-            for ent in entries:
-                tc = float(getattr(ent, "current", 0.0) or 0.0)
-                if 1.0 < tc < 120.0:
-                    lbl = getattr(ent, "label", "") or chip
-                    cat = "cpu" if any(k in f"{chip} {lbl}".lower() for k in ("cpu", "core", "package", "tdie")) else "board"
-                    temps.append(TempReading(source=chip[:12], label=lbl[:18], temp_c=tc, category=cat))
+            temps.extend(_psutil_chip_temps(chip, entries))
     except (psutil.Error, OSError, ValueError, TypeError) as exc:
         logger.debug("psutil.sensors_temperatures failed: %s", exc)
     return temps
@@ -710,27 +743,30 @@ class SystemCollector:
         self._prev_core_stat = cur
         return totals, splits
 
+    @staticmethod
+    def _sample_psutil_core_split() -> tuple[list[float], list[tuple[float, float, float]]] | None:
+        try:
+            ctp = psutil.cpu_times_percent(interval=None, percpu=True)
+        except (psutil.Error, OSError, ValueError, TypeError) as exc:
+            logger.debug("psutil.cpu_times_percent failed: %s", exc)
+            return None
+        if not ctp:
+            return None
+        totals_w: list[float] = []
+        splits_w: list[tuple[float, float, float]] = []
+        for t in ctp:
+            u_p = max(0.0, min(100.0, float(getattr(t, "user", 0.0)) + float(getattr(t, "nice", 0.0))))
+            s_raw = float(getattr(t, "system", 0.0)) + float(getattr(t, "interrupt", 0.0)) + float(getattr(t, "dpc", 0.0))
+            s_p = max(0.0, min(100.0 - u_p, s_raw))
+            iw_p = max(0.0, min(100.0 - u_p - s_p, float(getattr(t, "iowait", 0.0))))
+            totals_w.append(min(100.0, u_p + s_p + iw_p))
+            splits_w.append((u_p, s_p, iw_p))
+        return totals_w, splits_w
+
     def _sample_per_core_split(self) -> tuple[list[float], list[tuple[float, float, float]]]:
-        if IS_LINUX:
-            res = self._sample_linux_core_split()
-            if res is not None:
-                return res
-        else:
-            try:
-                ctp = psutil.cpu_times_percent(interval=None, percpu=True)
-                if ctp:
-                    totals_w: list[float] = []
-                    splits_w: list[tuple[float, float, float]] = []
-                    for t in ctp:
-                        u_p = max(0.0, min(100.0, float(getattr(t, "user", 0.0)) + float(getattr(t, "nice", 0.0))))
-                        s_raw = float(getattr(t, "system", 0.0)) + float(getattr(t, "interrupt", 0.0)) + float(getattr(t, "dpc", 0.0))
-                        s_p = max(0.0, min(100.0 - u_p, s_raw))
-                        iw_p = max(0.0, min(100.0 - u_p - s_p, float(getattr(t, "iowait", 0.0))))
-                        totals_w.append(min(100.0, u_p + s_p + iw_p))
-                        splits_w.append((u_p, s_p, iw_p))
-                    return totals_w, splits_w
-            except (psutil.Error, OSError, ValueError, TypeError) as exc:
-                logger.debug("psutil.cpu_times_percent failed: %s", exc)
+        res = self._sample_linux_core_split() if IS_LINUX else self._sample_psutil_core_split()
+        if res is not None:
+            return res
         per_core = [float(x) for x in psutil.cpu_percent(interval=None, percpu=True)]
         return per_core, [(v, 0.0, 0.0) for v in per_core]
 

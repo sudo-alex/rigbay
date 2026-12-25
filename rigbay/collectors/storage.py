@@ -16,7 +16,7 @@ import psutil
 
 from .fs_safety import (
     SKIP_ROOT_DIRS,
-    _dir_size_fast as _fs_dir_size_fast,
+    _dir_size_fast,
     _is_link_or_reparse,
     _is_owned_by_current_user,
     safe_rm_command,
@@ -122,22 +122,6 @@ class ReclaimItem:
 _KERNEL_PKG_RE = re.compile(r"^linux-(?:image|modules|modules-extra|headers)-(\d+\.\d+\.\d+[^\s]*)$")
 _KERNEL_NUM_RE = re.compile(r"\d+")
 _KERNEL_PRE_SPLIT_RE = re.compile(r"(?=~|-rc\d+)", re.IGNORECASE)
-
-
-def _dir_size_fast(
-    root_path: str,
-    cancel: threading.Event,
-    root_dev: int | None = None,
-    max_entries: int = 250_000,
-) -> tuple[int, bool]:
-    """Iterative same-filesystem directory size calculation (respects storage.SKIP_ROOT_DIRS patch seam)."""
-    return _fs_dir_size_fast(
-        root_path,
-        cancel,
-        root_dev=root_dev,
-        max_entries=max_entries,
-        skip_root_dirs=SKIP_ROOT_DIRS,
-    )
 
 
 def _kernel_ver_tuple(ver: str) -> tuple[tuple[int, ...], int, tuple[int, ...]]:
@@ -261,29 +245,40 @@ def _discover_linux_disk_meta() -> dict[str, tuple[str, float]]:
     return meta
 
 
-def _discover_win_disk_meta() -> dict[str, tuple[str, float]]:
+def _read_winreg_disk_entry(winreg, key, idx: int) -> tuple[str, str] | None:
+    try:
+        pnp_s = str(winreg.QueryValueEx(key, str(idx))[0])
+    except OSError:
+        return None
+    m_prod = re.search(r"Prod_([^&\\]+)", pnp_s, re.IGNORECASE)
+    if m_prod:
+        model = m_prod.group(1).replace("_", " ").strip()
+    elif "\\" in pnp_s:
+        model = pnp_s.split("\\")[1].replace("_", " ").strip()
+    else:
+        model = f"PhysicalDrive{idx}"
+    return f"PhysicalDrive{idx}", model or f"PhysicalDrive{idx}"
+
+
+def _collect_win_disk_entries(winreg, key) -> dict[str, tuple[str, float]]:
+    cnt, _ = winreg.QueryValueEx(key, "Count")
     meta: dict[str, tuple[str, float]] = {}
+    for idx in range(int(cnt)):
+        item = _read_winreg_disk_entry(winreg, key, idx)
+        if item is not None:
+            meta[item[0]] = (item[1], 0.0)
+    return meta
+
+
+def _discover_win_disk_meta() -> dict[str, tuple[str, float]]:
     try:
         import winreg  # type: ignore[import-not-found]
 
         with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Services\disk\Enum") as key:
-            cnt, _ = winreg.QueryValueEx(key, "Count")
-            for idx in range(int(cnt)):
-                try:
-                    pnp_s = str(winreg.QueryValueEx(key, str(idx))[0])
-                except OSError:
-                    continue
-                m_prod = re.search(r"Prod_([^&\\]+)", pnp_s, re.IGNORECASE)
-                if m_prod:
-                    model = m_prod.group(1).replace("_", " ").strip()
-                elif "\\" in pnp_s:
-                    model = pnp_s.split("\\")[1].replace("_", " ").strip()
-                else:
-                    model = f"PhysicalDrive{idx}"
-                meta[f"PhysicalDrive{idx}"] = (model or f"PhysicalDrive{idx}", 0.0)
+            return _collect_win_disk_entries(winreg, key)
     except (ImportError, OSError, ValueError, TypeError) as exc:
         logger.debug("Windows disk metadata discovery failed: %s", exc)
-    return meta
+        return {}
 
 
 def _partition_mount_metric(part) -> MountMetrics | None:
@@ -701,6 +696,22 @@ def _append_dcc_env_bucket(
         buckets.append((label, "DCC", paths, detail, cmd))
 
 
+def _measure_reclaim_paths(paths: list[Path], cancel: threading.Event) -> tuple[int, bool]:
+    total = 0
+    any_trunc = False
+    for p in paths:
+        if not p.exists():
+            continue
+        try:
+            st = os.stat(p)
+        except OSError:
+            continue
+        sz, trunc = _dir_size_fast(str(p), cancel, root_dev=st.st_dev, max_entries=120_000)
+        total += sz
+        any_trunc |= trunc
+    return total, any_trunc
+
+
 class DiskUsageScanner:
     """Computes 'where all disk usage is': smart hotspots + interactive directory drill-down."""
 
@@ -785,18 +796,7 @@ class DiskUsageScanner:
         for label, cat, paths, detail, cmd in buckets:
             if cancel.is_set():
                 break
-            total = 0
-            any_trunc = False
-            for p in paths:
-                if not p.exists():
-                    continue
-                try:
-                    st = os.stat(p)
-                except OSError:
-                    continue
-                sz, trunc = _dir_size_fast(str(p), cancel, root_dev=st.st_dev, max_entries=120_000)
-                total += sz
-                any_trunc |= trunc
+            total, any_trunc = _measure_reclaim_paths(paths, cancel)
             if total >= 1024 * 1024:
                 items.append(ReclaimItem(label=label, category=cat, size_bytes=total, detail=detail, command=cmd, truncated=any_trunc))
 

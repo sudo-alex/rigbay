@@ -267,6 +267,45 @@ def set_x11_window_opacity(win_id: int, opacity: float) -> bool:
             return False
 
 
+def _apply_kwin_blur_prop(
+    x11: ctypes.CDLL,
+    dpy: int,
+    win_id: int,
+    enabled: bool,
+    width: int,
+    height: int,
+) -> None:
+    atom_blur = _intern(x11, dpy, b"_KDE_NET_WM_BLUR_BEHIND_REGION")
+    atom_card = _intern(x11, dpy, b"CARDINAL")
+    if not enabled:
+        x11.XDeleteProperty(ctypes.c_void_p(dpy), ctypes.c_ulong(win_id), ctypes.c_ulong(atom_blur))
+    elif width > 8 and height > 8:
+        region = (ctypes.c_ulong * 4)(2, 2, width - 4, height - 4)
+        x11.XChangeProperty(
+            ctypes.c_void_p(dpy),
+            ctypes.c_ulong(win_id),
+            ctypes.c_ulong(atom_blur),
+            ctypes.c_ulong(atom_card),
+            32,
+            0,
+            ctypes.byref(region),
+            4,
+        )
+    else:
+        empty = (ctypes.c_ulong * 1)(0)
+        x11.XChangeProperty(
+            ctypes.c_void_p(dpy),
+            ctypes.c_ulong(win_id),
+            ctypes.c_ulong(atom_blur),
+            ctypes.c_ulong(atom_card),
+            32,
+            0,
+            ctypes.byref(empty),
+            0,
+        )
+    x11.XFlush(ctypes.c_void_p(dpy))
+
+
 def set_kwin_blur(win_id: int, enabled: bool, width: int = 0, height: int = 0) -> bool:
     """Toggle KWin _KDE_NET_WM_BLUR_BEHIND_REGION on X11."""
     if not win_id:
@@ -279,36 +318,7 @@ def set_kwin_blur(win_id: int, enabled: bool, width: int = 0, height: int = 0) -
         if not dpy:
             return False
         try:
-            atom_blur = _intern(x11, dpy, b"_KDE_NET_WM_BLUR_BEHIND_REGION")
-            atom_card = _intern(x11, dpy, b"CARDINAL")
-            if enabled:
-                if width > 8 and height > 8:
-                    region = (ctypes.c_ulong * 4)(2, 2, width - 4, height - 4)
-                    x11.XChangeProperty(
-                        ctypes.c_void_p(dpy),
-                        ctypes.c_ulong(win_id),
-                        ctypes.c_ulong(atom_blur),
-                        ctypes.c_ulong(atom_card),
-                        32,
-                        0,
-                        ctypes.byref(region),
-                        4,
-                    )
-                else:
-                    empty = (ctypes.c_ulong * 1)(0)
-                    x11.XChangeProperty(
-                        ctypes.c_void_p(dpy),
-                        ctypes.c_ulong(win_id),
-                        ctypes.c_ulong(atom_blur),
-                        ctypes.c_ulong(atom_card),
-                        32,
-                        0,
-                        ctypes.byref(empty),
-                        0,
-                    )
-            else:
-                x11.XDeleteProperty(ctypes.c_void_p(dpy), ctypes.c_ulong(win_id), ctypes.c_ulong(atom_blur))
-            x11.XFlush(ctypes.c_void_p(dpy))
+            _apply_kwin_blur_prop(x11, dpy, win_id, enabled, width, height)
             return True
         except (OSError, ctypes.ArgumentError, ValueError) as exc:
             logger.debug("set_kwin_blur failed: %s", exc)

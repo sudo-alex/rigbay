@@ -187,6 +187,7 @@ def _sanitize_profile_spec(raw_spec: dict[str, Any]) -> dict[str, Any]:
         out["dock_mode"] = bool(raw_spec["dock_mode"])
     return out
 
+
 # Built-in one-click composite profiles binding Design + Palette + View + Opacity + Mode + Dock
 BUILTIN_PROFILES: dict[str, dict[str, Any]] = {
     "LLM OPS": {

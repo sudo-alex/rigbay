@@ -89,6 +89,33 @@ def _reap_proc(proc: subprocess.Popen[str]) -> None:
             pass
 
 
+def _poll_proc_output(
+    proc: subprocess.Popen[str],
+    cancel: threading.Event | None,
+    deadline: float,
+) -> tuple[int, str]:
+    while True:
+        if cancel is not None and cancel.is_set():
+            return -1, ""
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return -1, ""
+        try:
+            out, _ = proc.communicate(timeout=min(0.08, rem))
+            return int(proc.returncode or 0), out or ""
+        except subprocess.TimeoutExpired:
+            continue
+
+
+def _close_proc_stdout(proc: subprocess.Popen[str]) -> None:
+    if proc.stdout is None:
+        return
+    try:
+        proc.stdout.close()
+    except OSError:
+        pass
+
+
 def _run_cmd_cancellable(
     args: list[str],
     timeout: float,
@@ -112,25 +139,11 @@ def _run_cmd_cancellable(
         return -1, ""
     deadline = time.monotonic() + max(0.2, float(timeout))
     try:
-        while True:
-            if cancel is not None and cancel.is_set():
-                return -1, ""
-            rem = deadline - time.monotonic()
-            if rem <= 0:
-                return -1, ""
-            try:
-                out, _ = proc.communicate(timeout=min(0.08, rem))
-                return int(proc.returncode or 0), out or ""
-            except subprocess.TimeoutExpired:
-                continue
+        return _poll_proc_output(proc, cancel, deadline)
     except (OSError, ValueError):
         return -1, ""
     finally:
-        if proc.stdout is not None:
-            try:
-                proc.stdout.close()
-            except OSError:
-                pass
+        _close_proc_stdout(proc)
         _reap_proc(proc)
 
 
@@ -178,6 +191,16 @@ def _read_winreg_subkey_entry(winreg, root, cname: str, seen: set[str]) -> Packa
         return None
 
 
+def _enum_winreg_names(winreg, root) -> list[str]:
+    names: list[str] = []
+    for i in range(winreg.QueryInfoKey(root)[0]):
+        try:
+            names.append(winreg.EnumKey(root, i))
+        except OSError:
+            continue
+    return names
+
+
 def _collect_winreg_hive(winreg, hive, subkey: str, seen: set[str]) -> list[PackageEntry]:
     entries: list[PackageEntry] = []
     try:
@@ -185,11 +208,7 @@ def _collect_winreg_hive(winreg, hive, subkey: str, seen: set[str]) -> list[Pack
     except OSError:
         return entries
     with root:
-        for i in range(winreg.QueryInfoKey(root)[0]):
-            try:
-                cname = winreg.EnumKey(root, i)
-            except OSError:
-                continue
+        for cname in _enum_winreg_names(winreg, root):
             ent = _read_winreg_subkey_entry(winreg, root, cname, seen)
             if ent is not None:
                 entries.append(ent)
@@ -210,38 +229,40 @@ def _read_macos_plist(info_plist: Path) -> tuple[str, str]:
         return "", ""
 
 
+def _cargo_bins_size(cargo_bin: Path, bins: list[str]) -> int:
+    size_b = 0
+    for b in bins:
+        try:
+            size_b += (cargo_bin / b).stat().st_size
+        except OSError:
+            pass
+    return size_b
+
+
 def _collect_cargo_crates_json(crates_json: Path, cargo_bin: Path) -> list[PackageEntry] | None:
     if not crates_json.exists():
         return None
     try:
         data = json.loads(crates_json.read_text(encoding="utf-8"))
         installs = data.get("installs") or {}
-        entries: list[PackageEntry] = []
-        for spec, info in installs.items():
-            parts = spec.split()
-            name = parts[0]
-            ver = parts[1] if len(parts) > 1 else ""
-            bins = info.get("bins") or []
-            size_b = 0
-            for b in bins:
-                try:
-                    size_b += (cargo_bin / b).stat().st_size
-                except OSError:
-                    pass
-            entries.append(
-                PackageEntry(
-                    name=name,
-                    version=ver,
-                    source="cargo",
-                    size_kb=size_b // 1024,
-                    section="rust",
-                    summary=", ".join(bins),
-                )
-            )
-        return entries
     except (OSError, json.JSONDecodeError, ValueError, TypeError, AttributeError) as exc:
         logger.debug("Parsing cargo .crates2.json failed: %s", exc)
         return None
+    entries: list[PackageEntry] = []
+    for spec, info in installs.items():
+        parts = spec.split()
+        bins = info.get("bins") or []
+        entries.append(
+            PackageEntry(
+                name=parts[0],
+                version=parts[1] if len(parts) > 1 else "",
+                source="cargo",
+                size_kb=_cargo_bins_size(cargo_bin, bins) // 1024,
+                section="rust",
+                summary=", ".join(bins),
+            )
+        )
+    return entries
 
 
 class PackageCollector:
@@ -525,33 +546,41 @@ class PackageCollector:
         return entries
 
     @staticmethod
-    def _collect_macos_apps() -> list[PackageEntry]:
+    def _scan_macos_app_dir(app_root: Path, seen: set[str]) -> list[PackageEntry]:
+        entries: list[PackageEntry] = []
+        if not app_root.is_dir():
+            return entries
+        try:
+            items = sorted(app_root.iterdir())
+        except OSError as exc:
+            logger.debug("Scanning macOS apps in %s failed: %s", app_root, exc)
+            return entries
+        for p in items:
+            if p.suffix != ".app" or not p.is_dir() or p.stem.lower() in seen:
+                continue
+            seen.add(p.stem.lower())
+            ver, bid = _read_macos_plist(p / "Contents" / "Info.plist")
+            entries.append(
+                PackageEntry(
+                    name=p.stem[:48],
+                    version=ver[:24],
+                    source="app",
+                    size_kb=0,
+                    section="macos",
+                    summary=bid[:80],
+                )
+            )
+        return entries
+
+    @classmethod
+    def _collect_macos_apps(cls) -> list[PackageEntry]:
         """Zero-subprocess scan of /Applications and ~/Applications .app bundles on macOS."""
         if not IS_MACOS:
             return []
         entries: list[PackageEntry] = []
         seen: set[str] = set()
         for app_root in (Path("/Applications"), Path.home() / "Applications"):
-            if not app_root.is_dir():
-                continue
-            try:
-                for p in sorted(app_root.iterdir()):
-                    if p.suffix != ".app" or not p.is_dir() or p.stem.lower() in seen:
-                        continue
-                    seen.add(p.stem.lower())
-                    ver, bid = _read_macos_plist(p / "Contents" / "Info.plist")
-                    entries.append(
-                        PackageEntry(
-                            name=p.stem[:48],
-                            version=ver[:24],
-                            source="app",
-                            size_kb=0,
-                            section="macos",
-                            summary=bid[:80],
-                        )
-                    )
-            except OSError as exc:
-                logger.debug("Scanning macOS apps in %s failed: %s", app_root, exc)
+            entries.extend(cls._scan_macos_app_dir(app_root, seen))
         return entries
 
     @classmethod

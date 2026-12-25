@@ -294,20 +294,27 @@ def classify_llm_engine_from_args(args: list[str]) -> str:
     return ""
 
 
+def _match_friendly_label(targets: ProcessTargets, tag: str) -> str:
+    for cand in (targets.comm_base, targets.argv0_base, targets.interp_base):
+        if not cand:
+            continue
+        for rx, friendly in _FRIENDLY_PROCESS_LABELS:
+            if rx.search(cand):
+                return friendly
+    if tag == "LLM" and targets.interp_target:
+        m = LLM_PATTERNS.search(targets.interp_target)
+        if m:
+            return "vLLM Engine" if m.group(1).lower() == "vllm" else m.group(1)
+    return ""
+
+
 def friendly_process_label(targets: ProcessTargets, tag: str, pid: int) -> str:
     """Map classified executable basename / interpreter target to a clean HUD display label."""
-    base = targets.comm_base or targets.argv0_base or f"pid:{pid}"
     if tag in ("LLM", "DCC"):
-        for cand in (targets.comm_base, targets.argv0_base, targets.interp_base):
-            if not cand:
-                continue
-            for rx, friendly in _FRIENDLY_PROCESS_LABELS:
-                if rx.search(cand):
-                    return friendly
-        if tag == "LLM" and targets.interp_target:
-            m = LLM_PATTERNS.search(targets.interp_target)
-            if m:
-                return "vLLM Engine" if m.group(1).lower() == "vllm" else m.group(1)
+        hit = _match_friendly_label(targets, tag)
+        if hit:
+            return hit
+    base = targets.comm_base or targets.argv0_base or f"pid:{pid}"
     if is_known_interpreter(base) and targets.interp_target:
         return (_basename_no_ext(targets.interp_target) or targets.interp_target)[:24]
     return base

@@ -82,35 +82,42 @@ def _is_private_user_dir(path: Path) -> bool:
     return (stat.S_IMODE(st.st_mode) & 0o077) == 0
 
 
+def _verify_private_dir_fd(fd: int) -> bool:
+    st = os.fstat(fd)
+    if not stat.S_ISDIR(st.st_mode):
+        return False
+    if hasattr(os, "getuid") and st.st_uid != os.getuid():
+        return False
+    if (stat.S_IMODE(st.st_mode) & 0o077) == 0:
+        return True
+    os.fchmod(fd, 0o700)
+    st = os.fstat(fd)
+    return (stat.S_IMODE(st.st_mode) & 0o077) == 0
+
+
 def _ensure_private_subdir(path: Path) -> bool:
     """Create or verify a private 0700 user-owned directory without symlink-following chmod."""
     try:
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-        except OSError:
-            pass
-        try:
-            os.mkdir(str(path), 0o700)
-        except FileExistsError:
-            pass
-        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(str(path), flags)
-        try:
-            st = os.fstat(fd)
-            if not stat.S_ISDIR(st.st_mode):
-                return False
-            if hasattr(os, "getuid") and st.st_uid != os.getuid():
-                return False
-            if (stat.S_IMODE(st.st_mode) & 0o077) != 0:
-                os.fchmod(fd, 0o700)
-                st = os.fstat(fd)
-                if (stat.S_IMODE(st.st_mode) & 0o077) != 0:
-                    return False
-        finally:
-            os.close(fd)
-        return True
+        path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    try:
+        os.mkdir(str(path), 0o700)
+    except FileExistsError:
+        pass
     except OSError:
         return False
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError:
+        return False
+    try:
+        return _verify_private_dir_fd(fd)
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
 
 
 def _resolve_ipc_server_name() -> str:
@@ -337,6 +344,20 @@ def _handle_desktop_cli(args: argparse.Namespace) -> int | None:
     return None
 
 
+def _try_init_ipc_server(app: Any, args: argparse.Namespace) -> tuple[Any | None, bool]:
+    is_offscreen = os.environ.get("QT_QPA_PLATFORM", "").lower() in ("offscreen", "minimal")
+    if args.snapshot or args.new_instance or is_offscreen:
+        return None, False
+    try:
+        sock_name = _resolve_ipc_server_name()
+        if not sock_name:
+            return None, False
+        return _acquire_single_instance_server(app, sock_name)
+    except (OSError, RuntimeError) as exc:
+        logger.debug("IPC single-instance setup skipped: %s", exc)
+        return None, False
+
+
 def _setup_app_and_ipc(cfg: RigbayConfig, args: argparse.Namespace, argv: list[str] | None) -> tuple[Any, Any | None, bool]:
     from PyQt6.QtGui import QIcon, QSurfaceFormat
     from PyQt6.QtWidgets import QApplication
@@ -352,18 +373,9 @@ def _setup_app_and_ipc(cfg: RigbayConfig, args: argparse.Namespace, argv: list[s
     app.setDesktopFileName("rigbay")
     app.setQuitOnLastWindowClosed(not cfg.show_tray)
 
-    ipc_server = None
-    is_offscreen = os.environ.get("QT_QPA_PLATFORM", "").lower() in ("offscreen", "minimal")
-    if not args.snapshot and not args.new_instance and not is_offscreen:
-        try:
-            sock_name = _resolve_ipc_server_name()
-            if sock_name:
-                ipc_server, should_exit = _acquire_single_instance_server(app, sock_name)
-                if should_exit:
-                    return app, None, True
-        except (OSError, RuntimeError) as exc:
-            logger.debug("IPC single-instance setup skipped: %s", exc)
-            ipc_server = None
+    ipc_server, should_exit = _try_init_ipc_server(app, args)
+    if should_exit:
+        return app, None, True
 
     app_icon = QIcon.fromTheme("rigbay")
     for ic_path in (bundled_icon_path(), xdg_data_home() / "icons" / "hicolor" / "scalable" / "apps" / "rigbay.svg"):

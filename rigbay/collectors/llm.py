@@ -123,31 +123,40 @@ def _safe_int_round(val: float | None) -> int:
 _classify_llm_engine_from_args = classify_llm_engine_from_args
 
 
-def _collect_proc_arg_lists() -> list[list[str]]:
+def _collect_procfs_arg_lists(proc_root: Path) -> list[list[str]]:
     arg_lists: list[list[str]] = []
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            raw = (entry / "cmdline").read_bytes()
+        except OSError:
+            continue
+        if raw:
+            args = [a for a in raw.decode("utf-8", errors="ignore").split("\x00") if a]
+            if args:
+                arg_lists.append(args)
+    return arg_lists
+
+
+def _read_psutil_cmdline(proc: psutil.Process) -> list[str]:
+    try:
+        args = proc.info.get("cmdline") or []
+        return [str(a) for a in args] if args else []
+    except (psutil.Error, OSError, ValueError):
+        return []
+
+
+def _collect_proc_arg_lists() -> list[list[str]]:
     proc_root = Path("/proc")
     if proc_root.exists():
-        for entry in proc_root.iterdir():
-            if not entry.name.isdigit():
-                continue
-            try:
-                raw = (entry / "cmdline").read_bytes()
-            except OSError:
-                continue
-            if raw:
-                args = [a for a in raw.decode("utf-8", errors="ignore").split("\x00") if a]
-                if args:
-                    arg_lists.append(args)
-        return arg_lists
-
+        return _collect_procfs_arg_lists(proc_root)
+    arg_lists: list[list[str]] = []
     try:
         for p in psutil.process_iter(["cmdline"]):
-            try:
-                args = p.info.get("cmdline") or []
-                if args:
-                    arg_lists.append([str(a) for a in args])
-            except (psutil.Error, OSError, ValueError):
-                continue
+            args = _read_psutil_cmdline(p)
+            if args:
+                arg_lists.append(args)
     except (psutil.Error, OSError) as exc:
         logger.debug("Process scan for LLM ports failed: %s", exc)
     return arg_lists
@@ -484,20 +493,24 @@ class LlmCollector:
             logger.debug("Parsing llama-swap /running failed: %s", exc)
         return ""
 
+    def _refresh_llama_swap_model(self, base_url: str, m: LlmMetrics) -> None:
+        if m.model.lower() not in _GENERIC_MODEL_NAMES:
+            return
+        now = time.monotonic()
+        if not self._cached_model or (now - self._cached_model_ts) > 10.0:
+            real_name = self._fetch_llama_swap_running_model(base_url)
+            if real_name:
+                self._cached_model = real_name
+                self._cached_model_ts = now
+        if self._cached_model:
+            m.model = self._cached_model
+
     def _probe_llama_swap(self, base_url: str, label: str) -> LlmMetrics | None:
         code, body = self._http_get(f"{base_url}/upstream/worker/metrics", timeout=0.35)
         if code == 200 and body:
             m = self._compute_metrics_from_prom(body, label, base_url, engine_hint="llama-swap")
             if m is not None:
-                if m.model.lower() in _GENERIC_MODEL_NAMES:
-                    now = time.monotonic()
-                    if not self._cached_model or (now - self._cached_model_ts) > 10.0:
-                        real_name = self._fetch_llama_swap_running_model(base_url)
-                        if real_name:
-                            self._cached_model = real_name
-                            self._cached_model_ts = now
-                    if self._cached_model:
-                        m.model = self._cached_model
+                self._refresh_llama_swap_model(base_url, m)
                 return m
 
         code, body = self._http_get(f"{base_url}/running", timeout=0.30)

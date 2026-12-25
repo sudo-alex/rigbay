@@ -255,38 +255,46 @@ def _read_amd_card(card_dir: str, idx: int, skip_tiny_igpu: bool) -> GpuMetrics 
     )
 
 
+def _is_pci_driver_disabled(winreg, ikey) -> bool:
+    try:
+        cfg_flags, _ = winreg.QueryValueEx(ikey, "ConfigFlags")
+        return isinstance(cfg_flags, int) and bool(cfg_flags & 0x1)
+    except OSError:
+        return False
+
+
 def _read_pci_inst_driver(winreg, dev_key, inst_name: str, class_prefix: str) -> str | None:
     try:
         with winreg.OpenKey(dev_key, inst_name) as ikey:
             drv_s = str(winreg.QueryValueEx(ikey, "Driver")[0]).strip().lower()
-            if not drv_s.startswith(class_prefix):
+            if not drv_s.startswith(class_prefix) or _is_pci_driver_disabled(winreg, ikey):
                 return None
-            try:
-                cfg_flags, _ = winreg.QueryValueEx(ikey, "ConfigFlags")
-                if isinstance(cfg_flags, int) and (cfg_flags & 0x1):
-                    return None
-            except OSError:
-                pass
             return drv_s
     except OSError:
         return None
 
 
+def _enum_key_names(winreg, key) -> list[str]:
+    names: list[str] = []
+    for i in range(winreg.QueryInfoKey(key)[0]):
+        try:
+            names.append(winreg.EnumKey(key, i))
+        except OSError:
+            continue
+    return names
+
+
 def _read_pci_dev_drivers(winreg, pci_root, dev_name: str, class_prefix: str) -> list[str]:
-    found: list[str] = []
     try:
         with winreg.OpenKey(pci_root, dev_name) as dev_key:
-            for j in range(winreg.QueryInfoKey(dev_key)[0]):
-                try:
-                    inst_name = winreg.EnumKey(dev_key, j)
-                except OSError:
-                    continue
-                drv_s = _read_pci_inst_driver(winreg, dev_key, inst_name, class_prefix)
-                if drv_s:
-                    found.append(drv_s)
+            inst_names = _enum_key_names(winreg, dev_key)
+            return [
+                drv_s
+                for inst_name in inst_names
+                if (drv_s := _read_pci_inst_driver(winreg, dev_key, inst_name, class_prefix))
+            ]
     except OSError:
-        pass
-    return found
+        return []
 
 
 def _read_winreg_gpu_entry(winreg, sub) -> tuple[str, float] | None:
@@ -441,6 +449,15 @@ class GpuCollector:
                 handles.append((idx, h, full_name, shorten_gpu_name(full_name)))
         return handles
 
+    @staticmethod
+    def _safe_nvml_shutdown(shutdown_fn) -> None:
+        if shutdown_fn is None:
+            return
+        try:
+            shutdown_fn()
+        except (OSError, AttributeError, ctypes.ArgumentError) as shut_exc:
+            logger.debug("NVML cleanup shutdown failed: %s", shut_exc)
+
     def _bind_nvml_lib(self, lib: ctypes.CDLL) -> bool:
         init_fn = getattr(lib, "nvmlInit_v2", None) or getattr(lib, "nvmlInit")
         init_fn.argtypes = []
@@ -459,8 +476,7 @@ class GpuCollector:
             get_count.argtypes = [ctypes.POINTER(ctypes.c_uint)]
             get_count.restype = ctypes.c_int
             if get_count(ctypes.byref(count)) != self.NVML_SUCCESS:
-                if shutdown_fn is not None:
-                    shutdown_fn()
+                self._safe_nvml_shutdown(shutdown_fn)
                 return False
 
             self._handles = self._collect_nvml_handles(lib, count.value)
@@ -491,11 +507,7 @@ class GpuCollector:
             return True
         except (OSError, AttributeError, ValueError, TypeError, ctypes.ArgumentError) as exc:
             logger.debug("NVML binding failed: %s", exc)
-            if shutdown_fn is not None:
-                try:
-                    shutdown_fn()
-                except (OSError, AttributeError, ctypes.ArgumentError) as shut_exc:
-                    logger.debug("NVML cleanup shutdown failed: %s", shut_exc)
+            self._safe_nvml_shutdown(shutdown_fn)
             return False
 
     def _init_nvml(self) -> None:
@@ -611,12 +623,7 @@ class GpuCollector:
         class_prefix = "{4d36e968-e325-11ce-bfc1-08002be10318}\\"
         try:
             with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Enum\PCI") as pci_root:
-                dev_count = winreg.QueryInfoKey(pci_root)[0]
-                for i in range(dev_count):
-                    try:
-                        dev_name = winreg.EnumKey(pci_root, i)
-                    except OSError:
-                        continue
+                for dev_name in _enum_key_names(winreg, pci_root):
                     active.update(_read_pci_dev_drivers(winreg, pci_root, dev_name, class_prefix))
         except OSError:
             return None
@@ -631,8 +638,20 @@ class GpuCollector:
             return None
 
     @classmethod
-    def _discover_winreg_gpus(cls) -> list[tuple[str, float]]:
+    def _iter_winreg_gpu_root(cls, winreg, root, class_guid: str, active_drivers: set[str] | None) -> list[tuple[str, float]]:
         found: list[tuple[str, float]] = []
+        for subname in _enum_key_names(winreg, root):
+            if not subname.isdigit():
+                continue
+            if active_drivers is not None and f"{class_guid}\\{subname}".lower() not in active_drivers:
+                continue
+            ent = cls._read_winreg_subkey(winreg, root, subname)
+            if ent is not None:
+                found.append(ent)
+        return found
+
+    @classmethod
+    def _discover_winreg_gpus(cls) -> list[tuple[str, float]]:
         try:
             import winreg  # type: ignore[import-not-found]
 
@@ -640,21 +659,10 @@ class GpuCollector:
             base_key = rf"SYSTEM\CurrentControlSet\Control\Class\{class_guid}"
             active_drivers = cls._winreg_active_display_drivers(winreg)
             with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, base_key) as root:
-                for i in range(winreg.QueryInfoKey(root)[0]):
-                    try:
-                        subname = winreg.EnumKey(root, i)
-                    except OSError:
-                        break
-                    if not subname.isdigit():
-                        continue
-                    if active_drivers is not None and f"{class_guid}\\{subname}".lower() not in active_drivers:
-                        continue
-                    ent = cls._read_winreg_subkey(winreg, root, subname)
-                    if ent is not None:
-                        found.append(ent)
+                return cls._iter_winreg_gpu_root(winreg, root, class_guid, active_drivers)
         except (ImportError, OSError, ValueError, TypeError) as exc:
             logger.debug("Windows registry GPU discovery failed: %s", exc)
-        return found
+            return []
 
     def _sample_windows_registry_gpus(
         self,

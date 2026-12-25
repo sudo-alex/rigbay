@@ -240,6 +240,30 @@ def _entry_size_bytes(
     return (blocks * 512 if blocks > 0 else st.st_size), False
 
 
+def _iter_scandir_entries(
+    it,
+    stack: list[str],
+    cancel: threading.Event,
+    root_dev: int | None,
+    seen_inodes: set[tuple[int, int]],
+    visited: int,
+    max_entries: int,
+) -> tuple[int, int, bool, bool]:
+    added = 0
+    for entry in it:
+        if visited >= max_entries:
+            return added, visited, True, False
+        visited += 1
+        if visited & 2047 == 0 and cancel.is_set():
+            return added, visited, False, True
+        sz, is_dir = _entry_size_bytes(entry, root_dev, seen_inodes)
+        if is_dir:
+            stack.append(entry.path)
+        else:
+            added += sz
+    return added, visited, False, False
+
+
 def _scan_dir_one(
     cur: str,
     stack: list[str],
@@ -250,23 +274,11 @@ def _scan_dir_one(
     max_entries: int,
 ) -> tuple[int, int, bool, bool]:
     """Scan one directory; return (bytes_added, new_visited, truncated, cancelled)."""
-    added = 0
     try:
         with os.scandir(cur) as it:
-            for entry in it:
-                if visited >= max_entries:
-                    return added, visited, True, False
-                visited += 1
-                if visited & 2047 == 0 and cancel.is_set():
-                    return added, visited, False, True
-                sz, is_dir = _entry_size_bytes(entry, root_dev, seen_inodes)
-                if is_dir:
-                    stack.append(entry.path)
-                else:
-                    added += sz
+            return _iter_scandir_entries(it, stack, cancel, root_dev, seen_inodes, visited, max_entries)
     except OSError:
-        pass
-    return added, visited, False, False
+        return 0, visited, False, False
 
 
 def _dir_size_fast(

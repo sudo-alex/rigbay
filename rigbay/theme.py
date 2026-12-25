@@ -528,8 +528,8 @@ def hex_rgba(hex_color: str, alpha: float) -> str:
     return f"rgba({r}, {g}, {b}, {a})"
 
 
-def _hsl_hex(h: float, s: float, l: float) -> str:
-    r, g, b = colorsys.hls_to_rgb(h % 1.0, max(0.0, min(1.0, l)), max(0.0, min(1.0, s)))
+def _hsl_hex(hue: float, sat: float, lightness: float) -> str:
+    r, g, b = colorsys.hls_to_rgb(hue % 1.0, max(0.0, min(1.0, lightness)), max(0.0, min(1.0, sat)))
     return _rgb_to_hex(r * 255, g * 255, b * 255)
 
 
@@ -716,24 +716,32 @@ else:
     )
 
 
+def _probe_installed_mono_font() -> str | None:
+    try:
+        from PyQt6.QtGui import QFontDatabase
+        from PyQt6.QtWidgets import QApplication
+    except (ImportError, AttributeError, RuntimeError) as exc:
+        logger.debug("pick_mono_font_family import fallback: %s", exc)
+        return None
+    if QApplication.instance() is None:
+        return None
+    installed = {f.lower(): f for f in QFontDatabase.families()}
+    for cand in _PREFERRED_MONO_FONTS:
+        hit = installed.get(cand.lower())
+        if hit:
+            return hit
+    return None
+
+
 def pick_mono_font_family() -> str:
     """Choose the sharpest installed monospace font across Debian, Ubuntu 24/26, Fedora & Arch."""
     global _MONO_FONT_CACHE
     if _MONO_FONT_CACHE is not None:
         return _MONO_FONT_CACHE
-    try:
-        from PyQt6.QtGui import QFontDatabase
-        from PyQt6.QtWidgets import QApplication
-
-        if QApplication.instance() is not None:
-            installed = {f.lower(): f for f in QFontDatabase.families()}
-            for cand in _PREFERRED_MONO_FONTS:
-                hit = installed.get(cand.lower())
-                if hit:
-                    _MONO_FONT_CACHE = hit
-                    return hit
-    except (ImportError, AttributeError, RuntimeError) as exc:
-        logger.debug("pick_mono_font_family fallback: %s", exc)
+    hit = _probe_installed_mono_font()
+    if hit:
+        _MONO_FONT_CACHE = hit
+        return hit
     if IS_WINDOWS:
         return "Consolas"
     if IS_MACOS:
