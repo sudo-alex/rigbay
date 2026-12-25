@@ -19,7 +19,7 @@ jobs:
         run: |
           sudo apt-get -o Acquire::Retries=3 update
           sudo apt-get -o Acquire::Retries=3 install -y --fix-missing --no-install-recommends \
-            libegl1 libgl1 libxkbcommon0 libdbus-1-3 libfontconfig1 fonts-dejavu-core
+            libegl1 libgl1 libxkbcommon0 libdbus-1-3 libfontconfig1 fonts-dejavu-core shellcheck
 
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
@@ -28,13 +28,19 @@ jobs:
       - name: Install build & check tools
         run: |
           python -m pip install --upgrade pip
-          python -m pip install build twine
+          python -m pip install build twine flake8 ruff mypy
           python -m pip install -e .
 
-      - name: Verify test suite before releasing
+      - name: Verify release tag matches rigbay.__version__
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          python -c "import os, rigbay; tag = os.environ['GITHUB_REF_NAME']; exp = f'v{rigbay.__version__}'; assert tag == exp, f'Tag {tag} != {exp}'"
+
+      - name: Verify quality gate and test suite before releasing
         env:
           QT_QPA_PLATFORM: offscreen
         run: |
+          python scripts/check_quality.py --skip-tests
           python -m unittest discover -s tests -v
           rigbay-verify --offline --out /tmp/rigbay-verify-offline
 

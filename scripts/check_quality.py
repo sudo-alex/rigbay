@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import zipfile
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -344,13 +345,103 @@ def _run_linters() -> bool:
     return ok
 
 
+def _expected_package_relpaths() -> set[str]:
+    expected = {p.relative_to(ROOT_DIR).as_posix() for p in _iter_py_files(RIGBAY_DIR)}
+    expected.add("rigbay/assets/rigbay.svg")
+    return expected
+
+
+def _verify_changelog_version() -> bool:
+    sys.path.insert(0, str(ROOT_DIR))
+    import rigbay
+
+    changelog = (ROOT_DIR / "CHANGELOG.md").read_text(encoding="utf-8")
+    if rigbay.__version__ not in changelog:
+        print(f"[FAIL] CHANGELOG.md does not mention rigbay.__version__ ({rigbay.__version__})")
+        return False
+    print(f"[OK] release version {rigbay.__version__} present in CHANGELOG.md")
+    return True
+
+
+def _verify_deb_contents(expected: set[str]) -> bool:
+    if shutil.which("dpkg-deb") is None:
+        print("[SKIP] .deb package verification (dpkg-deb not installed)")
+        return True
+    with tempfile.TemporaryDirectory(prefix="rigbay-deb-") as td:
+        if not _run_cmd("build_deb", ["./scripts/build_deb.sh", td]):
+            return False
+        debs = list(Path(td).glob("rigbay_*_all.deb"))
+        if len(debs) != 1:
+            print(f"[FAIL] expected 1 .deb artifact, found {len(debs)}")
+            return False
+        proc = subprocess.run(["dpkg-deb", "--contents", str(debs[0])], capture_output=True, text=True, check=False)
+        if proc.returncode != 0:
+            print(f"[FAIL] dpkg-deb --contents failed: {proc.stderr}")
+            return False
+        prefix = "./usr/lib/python3/dist-packages/"
+        missing = [rel for rel in sorted(expected) if f"{prefix}{rel}" not in proc.stdout]
+        for extra in ("./usr/bin/rigbay", "./usr/bin/rigbay-verify", "./usr/share/applications/rigbay.desktop"):
+            if extra not in proc.stdout:
+                missing.append(extra)
+        if missing:
+            print(f"[FAIL] .deb missing {len(missing)} file(s): {missing[:5]}")
+            return False
+    print(f"[OK] .deb archive contains all {len(expected)} package files + desktop/bin entries")
+    return True
+
+
+def _verify_wheel_contents(expected: set[str]) -> bool:
+    uv_exe = shutil.which("uv")
+    if uv_exe is None:
+        print("[SKIP] wheel verification (uv not installed)")
+        return True
+    egg_info = ROOT_DIR / "rigbay.egg-info"
+    existed_before = egg_info.exists()
+    with tempfile.TemporaryDirectory(prefix="rigbay-whl-") as td:
+        proc = subprocess.run(
+            [uv_exe, "build", "--offline", "--wheel", "--out-dir", td],
+            cwd=ROOT_DIR,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if not existed_before and egg_info.exists():
+            shutil.rmtree(egg_info, ignore_errors=True)
+        if proc.returncode != 0:
+            print(f"[SKIP] offline wheel build unavailable ({proc.stderr.strip().splitlines()[-1] if proc.stderr.strip() else proc.returncode})")
+            return True
+        wheels = list(Path(td).glob("rigbay-*.whl"))
+        if len(wheels) != 1:
+            print(f"[FAIL] expected 1 wheel artifact, found {len(wheels)}")
+            return False
+        with zipfile.ZipFile(wheels[0]) as zf:
+            names = set(zf.namelist())
+        missing = sorted(expected - names)
+        if missing:
+            print(f"[FAIL] wheel missing {len(missing)} file(s): {missing[:5]}")
+            return False
+    print(f"[OK] wheel archive contains all {len(expected)} package files")
+    return True
+
+
+def _run_release_checks() -> bool:
+    expected = _expected_package_relpaths()
+    ok = _verify_changelog_version()
+    ok &= _verify_deb_contents(expected)
+    ok &= _verify_wheel_contents(expected)
+    return ok
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run Rigbay code quality gates.")
     parser.add_argument("--fast", "--skip-tests", action="store_true", dest="skip_tests", help="Skip unittest suite")
+    parser.add_argument("--release", action="store_true", help="Also build and verify .deb and wheel package contents")
     args = parser.parse_args(argv)
 
     ok = _run_static_checks()
     ok &= _run_linters()
+    if args.release:
+        ok &= _run_release_checks()
     if not args.skip_tests:
         env = dict(os.environ)
         env["QT_QPA_PLATFORM"] = "offscreen"

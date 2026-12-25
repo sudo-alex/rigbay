@@ -67,6 +67,9 @@ python3 scripts/check_quality.py
 
 # Fast static-only check (skips unittest)
 python3 scripts/check_quality.py --skip-tests
+
+# Full gate + release packaging check (verifies CHANGELOG, .deb, and wheel contents)
+python3 scripts/check_quality.py --release
 ```
 
 Supporting linter configurations live in `.flake8` and `pyproject.toml` (`[tool.ruff]` and `[tool.mypy]`).
