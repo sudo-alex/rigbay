@@ -5,8 +5,6 @@ from __future__ import annotations
 import logging
 import os
 import time
-from collections.abc import Callable
-from typing import Any
 
 from PyQt6.QtCore import QPoint, QPointF, QRect, QRectF, Qt, QTimer
 from PyQt6.QtGui import QImage, QKeySequence, QPainter, QPixmap, QScreen, QShortcut
@@ -87,6 +85,7 @@ from .modules import (
     ThermalsModuleBody,
     TopProcessesDccModuleBody,
 )
+from .palette_commands import build_palette_commands, execute_palette_command
 from .shell_painter import (
     _CrtBootOverlay,
     build_static_shell_pixmap,
@@ -105,6 +104,28 @@ from .widgets import (
     TerminalSection,
     mono_font,
     schedule_once,
+)
+from .window_profiles import (
+    apply_profile_opacity,
+    apply_profile_spec,
+    build_auto_baseline,
+    build_custom_profile_dict,
+    handle_auto_profile,
+)
+from .window_telemetry import (
+    apply_telemetry_sample,
+    evaluate_cautions,
+    format_tray_tooltip,
+    format_uptime,
+    pick_llm_gpu_index,
+)
+from .window_transparency import (
+    format_transparency_diag,
+    is_solid_mode,
+    shell_alpha,
+    sync_windows_transparency,
+    sync_x11_transparency,
+    transparency_advice,
 )
 
 __all__ = [
@@ -129,15 +150,7 @@ __all__ = [
 ]
 
 _LOG = logging.getLogger(__name__)
-
-
-def _format_uptime(seconds: float) -> str:
-    mins = int(seconds // 60)
-    days, rem = divmod(mins, 1440)
-    hours, mins = divmod(rem, 60)
-    if days > 0:
-        return f"UP {days}d{hours:02d}h"
-    return f"UP {hours}h{mins:02d}m"
+_format_uptime = format_uptime
 
 
 def _flags_for_mode(mode: str, ghost: bool = False) -> Qt.WindowType:
@@ -157,32 +170,6 @@ def _safe_win_id(widget: QWidget) -> int:
     except (RuntimeError, ValueError, TypeError) as exc:
         _LOG.debug("winId lookup failed: %s", exc)
         return 0
-
-
-_PALETTE_SIMPLE_ACTS: dict[str, Callable[[RigbayWindow], Any]] = {
-    "act:bar": lambda w: w.toggle_dock_mode(),
-    "act:peaks": lambda w: w.toggle_peaks(),
-    "act:copy_peaks": lambda w: w.copy_peak_report(),
-    "act:reset_peaks": lambda w: w.reset_peaks(),
-    "act:reclaim": lambda w: w._jump_to_reclaim(),
-    "act:procs_ram": lambda w: w._jump_to_processes("ram"),
-    "act:procs_vram": lambda w: w._jump_to_processes("vram"),
-    "act:procs_cpu": lambda w: w._jump_to_processes("cpu"),
-    "act:cpu_htop": lambda w: w._select_cpu_view("htop"),
-    "act:cpu_heat": lambda w: w._select_cpu_view("heat"),
-    "act:cpu_eq": lambda w: w._select_cpu_view("eq"),
-    "act:auto_profile": lambda w: w.toggle_auto_profile(),
-    "act:aura": lambda w: w.toggle_reactive_aura(),
-    "act:tray": lambda w: w.toggle_tray(),
-    "act:trans_off": lambda w: w.set_opacity_mode("off"),
-    "act:trans_glass": lambda w: w._activate_glass_from_palette(),
-    "act:bg_choose": lambda w: w.choose_background_image(),
-    "act:bg_clear": lambda w: w.set_background_image(""),
-    "act:bg_blur": lambda w: w.toggle_background_blur(),
-    "act:llm_key": lambda w: w.set_llm_api_key_prompt(),
-    "act:win_lhm": lambda w: w.show_windows_lhm_setup(),
-    "act:help": lambda w: w.toggle_help_overlay(),
-}
 
 
 class RigbayWindow(QWidget):
@@ -985,60 +972,7 @@ class RigbayWindow(QWidget):
     # ---------------- Fuzzy Command Palette (/ or Ctrl+K) & Help (?) ----------------
 
     def _refresh_command_palette(self) -> None:
-        cmds: list[tuple[str, str, str]] = []
-        for did in DESIGN_ORDER:
-            d = get_design(did)
-            cmds.append((f"design:{did}", f"UI Design → {d.name}", f"design ui theme {did} {d.subtitle}"))
-        for pname, pspec in self.all_profiles().items():
-            cmds.append((f"profile:{pname}", f"Profile → {pname}", f"profile preset {pspec.get('description', '')}"))
-        for pid in PALETTE_ORDER:
-            p = get_theme(pid, self._cfg.accent_override, self._cfg.design)
-            cmds.append((f"palette:{pid}", f"Palette → {p.name}", f"color palette {pid}"))
-        for vname in self._all_views().keys():
-            cmds.append((f"view:{vname}", f"View → {vname}", f"view layout {vname}"))
-        cmds.extend(
-            [
-                ("act:bar", "Toggle Slim 42px Edge Dock Bar (B)", "bar dock ticker slim horizontal"),
-                ("act:peaks", "Toggle Session Benchmark Peak-Hold Strip (P)", "peaks benchmark highs lows"),
-                ("act:copy_peaks", "Copy Session Peak Markdown Report", "copy report markdown benchmark"),
-                ("act:reset_peaks", "Reset Session Peaks", "reset clear peaks"),
-                ("act:reclaim", "Open Reclaimable Space & DCC Cache Advisor", "reclaim clean nuke houdini cache kernels"),
-                ("act:procs_ram", "Open Top Processes & DCC (Sort: RAM)", "processes top dcc nuke houdini unreal ram"),
-                ("act:procs_vram", "Open Top Processes & DCC (Sort: VRAM)", "processes vram gpu"),
-                ("act:procs_cpu", "Open Top Processes & DCC (Sort: CPU)", "processes cpu shaders"),
-                ("act:cpu_htop", "CPU Cores → htop Multi-Column Bars", "cpu core htop bars usr sys iowait"),
-                ("act:cpu_heat", "CPU Cores → High-Core Heatmap Grid (up to 256T+)", "cpu core heatmap threadripper epyc high core"),
-                ("act:cpu_eq", "CPU Cores → Compact Spectrum Equalizer", "cpu core eq equalizer"),
-                ("act:snap_tr", "Snap Window → Top-Right", "snap position corner tr top right"),
-                ("act:snap_tl", "Snap Window → Top-Left", "snap position corner tl top left"),
-                ("act:snap_br", "Snap Window → Bottom-Right", "snap position corner br bottom right"),
-                ("act:snap_bl", "Snap Window → Bottom-Left", "snap position corner bl bottom left"),
-                ("act:auto_profile", "Toggle Workload Auto-Profile Switching", "auto profile game dcc llm"),
-                ("act:aura", "Toggle Reactive Telemetry Aura", "aura glow beam thermal"),
-                ("act:tray", "Toggle System Tray Icon", "tray icon systray minimize"),
-                ("act:trans_off", "Transparency → Off (100% Solid Opaque)", "transparency off solid opaque disable"),
-                ("act:trans_glass", "Transparency → Glass (Per-Pixel Translucent)", "transparency glass translucent on enable"),
-                ("act:bg_choose", "Background Image → Choose Image File…", "background wallpaper image terminator backdrop"),
-                ("act:bg_clear", "Background Image → Clear Custom Image", "background clear remove image"),
-                ("act:bg_blur", "Background Image → Toggle Soft Readability Blur", "background blur readability noise"),
-                ("bg_preset:none", "Backdrop Texture → None (Clean Glass)", "background texture none clean"),
-                ("bg_preset:blueprint", "Backdrop Texture → Subtle Blueprint Grid", "background texture blueprint grid"),
-                ("bg_preset:hexmesh", "Backdrop Texture → Subtle NERV Hex Mesh", "background texture hex mesh"),
-                ("bg_preset:starfield", "Backdrop Texture → Subtle Starfield Dust", "background texture starfield space"),
-                ("bg_preset:topo", "Backdrop Texture → Subtle Topo Contours", "background texture topo contours"),
-                ("act:llm_key", "Set Local LLM API Key…", "llm api key llama-swap vllm"),
-                ("act:help", "Show Keybindings & DCC/LLM Help (?)", "help shortcuts keys"),
-            ]
-        )
-        if IS_WINDOWS:
-            cmds.append(
-                (
-                    "act:win_lhm",
-                    "Windows Temps & Fans Setup (LibreHardwareMonitor)…",
-                    "windows temp fan librehardwaremonitor lhm sensor setup download",
-                )
-            )
-        self._cmd_palette.set_commands(cmds)
+        self._cmd_palette.set_commands(build_palette_commands(self, is_windows=bool(IS_WINDOWS)))
 
     def open_command_palette(self) -> None:
         self._help_overlay.setVisible(False)
@@ -1055,24 +989,7 @@ class RigbayWindow(QWidget):
             self.set_opacity(0.78)
 
     def _execute_palette_command(self, cid: str, _query: str = "") -> None:
-        handler = _PALETTE_SIMPLE_ACTS.get(cid)
-        if handler is not None:
-            handler(self)
-            return
-        if cid.startswith("act:snap_"):
-            self.snap_to_corner(cid.rsplit("_", 1)[1])
-            return
-        prefix_handlers: dict[str, Callable[[str], Any]] = {
-            "design:": lambda arg: self.set_design(arg),
-            "palette:": lambda arg: self.set_palette(arg),
-            "profile:": lambda arg: self.apply_profile(arg),
-            "view:": lambda arg: self.apply_view(arg),
-            "opacity:": lambda arg: self.set_opacity(int(arg) / 100.0),
-            "bg_preset:": lambda arg: self.set_background_preset(arg),
-        }
-        prefix, sep, arg = cid.partition(":")
-        if sep and f"{prefix}:" in prefix_handlers:
-            prefix_handlers[f"{prefix}:"](arg)
+        execute_palette_command(self, cid, _query)
 
     def _select_cpu_view(self, mode: str) -> None:
         self.set_cpu_view(mode)
@@ -1159,41 +1076,7 @@ class RigbayWindow(QWidget):
         return combined
 
     def _apply_profile_opacity(self, spec: dict) -> None:
-        if "opacity_mode" in spec:
-            om = str(spec["opacity_mode"] or "").strip().lower()
-            om = "glass" if om in ("auto", "both", "pseudo") else ("off" if om in ("solid", "none") else om)
-            if om in ("glass", "window", "off"):
-                self._cfg.opacity_mode = om
-                if om == "off":
-                    self._cfg.opacity = 1.0
-        if "opacity" not in spec or self._cfg.opacity_mode == "off":
-            return
-        raw_op = spec["opacity"]
-        if isinstance(raw_op, bool):
-            return
-        try:
-            val_op = float(raw_op)
-        except (ValueError, TypeError, OverflowError):
-            return
-        if val_op == val_op and abs(val_op) != float("inf"):
-            self._cfg.opacity = max(0.25, min(1.0, val_op))
-
-    def _apply_profile_view_state(
-        self, spec: dict, use_anim: bool, expanded_override: dict[str, bool] | None
-    ) -> None:
-        if expanded_override is None:
-            if "view" in spec:
-                self._apply_view_state(str(spec["view"]), animate=use_anim)
-            return
-        self._cfg.active_view = str(spec.get("view", self._cfg.active_view))
-        self._cfg.expanded = dict(expanded_override)
-        for mid, sec in self._sections.items():
-            if mid in expanded_override:
-                sec.set_expanded(bool(expanded_override[mid]), animate=use_anim, emit_signal=False)
-        for vname, btn in self._view_btns.items():
-            btn.setChecked(vname == self._cfg.active_view)
-        if not use_anim and self._cfg.auto_fit:
-            self.fit_height_to_content()
+        apply_profile_opacity(self._cfg, spec)
 
     def _apply_profile_spec(
         self,
@@ -1203,38 +1086,7 @@ class RigbayWindow(QWidget):
         persist: bool = True,
         expanded_override: dict[str, bool] | None = None,
     ) -> None:
-        self._cfg.active_profile = pname
-        if "design" in spec:
-            self._cfg.design = str(spec["design"])
-            self._design = get_design(self._cfg.design)
-        if "palette" in spec:
-            self._cfg.palette = str(spec["palette"])
-        self._palette = get_theme(self._cfg.palette, self._cfg.accent_override, self._cfg.design)
-        self._apply_profile_opacity(spec)
-        if "window_mode" in spec and spec["window_mode"] in ("top", "float", "desktop"):
-            self._cfg.window_mode = str(spec["window_mode"])
-
-        prev_dock = self._cfg.dock_mode
-        if "dock_mode" in spec:
-            self._cfg.dock_mode = bool(spec["dock_mode"])
-
-        self._sync_mode_buttons()
-        self._apply_design_and_theme()
-        use_anim = False if animate is None else animate
-        self._apply_profile_view_state(spec, use_anim, expanded_override)
-
-        if self._cfg.dock_mode != prev_dock:
-            self._apply_window_flags(apply_transparency=False)
-            if self._cfg.dock_mode:
-                self._enter_dock_mode_ui()
-            else:
-                self._exit_dock_mode_ui()
-            self._apply_transparency()
-        else:
-            self._apply_window_flags(apply_transparency=True)
-        if persist:
-            self._cfg.save()
-        self._rebuild_tray_menu()
+        apply_profile_spec(self, pname, spec, animate=animate, persist=persist, expanded_override=expanded_override)
 
     def apply_profile(self, name: str, animate: bool | None = None, persist: bool = True) -> bool:
         """Apply a composite profile (UI Design + Palette + View + Opacity + Mode + Dock)."""
@@ -1258,16 +1110,7 @@ class RigbayWindow(QWidget):
         clean = name.strip().upper()[:18]
         if not clean:
             return
-        self._cfg.profiles[clean] = {
-            "description": f"{self._design.name} · {self._cfg.active_view} · {int(round(self._cfg.opacity * 100))}%",
-            "design": self._cfg.design,
-            "palette": self._cfg.palette,
-            "view": self._cfg.active_view,
-            "opacity": self._cfg.opacity,
-            "opacity_mode": self._cfg.opacity_mode,
-            "window_mode": self._cfg.window_mode,
-            "dock_mode": self._cfg.dock_mode,
-        }
+        self._cfg.profiles[clean] = build_custom_profile_dict(self)
         self._cfg.active_profile = clean
         self._cfg.save()
         self._rebuild_tray_menu()
@@ -1293,39 +1136,19 @@ class RigbayWindow(QWidget):
     # ---------------- Clean Transparency Engine (Off / Glass / Window) ----------------
 
     def _is_solid_mode(self) -> bool:
-        return self._cfg.opacity_mode == "off" or self._cfg.opacity >= 0.99
+        return is_solid_mode(self._cfg)
 
     def _shell_alpha(self) -> float:
-        if self._is_solid_mode():
-            return 1.0
-        if self._cfg.opacity_mode == "window":
-            return 0.96
-        return max(0.22, min(0.95, 0.08 + self._cfg.opacity * 0.87))
+        return shell_alpha(self._cfg)
 
     def _sync_x11_transparency(self, win_op: float, want_blur: bool) -> None:
-        wid = _safe_win_id(self)
-        if not wid:
-            return
-        op_key = (wid, round(win_op, 3))
-        if op_key != self._x11_applied_op:
-            set_x11_window_opacity(wid, win_op)
-            self._x11_applied_op = op_key
-        blur_key = (wid, want_blur, self.width() if want_blur else 0, self.height() if want_blur else 0)
-        if blur_key != self._x11_applied_blur:
-            if want_blur:
-                set_kwin_blur(wid, True, self.width(), self.height())
-            else:
-                set_kwin_blur(wid, False)
-            self._x11_applied_blur = blur_key
+        sync_x11_transparency(
+            self, _safe_win_id(self), win_op, want_blur,
+            set_opacity_fn=set_x11_window_opacity, set_blur_fn=set_kwin_blur,
+        )
 
     def _sync_windows_transparency(self, want_blur: bool) -> None:
-        wid = _safe_win_id(self)
-        if not wid:
-            return
-        dwm_key = (wid, want_blur)
-        if dwm_key != self._dwm_applied_blur:
-            set_windows_dwm_blur(wid, want_blur)
-            self._dwm_applied_blur = dwm_key
+        sync_windows_transparency(self, _safe_win_id(self), want_blur, set_blur_fn=set_windows_dwm_blur)
 
     def _apply_transparency(self) -> None:
         op = self._cfg.opacity
@@ -1367,43 +1190,9 @@ class RigbayWindow(QWidget):
         QMessageBox.information(self, "Display & Transparency Diagnostics", msg)
 
     def _format_transparency_diag(self, plat: str) -> str:
-        pct = int(round(self._cfg.opacity * 100))
-        mode = self._cfg.opacity_mode.upper()
-        if IS_WINDOWS:
-            blur_s = "ON" if self._cfg.kwin_blur else "OFF"
-            return (
-                f"Session: Native Windows DWM ({plat})\n"
-                f"Compositor: ALWAYS ACTIVE (32-bit ARGB native glass)\n"
-                f"Mode: {mode} · Opacity: {pct}%\n"
-                f"DWM Acrylic Blur: {blur_s}\nwindowOpacity(): {self.windowOpacity():.2f}"
-            )
-        if IS_MACOS:
-            return (
-                f"Session: Native macOS Quartz / Cocoa ({plat})\n"
-                f"Compositor: ALWAYS ACTIVE (32-bit ARGB native glass)\n"
-                f"Mode: {mode} · Opacity: {pct}%\nwindowOpacity(): {self.windowOpacity():.2f}"
-            )
-        if is_wayland_platform():
-            return (
-                f"Session: Native Wayland ({plat} · WAYLAND_DISPLAY={os.environ.get('WAYLAND_DISPLAY', '')})\n"
-                f"Compositor: ALWAYS ACTIVE (32-bit ARGB native glass)\n"
-                f"Mode: {mode} · Opacity: {pct}%\n\n"
-                "KDE Plasma Wayland Tip:\nWayland restricts apps from forcing global position or Always-on-Top.\n"
-                "To pin Rigbay permanently, add a 1-time KWin Window Rule:\n"
-                "System Settings → Window Management → Window Rules → Add New:\n"
-                "  Window Title (Exact): Rigbay\n"
-                "  Add Properties: Keep Above Others (Force: Yes), Position (Remember)"
-            )
-        d = self._x11_diag
-        if d is None or not d.is_x11:
-            return f"Platform: {plat}\nMode: {mode} · Opacity: {pct}%\nwindowOpacity(): {self.windowOpacity():.2f}"
-        cm_s = "ACTIVE" if d.compositor_active else "OFF / SUSPENDED"
-        depth_s = "32-bit ARGB OK" if d.window_depth == 32 else "Opaque"
-        return (
-            f"DISPLAY: {d.display} (Qt platform: {plat})\n"
-            f"X11 Compositor (_NET_WM_CM_S0): {cm_s}\n"
-            f"Window Depth: {d.window_depth}-bit ({depth_s})\n"
-            f"Active Mode: {mode} · Opacity: {pct}%\n\n{d.note}"
+        return format_transparency_diag(
+            self._cfg, plat, self._x11_diag, self.windowOpacity(),
+            is_windows=bool(IS_WINDOWS), is_macos=bool(IS_MACOS), is_wayland=bool(is_wayland_platform()),
         )
 
     def adjust_opacity(self, delta: float) -> None:
@@ -1714,23 +1503,7 @@ class RigbayWindow(QWidget):
         llm_snap: LlmMetrics | None = None,
         caution_alerts: list[str] | None = None,
     ) -> str:
-        parts: list[str] = []
-        for g in gpus[:2]:
-            g_t = f"{g.temp_c:.0f}°C " if g.temp_c is not None else ""
-            parts.append(f"G{g.index} {g_t}{g.util_gpu_pct:.0f}%")
-        cpu = sys_snap.cpu
-        cpu_t = f"{cpu.temp_c:.0f}°C " if cpu.temp_c is not None else ""
-        parts.append(f"CPU {cpu_t}{cpu.util_total_pct:.0f}%")
-        mem = sys_snap.memory
-        parts.append(f"RAM {mem.used_app_gib:.0f}/{mem.total_gib:.0f}G")
-        if llm_snap is not None and llm_snap.active and llm_snap.tok_per_s >= 0.5:
-            parts.append(f"{llm_snap.tok_per_s:.1f} tok/s")
-        prefix = "⚠ Rigbay" if caution_alerts else "Rigbay"
-        tip = f"{prefix} · " + " · ".join(parts)
-        if caution_alerts:
-            tip += "\n" + " · ".join(caution_alerts[:2])
-        tip += "\nLeft-click: Show/Hide · Middle-click: Edge Bar"
-        return tip
+        return format_tray_tooltip(gpus, sys_snap, llm_snap, caution_alerts)
 
     def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
         if reason == QSystemTrayIcon.ActivationReason.Trigger:
@@ -1938,26 +1711,10 @@ class RigbayWindow(QWidget):
 
     def _transparency_advice(self) -> tuple[str, str, str]:
         """Return (recommended_mode, human_status_banner, compact_footer_tag)."""
-        native_composited = IS_WINDOWS or IS_MACOS or is_wayland_platform()
-        if self._is_solid_mode():
-            rec = "glass" if (native_composited or (self._x11_diag and self._x11_diag.compositor_active)) else "off"
-            return rec, "Status: 100% Solid Opaque (Transparency Off)", " · SOLID"
-        if IS_WINDOWS:
-            return "glass", "Status: Windows DWM Native Glass Active (Optimal)", " · DWM"
-        if IS_MACOS:
-            return "glass", "Status: macOS Quartz Native Glass Active (Optimal)", " · QUARTZ"
-        if is_wayland_platform():
-            return "glass", "Status: Wayland Native Glass Active (Optimal)", " · WAYLAND"
-        if self._x11_diag is not None and self._x11_diag.is_x11:
-            if not self._x11_diag.compositor_active:
-                return (
-                    "off",
-                    "⚠ X11 Compositor OFF — choose Mode: Off (Solid), or enable KDE Compositor / Wayland for Glass",
-                    " · NO COMPOSITOR",
-                )
-            if self._x11_diag.window_depth == 32:
-                return "glass", "Status: X11 32-bit Compositor Active (Optimal)", " · ARGB32"
-        return "glass", "Status: Translucent Glass Mode", ""
+        return transparency_advice(
+            self._cfg, self._x11_diag,
+            is_windows=bool(IS_WINDOWS), is_macos=bool(IS_MACOS), is_wayland=bool(is_wayland_platform()),
+        )
 
     # ---------------- Custom Background Image & Subtle Backdrops ----------------
 
@@ -2071,75 +1828,13 @@ class RigbayWindow(QWidget):
         self._apply_telemetry(gpus, sys_snap, sto_snap, net_snap, llm_snap, proc_snap, animate=self._cfg.animations)
 
     def _build_auto_baseline(self) -> dict:
-        return {
-            "active_profile": self._cfg.active_profile,
-            "design": self._cfg.design,
-            "palette": self._cfg.palette,
-            "view": self._cfg.active_view,
-            "expanded": {mid: sec.is_expanded for mid, sec in self._sections.items()},
-            "opacity": self._cfg.opacity,
-            "opacity_mode": self._cfg.opacity_mode,
-            "window_mode": self._cfg.window_mode,
-            "dock_mode": self._cfg.dock_mode,
-        }
+        return build_auto_baseline(self)
 
     def _handle_auto_profile(self, workload: str) -> None:
-        if not self._cfg.auto_profile or self._auto_profile_paused:
-            return
-        if workload == self._auto_active_workload:
-            self._auto_pending_workload, self._auto_pending_ticks = workload, 0
-            return
-        if workload != self._auto_pending_workload:
-            self._auto_pending_workload, self._auto_pending_ticks = workload, 1
-            return
-        self._auto_pending_ticks += 1
-        if self._auto_pending_ticks < (6 if workload == "IDLE" else 2):
-            return
-
-        self._auto_active_workload = workload
-        self._auto_pending_ticks = 0
-        if workload == "IDLE":
-            if self._auto_saved_baseline is None:
-                return
-            base = self._auto_saved_baseline
-            self._auto_saved_baseline = None
-            self._apply_profile_spec(
-                str(base.get("active_profile", "")), base, animate=False, persist=False, expanded_override=base.get("expanded")
-            )
-            return
-        prof = {
-            "GAME": self._cfg.auto_profile_game,
-            "DCC": self._cfg.auto_profile_dcc,
-            "LLM": self._cfg.auto_profile_llm,
-        }.get(workload, "")
-        if not prof:
-            return
-        cand_baseline = self._auto_saved_baseline or self._build_auto_baseline()
-        if self.apply_profile(prof, animate=False, persist=False):
-            self._auto_saved_baseline = cand_baseline
+        handle_auto_profile(self, workload)
 
     def _pick_llm_gpu_index(self, gpus, llm_snap: LlmMetrics | None) -> int:
-        if not gpus or llm_snap is None or not llm_snap.active:
-            return -1
-        for g in gpus:
-            if any(p.tag == "LLM" for p in g.processes):
-                return g.index
-        return max(gpus, key=lambda x: x.vram_used_mib).index
-
-    def _evaluate_gpu_cautions(
-        self, gpus, thr: AlertThresholds, alerts: list[str], keys: list[str]
-    ) -> str:
-        target = ""
-        for g in gpus:
-            if g.temp_c is not None and g.temp_c >= thr.gpu_temp_c:
-                alerts.append(f"GPU{g.index} {g.temp_c:.0f}°C")
-                keys.append(f"gpu_temp:{g.index}")
-                target = target or f"gpu:{g.index}"
-            if g.vram_pct >= thr.vram_pct:
-                alerts.append(f"GPU{g.index} VRAM {g.vram_pct:.0f}%")
-                keys.append(f"gpu_vram:{g.index}")
-                target = target or f"gpu:{g.index}"
-        return target
+        return pick_llm_gpu_index(gpus, llm_snap)
 
     def _evaluate_cautions(
         self, gpus, sys_snap, sto_snap, proc_snap: ProcessDccSnapshot | None = None
@@ -2147,29 +1842,7 @@ class RigbayWindow(QWidget):
         if self._caution_override is not None:
             ov_alerts, ov_target = self._caution_override
             return ov_alerts, ov_target, [f"override:{i}" for i in range(len(ov_alerts))]
-        thr = self._cfg.thresholds()
-        alerts: list[str] = []
-        keys: list[str] = []
-        target = self._evaluate_gpu_cautions(gpus, thr, alerts, keys)
-        if sys_snap.cpu.temp_c is not None and sys_snap.cpu.temp_c >= thr.cpu_temp_c:
-            alerts.append(f"CPU {sys_snap.cpu.temp_c:.0f}°C")
-            keys.append("cpu_temp")
-            target = target or "cpu"
-        eff_ram = min(
-            thr.ram_avail_gib,
-            max(1.0, sys_snap.memory.total_gib * 0.15) if sys_snap.memory.total_gib > 0 else thr.ram_avail_gib,
-        )
-        if sys_snap.memory.available_gib < eff_ram:
-            dcc_tag = f"{proc_snap.active_dccs[0].app.upper()} OOM: " if (proc_snap and proc_snap.active_dccs) else ""
-            alerts.append(f"{dcc_tag}RAM {sys_snap.memory.available_gib:.1f}G AVAIL")
-            keys.append("ram_low")
-            target = target or "memory"
-        for d in sto_snap.disks:
-            if d.temp_c is not None and d.temp_c >= thr.nvme_temp_c:
-                alerts.append(f"{d.device.upper()} {d.temp_c:.0f}°C")
-                keys.append(f"nvme_temp:{d.device}")
-                target = target or "storage"
-        return alerts, target, keys
+        return evaluate_cautions(gpus, sys_snap, sto_snap, self._cfg.thresholds(), proc_snap)
 
     def _update_reactive_aura(self, gpus, sys_snap, llm_snap: LlmMetrics | None) -> None:
         self._live_tok_s = llm_snap.tok_per_s if (llm_snap is not None and llm_snap.active) else 0.0
@@ -2182,54 +1855,6 @@ class RigbayWindow(QWidget):
         if self._cfg.reactive_aura and abs(self._thermal_aura - prev_aura) > 0.01:
             self.update(0, 0, self.width(), 58)
 
-    def _set_sec_summary(self, sec_id: str, summary_alert: tuple[str, str | None]) -> None:
-        sec = self._sections.get(sec_id)
-        if sec is not None:
-            sec.set_summary(*summary_alert)
-
-    def _update_core_bodies(self, sys_snap, animate: bool) -> None:
-        if self._cpu_body is not None:
-            self._set_sec_summary("cpu", self._cpu_body.update_cpu(sys_snap, animate=animate))
-        if self._thermals_body is not None:
-            self._set_sec_summary("thermals", self._thermals_body.update_thermals(sys_snap))
-        if self._memory_body is not None:
-            self._set_sec_summary("memory", self._memory_body.update_memory(sys_snap, animate=animate))
-        if self._battery_body is not None:
-            self._set_sec_summary("battery", self._battery_body.update_battery(animate=animate))
-
-    def _update_io_proc_bodies(
-        self,
-        sto_snap,
-        net_snap: NetworkSnapshot | None,
-        proc_snap: ProcessDccSnapshot | None,
-        animate: bool,
-    ) -> None:
-        if self._storage_body is not None:
-            self._set_sec_summary("storage", self._storage_body.update_storage(sto_snap, animate=animate))
-        if self._network_body is not None and net_snap is not None:
-            self._set_sec_summary("network", self._network_body.update_network(net_snap, animate=animate))
-        if self._processes_body is not None and proc_snap is not None:
-            self._set_sec_summary("processes", self._processes_body.update_processes(proc_snap, animate=animate))
-
-    def _update_module_bodies(
-        self,
-        gpus,
-        sys_snap,
-        sto_snap,
-        net_snap: NetworkSnapshot | None,
-        llm_snap: LlmMetrics | None,
-        proc_snap: ProcessDccSnapshot | None,
-        llm_gpu_idx: int,
-        animate: bool,
-    ) -> None:
-        for g in gpus:
-            body = self._gpu_bodies.get(g.index)
-            if body is not None:
-                g_llm = llm_snap if g.index == llm_gpu_idx else None
-                self._set_sec_summary(f"gpu:{g.index}", body.update_gpu(g, llm=g_llm, animate=animate))
-        self._update_core_bodies(sys_snap, animate)
-        self._update_io_proc_bodies(sto_snap, net_snap, proc_snap, animate)
-
     def _apply_telemetry(
         self,
         gpus,
@@ -2240,34 +1865,7 @@ class RigbayWindow(QWidget):
         proc_snap: ProcessDccSnapshot | None = None,
         animate: bool = True,
     ) -> None:
-        llm_gpu_idx = self._pick_llm_gpu_index(gpus, llm_snap)
-        update_main = (not self._was_ever_shown) or self.isVisible()
-        if update_main:
-            self._host_meta.setText(
-                f"HOST: {sys_snap.hostname.upper()} · AUTO[{self._profile.summary_tag}] · {_format_uptime(sys_snap.uptime_s)}"
-            )
-            self._update_reactive_aura(gpus, sys_snap, llm_snap)
-            tot_pwr = sum(g.power_w or 0.0 for g in gpus)
-            tot_lim = sum(g.power_limit_w or 0.0 for g in gpus)
-            tot_vram_u = sum(g.vram_used_mib for g in gpus) / 1024.0
-            tot_vram_t = sum(g.vram_total_mib for g in gpus) / 1024.0
-            self._hero.update_summary(
-                tot_pwr, tot_lim, tot_vram_u, tot_vram_t,
-                sys_snap.cpu.util_total_pct, sys_snap.cpu.temp_c, animate=animate,
-                ram_used_gib=sys_snap.memory.used_app_gib, ram_tot_gib=sys_snap.memory.total_gib,
-            )
-            self._update_module_bodies(gpus, sys_snap, sto_snap, net_snap, llm_snap, proc_snap, llm_gpu_idx, animate)
-            self._peak_strip.set_summary(self._peak_tracker.summary_line())
-
-        caution_alerts, caution_target, caution_keys = self._evaluate_cautions(gpus, sys_snap, sto_snap, proc_snap)
-        if update_main and self._caution.set_alerts(caution_alerts, caution_target, alert_keys=caution_keys) and self._cfg.auto_fit:
-            self.fit_height_to_content()
-        if proc_snap is not None:
-            self._handle_auto_profile(proc_snap.workload_mode)
-        if self._dock_bar.isVisible() or self._cfg.dock_mode:
-            self._dock_bar.update_telemetry(gpus, sys_snap, sto_snap, net_snap, llm_snap, llm_gpu_idx, caution_alerts)
-        if self._tray is not None:
-            self._tray.setToolTip(self._format_tray_tooltip(gpus, sys_snap, llm_snap, caution_alerts))
+        apply_telemetry_sample(self, gpus, sys_snap, sto_snap, net_snap, llm_snap, proc_snap, animate=animate)
 
     # ---------------- Cached Static Shell Chassis + 30 FPS Living Beam Painter ----------------
 
