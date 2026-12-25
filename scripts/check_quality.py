@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -273,20 +274,34 @@ def _run_cmd(label: str, cmd: list[str], *, env: dict[str, str] | None = None) -
     return True
 
 
-def _probe_tool(tool_name: str) -> bool:
-    exe = shutil.which(tool_name)
-    if exe is None:
-        print(f"[SKIP] {tool_name} (not installed)")
-        return False
+def _tool_env(use_uvx: bool) -> dict[str, str] | None:
+    if not use_uvx:
+        return None
+    env = dict(os.environ)
+    env.setdefault("UV_TOOL_DIR", str(Path(tempfile.gettempdir()) / "rigbay-uv-tools"))
+    return env
+
+
+def _probe_cmd(cmd: list[str], env: dict[str, str] | None) -> bool:
     try:
-        probe = subprocess.run([exe, "--version"], capture_output=True, text=True, check=False, timeout=10)
-    except (OSError, subprocess.SubprocessError) as exc:
-        print(f"[SKIP] {tool_name} (probe failed: {exc})")
+        probe = subprocess.run([*cmd, "--version"], capture_output=True, text=True, env=env, check=False, timeout=15)
+        return probe.returncode == 0
+    except (OSError, subprocess.SubprocessError):
         return False
-    if probe.returncode != 0:
-        print(f"[SKIP] {tool_name} (broken shim: --version exited {probe.returncode})")
-        return False
-    return True
+
+
+def _resolve_tool(tool_name: str, *, allow_uvx: bool = False) -> tuple[list[str], dict[str, str] | None] | None:
+    exe = shutil.which(tool_name)
+    if exe is not None and _probe_cmd([exe], None):
+        return [exe], None
+    if allow_uvx:
+        uvx = shutil.which("uvx")
+        uv_env = _tool_env(True)
+        if uvx is not None and _probe_cmd([uvx, "--offline", tool_name], uv_env):
+            return [uvx, "--offline", tool_name], uv_env
+    reason = "not installed" if exe is None else "broken shim"
+    print(f"[SKIP] {tool_name} ({reason})")
+    return None
 
 
 def _run_static_checks() -> bool:
@@ -308,19 +323,24 @@ def _run_static_checks() -> bool:
 
 def _run_linters() -> bool:
     ok = True
-    if _probe_tool("flake8"):
-        ok &= _run_cmd("flake8 critical", ["flake8", "--select=F,E9,W6", "rigbay", "tests", "scripts"])
-        ok &= _run_cmd("flake8 configured", ["flake8", "rigbay", "tests", "scripts"])
+    flake8_cmd = _resolve_tool("flake8")
+    if flake8_cmd is not None:
+        cmd, env = flake8_cmd
+        ok &= _run_cmd("flake8 critical", [*cmd, "--select=F,E9,W6", "rigbay", "tests", "scripts"], env=env)
+        ok &= _run_cmd("flake8 configured", [*cmd, "rigbay", "tests", "scripts"], env=env)
     else:
         print("[FAIL] flake8 is required for quality gate")
         ok = False
 
-    if _probe_tool("ruff"):
-        ok &= _run_cmd("ruff check", ["ruff", "check", "rigbay", "tests", "scripts"])
-    if _probe_tool("mypy"):
-        ok &= _run_cmd("mypy", ["mypy", "rigbay"])
-    if _probe_tool("shellcheck"):
-        ok &= _run_cmd("shellcheck", ["shellcheck", *SHELL_TARGETS])
+    for name, args, allow_uvx in (
+        ("ruff", ["check", "rigbay", "tests", "scripts"], True),
+        ("mypy", ["rigbay"], True),
+        ("shellcheck", list(SHELL_TARGETS), False),
+    ):
+        resolved = _resolve_tool(name, allow_uvx=allow_uvx)
+        if resolved is not None:
+            cmd, env = resolved
+            ok &= _run_cmd(name, [*cmd, *args], env=env)
     return ok
 
 

@@ -1899,6 +1899,36 @@ class TestR3R4Regressions(unittest.TestCase):
         ue = [b for b in buckets if b[0] == "Unreal Engine DDC"][0]
         self.assertIn(".config/Epic/UnrealEngine/Common/DerivedDataCache", ue[4])
 
+    def test_r4_clickable_banner_bounds_check(self) -> None:
+        """GpuModuleBody banner ignores drag-out releases and emits only on press+release inside bounds."""
+        from PyQt6.QtCore import QEvent, QPointF, Qt
+        from PyQt6.QtGui import QMouseEvent
+        from PyQt6.QtWidgets import QApplication
+
+        from rigbay.theme import get_theme
+        from rigbay.ui.modules import GpuModuleBody
+
+        QApplication.instance() or QApplication(["rigbay-test"])
+        body = GpuModuleBody(get_theme("romulus-crt", "", "romulus"))
+        body._banner.resize(120, 24)
+        hits: list[int] = []
+        body.processes_requested.connect(lambda: hits.append(1))
+
+        def _mk(etype: QEvent.Type, pt: QPointF) -> QMouseEvent:
+            return QMouseEvent(etype, pt, pt, Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+
+        # Release without press -> ignored
+        body._banner.mouseReleaseEvent(_mk(QEvent.Type.MouseButtonRelease, QPointF(10, 10)))
+        self.assertEqual(len(hits), 0)
+        # Press inside, drag outside and release -> ignored
+        body._banner.mousePressEvent(_mk(QEvent.Type.MouseButtonPress, QPointF(10, 10)))
+        body._banner.mouseReleaseEvent(_mk(QEvent.Type.MouseButtonRelease, QPointF(200, 10)))
+        self.assertEqual(len(hits), 0)
+        # Press inside, release inside -> emits once
+        body._banner.mousePressEvent(_mk(QEvent.Type.MouseButtonPress, QPointF(10, 10)))
+        body._banner.mouseReleaseEvent(_mk(QEvent.Type.MouseButtonRelease, QPointF(20, 10)))
+        self.assertEqual(len(hits), 1)
+
     def test_r4_check_quality_script_passes(self) -> None:
         """scripts/check_quality.py --skip-tests passes with exit code 0."""
         import subprocess
