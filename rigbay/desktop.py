@@ -6,11 +6,14 @@ import argparse
 import logging
 import os
 import plistlib
+import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
+from . import __version__
 from .platform_os import IS_MACOS, IS_WINDOWS, NO_WINDOW_FLAGS, xdg_config_home, xdg_data_home
 
 logger = logging.getLogger(__name__)
@@ -163,28 +166,156 @@ def _uninstall_windows() -> list[Path]:
     return removed
 
 
+_MACOS_LSREGISTER = Path(
+    "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+)
+_MACOS_ICONSET_SIZES: tuple[tuple[str, int], ...] = (
+    ("icon_16x16.png", 16),
+    ("icon_16x16@2x.png", 32),
+    ("icon_32x32.png", 32),
+    ("icon_32x32@2x.png", 64),
+    ("icon_128x128.png", 128),
+    ("icon_128x128@2x.png", 256),
+    ("icon_256x256.png", 256),
+    ("icon_256x256@2x.png", 512),
+    ("icon_512x512.png", 512),
+)
+
+
+def _resolve_macos_exec_argv() -> list[str]:
+    """Resolve the active venv/install rigbay launcher without dereferencing venv Python symlinks."""
+    sibling = Path(sys.executable).parent / "rigbay"
+    if sibling.is_file() and os.access(sibling, os.X_OK):
+        return [str(sibling)]
+    found = shutil.which("rigbay")
+    if found:
+        return [found]
+    return [sys.executable, "-m", "rigbay"]
+
+
+def _build_macos_icns(icon_svg: Path, dst_icns: Path) -> bool:
+    """Render bundled SVG into a native macOS .icns bundle icon using built-in macOS tools."""
+    if not icon_svg.is_file():
+        return False
+    qlm, sips, iconutil = shutil.which("qlmanage"), shutil.which("sips"), shutil.which("iconutil")
+    if not (qlm and sips and iconutil):
+        return False
+    try:
+        with tempfile.TemporaryDirectory(prefix="rigbay-icns-") as td:
+            td_path = Path(td)
+            subprocess.run(
+                [qlm, "-t", "-s", "512", "-o", str(td_path), str(icon_svg)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+                check=False,
+            )
+            png_src = td_path / f"{icon_svg.name}.png"
+            if not png_src.is_file():
+                return False
+            iconset = td_path / "rigbay.iconset"
+            iconset.mkdir()
+            for fname, size in _MACOS_ICONSET_SIZES:
+                subprocess.run(
+                    [sips, "-z", str(size), str(size), str(png_src), "--out", str(iconset / fname)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5,
+                    check=False,
+                )
+            rc = subprocess.run(
+                [iconutil, "-c", "icns", str(iconset), "-o", str(dst_icns)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+                check=False,
+            )
+            return rc.returncode == 0 and dst_icns.is_file()
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        logger.debug("macOS .icns generation failed: %s", exc)
+        return False
+
+
+def _register_macos_app(app_dir: Path) -> None:
+    if not _MACOS_LSREGISTER.is_file():
+        return
+    try:
+        subprocess.run(
+            [str(_MACOS_LSREGISTER), "-f", str(app_dir)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        logger.debug("macOS lsregister failed: %s", exc)
+
+
 def _install_macos(autostart: bool = False) -> list[Path]:
     written: list[Path] = []
-    agents_dir = Path.home() / "Library" / "LaunchAgents"
-    agents_dir.mkdir(parents=True, exist_ok=True)
-    plist_path = agents_dir / "com.rigbay.hud.plist"
-    found = shutil.which("rigbay")
-    prog_args = [found] if found else [sys.executable, "-m", "rigbay"]
-    payload = {
-        "Label": "com.rigbay.hud",
-        "ProgramArguments": prog_args,
-        "RunAtLoad": bool(autostart),
-        "KeepAlive": False,
-        "ProcessType": "Interactive",
+    app_dir = Path.home() / "Applications" / "Rigbay.app"
+    contents_dir = app_dir / "Contents"
+    macos_dir = contents_dir / "MacOS"
+    res_dir = contents_dir / "Resources"
+    macos_dir.mkdir(parents=True, exist_ok=True)
+    res_dir.mkdir(parents=True, exist_ok=True)
+
+    exec_cmd = " ".join(shlex.quote(arg) for arg in _resolve_macos_exec_argv())
+    launcher = macos_dir / "Rigbay"
+    launcher.write_text(
+        "#!/bin/sh\n"
+        'export PATH="/opt/homebrew/bin:/usr/local/bin:${PATH:-/usr/bin:/bin:/usr/sbin:/sbin}"\n'
+        f'exec {exec_cmd} "$@"\n',
+        encoding="utf-8",
+    )
+    launcher.chmod(0o755)
+
+    icns_path = res_dir / "rigbay.icns"
+    has_icon = _build_macos_icns(bundled_icon_path(), icns_path)
+    info_plist: dict[str, object] = {
+        "CFBundleName": "Rigbay",
+        "CFBundleDisplayName": "Rigbay",
+        "CFBundleIdentifier": "com.rigbay.hud",
+        "CFBundleVersion": __version__,
+        "CFBundleShortVersionString": __version__,
+        "CFBundleExecutable": "Rigbay",
+        "CFBundlePackageType": "APPL",
+        "NSHighResolutionCapable": True,
+        "LSMinimumSystemVersion": "12.0",
     }
-    with plist_path.open("wb") as fh:
-        plistlib.dump(payload, fh)
-    written.append(plist_path)
+    if has_icon:
+        info_plist["CFBundleIconFile"] = "rigbay.icns"
+    with (contents_dir / "Info.plist").open("wb") as fh:
+        plistlib.dump(info_plist, fh)
+    _register_macos_app(app_dir)
+    written.append(app_dir)
+
+    if autostart:
+        agents_dir = Path.home() / "Library" / "LaunchAgents"
+        agents_dir.mkdir(parents=True, exist_ok=True)
+        plist_path = agents_dir / "com.rigbay.hud.plist"
+        payload = {
+            "Label": "com.rigbay.hud",
+            "ProgramArguments": [str(launcher)],
+            "RunAtLoad": True,
+            "KeepAlive": False,
+            "ProcessType": "Interactive",
+        }
+        with plist_path.open("wb") as fh:
+            plistlib.dump(payload, fh)
+        written.append(plist_path)
     return written
 
 
 def _uninstall_macos() -> list[Path]:
     removed: list[Path] = []
+    app_dir = Path.home() / "Applications" / "Rigbay.app"
+    if app_dir.exists():
+        try:
+            shutil.rmtree(app_dir)
+            removed.append(app_dir)
+        except OSError as exc:
+            logger.debug("Failed removing %s: %s", app_dir, exc)
     plist_path = Path.home() / "Library" / "LaunchAgents" / "com.rigbay.hud.plist"
     if plist_path.exists():
         try:

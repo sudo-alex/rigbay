@@ -655,10 +655,12 @@ class TestHeadlessModularUI(unittest.TestCase):
             elif sys.platform == "darwin":
                 with patch.object(Path, "home", return_value=Path(td)):
                     written = install_desktop_integration(autostart=True)
-                    self.assertEqual(len(written), 1)
+                    self.assertEqual(len(written), 2)
+                    self.assertTrue((Path(td) / "Applications" / "Rigbay.app" / "Contents" / "Info.plist").exists())
+                    self.assertTrue((Path(td) / "Applications" / "Rigbay.app" / "Contents" / "MacOS" / "Rigbay").exists())
                     self.assertTrue((Path(td) / "Library" / "LaunchAgents" / "com.rigbay.hud.plist").exists())
                     removed = uninstall_desktop_integration()
-                    self.assertEqual(len(removed), 1)
+                    self.assertEqual(len(removed), 2)
             elif sys.platform == "win32":
                 with patch.dict(os.environ, {"APPDATA": td}, clear=False):
                     written = install_desktop_integration(autostart=False)

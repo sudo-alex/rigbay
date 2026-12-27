@@ -1931,6 +1931,43 @@ class TestR3R4Regressions(unittest.TestCase):
         body._banner.mouseReleaseEvent(_mk(QEvent.Type.MouseButtonRelease, QPointF(20, 10)))
         self.assertEqual(len(hits), 1)
 
+    def test_r4_macos_app_bundle_and_optional_autostart(self) -> None:
+        """macOS --install-desktop creates ~/Applications/Rigbay.app and only writes LaunchAgent on --autostart."""
+        import plistlib
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+
+        from rigbay.desktop import _install_macos, _uninstall_macos
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            with (
+                patch.object(Path, "home", return_value=home),
+                patch("rigbay.desktop._build_macos_icns", return_value=False),
+                patch("rigbay.desktop._register_macos_app"),
+            ):
+                written = _install_macos(autostart=False)
+                app_dir = home / "Applications" / "Rigbay.app"
+                plist_agent = home / "Library" / "LaunchAgents" / "com.rigbay.hud.plist"
+                self.assertEqual(written, [app_dir])
+                self.assertTrue((app_dir / "Contents" / "MacOS" / "Rigbay").is_file())
+                self.assertFalse(plist_agent.exists())
+                info = plistlib.loads((app_dir / "Contents" / "Info.plist").read_bytes())
+                self.assertEqual(info["CFBundleExecutable"], "Rigbay")
+                self.assertEqual(info["CFBundleIdentifier"], "com.rigbay.hud")
+
+                written_auto = _install_macos(autostart=True)
+                self.assertEqual(written_auto, [app_dir, plist_agent])
+                agent = plistlib.loads(plist_agent.read_bytes())
+                self.assertTrue(agent["RunAtLoad"])
+                self.assertEqual(agent["ProgramArguments"], [str(app_dir / "Contents" / "MacOS" / "Rigbay")])
+
+                removed = _uninstall_macos()
+                self.assertEqual(removed, [app_dir, plist_agent])
+                self.assertFalse(app_dir.exists())
+                self.assertFalse(plist_agent.exists())
+
     def test_r4_check_quality_script_passes(self) -> None:
         """scripts/check_quality.py --skip-tests passes with exit code 0."""
         import subprocess
