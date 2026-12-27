@@ -2,6 +2,13 @@
 
 All notable changes to Rigbay are documented here.
 
+## [0.13.2] - 2026-12-26
+
+### macOS Desktop Integration
+- **Native `~/Applications/Rigbay.app` Bundle**: `rigbay --install-desktop` on macOS now builds a real `~/Applications/Rigbay.app` bundle (`Contents/Info.plist`, venv-aware executable `Contents/MacOS/Rigbay`, multi-resolution `rigbay.icns` rendered from the bundled SVG via `qlmanage`/`sips`/`iconutil`, and immediate `lsregister` Spotlight/Finder registration) so Rigbay shows up in Spotlight, Applications, and can be pinned to the Dock.
+- **Autostart Separation**: `~/Library/LaunchAgents/com.rigbay.hud.plist` is now only written when `--autostart` is passed (and points at `Rigbay.app`'s launcher); `--uninstall-desktop` cleanly removes both `Rigbay.app` and the LaunchAgent plist.
+- **macOS Adaptive Accent Guard**: Validated RGB channel integer types in `_read_macos_accent_rgb()` and preserved `QApplication.instance()` in CLI test mocks.
+
 ## [0.13.1] - 2026-12-25
 
 ### Bug Fixes & Cross-Platform CI Hardening
