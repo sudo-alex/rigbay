@@ -1974,7 +1974,12 @@ class TestR3R4Regressions(unittest.TestCase):
         from pathlib import Path
         from unittest.mock import patch
 
-        from rigbay.desktop import _resolve_exec_cmd, _resolve_posix_exec_argv, _resolve_windows_launch
+        from rigbay.desktop import (
+            _quote_desktop_arg,
+            _resolve_exec_cmd,
+            _resolve_posix_exec_argv,
+            _resolve_windows_launch,
+        )
 
         with tempfile.TemporaryDirectory() as td:
             vbin = Path(td) / "venv" / "bin"
@@ -1992,7 +1997,7 @@ class TestR3R4Regressions(unittest.TestCase):
                 patch("rigbay.desktop.shutil.which", return_value="/usr/bin/rigbay"),
             ):
                 self.assertEqual(_resolve_posix_exec_argv(), [str(vrig)])
-                self.assertEqual(_resolve_exec_cmd(), str(vrig))
+                self.assertEqual(_resolve_exec_cmd(), _quote_desktop_arg(str(vrig)))
 
             # 2) POSIX venv without sibling rigbay falls back to venv python -m rigbay (never PATH)
             vrig.unlink()
