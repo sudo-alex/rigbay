@@ -1968,6 +1968,65 @@ class TestR3R4Regressions(unittest.TestCase):
                 self.assertFalse(app_dir.exists())
                 self.assertFalse(plist_agent.exists())
 
+    def test_r4_venv_launcher_resolution_all_platforms(self) -> None:
+        """Linux, macOS, and Windows desktop launchers prefer active venv over stale PATH binaries."""
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+
+        from rigbay.desktop import _resolve_exec_cmd, _resolve_posix_exec_argv, _resolve_windows_launch
+
+        with tempfile.TemporaryDirectory() as td:
+            vbin = Path(td) / "venv" / "bin"
+            vbin.mkdir(parents=True)
+            vpy = vbin / "python3"
+            vpy.write_text("", encoding="utf-8")
+            vrig = vbin / "rigbay"
+            vrig.write_text("#!/bin/sh\n", encoding="utf-8")
+            vrig.chmod(0o755)
+
+            # 1) POSIX venv with sibling rigbay ignores /usr/bin/rigbay on PATH
+            with (
+                patch("rigbay.desktop.sys.executable", str(vpy)),
+                patch("rigbay.desktop._in_virtualenv", return_value=True),
+                patch("rigbay.desktop.shutil.which", return_value="/usr/bin/rigbay"),
+            ):
+                self.assertEqual(_resolve_posix_exec_argv(), [str(vrig)])
+                self.assertEqual(_resolve_exec_cmd(), str(vrig))
+
+            # 2) POSIX venv without sibling rigbay falls back to venv python -m rigbay (never PATH)
+            vrig.unlink()
+            with (
+                patch("rigbay.desktop.sys.executable", str(vpy)),
+                patch("rigbay.desktop._in_virtualenv", return_value=True),
+                patch("rigbay.desktop.shutil.which", return_value="/usr/bin/rigbay"),
+            ):
+                self.assertEqual(_resolve_posix_exec_argv(), [str(vpy), "-m", "rigbay"])
+
+            # 3) Windows venv prefers sibling rigbayw.exe over PATH, then pythonw.exe -m rigbay
+            wscripts = Path(td) / "winvenv" / "Scripts"
+            wscripts.mkdir(parents=True)
+            wpy = wscripts / "python.exe"
+            wpyw = wscripts / "pythonw.exe"
+            wrigw = wscripts / "rigbayw.exe"
+            wpy.write_text("", encoding="utf-8")
+            wpyw.write_text("", encoding="utf-8")
+            wrigw.write_text("", encoding="utf-8")
+
+            with (
+                patch("rigbay.desktop.sys.executable", str(wpy)),
+                patch("rigbay.desktop._in_virtualenv", return_value=True),
+                patch("rigbay.desktop.shutil.which", return_value=r"C:\Global\rigbayw.exe"),
+            ):
+                self.assertEqual(_resolve_windows_launch(), (str(wrigw), ""))
+            wrigw.unlink()
+            with (
+                patch("rigbay.desktop.sys.executable", str(wpy)),
+                patch("rigbay.desktop._in_virtualenv", return_value=True),
+                patch("rigbay.desktop.shutil.which", return_value=r"C:\Global\rigbayw.exe"),
+            ):
+                self.assertEqual(_resolve_windows_launch(), (str(wpyw), "-m rigbay"))
+
     def test_r4_check_quality_script_passes(self) -> None:
         """scripts/check_quality.py --skip-tests passes with exit code 0."""
         import subprocess

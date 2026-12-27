@@ -30,11 +30,25 @@ def _quote_desktop_arg(arg: str) -> str:
     return quoted.replace("%", "%%")
 
 
+def _in_virtualenv() -> bool:
+    """Return True when the running Python interpreter belongs to a virtualenv/pipx/uv venv."""
+    return sys.prefix != sys.base_prefix or hasattr(sys, "real_prefix")
+
+
+def _resolve_posix_exec_argv() -> list[str]:
+    """Resolve the active venv/install rigbay launcher without dereferencing venv Python symlinks."""
+    sibling = Path(sys.executable).parent / "rigbay"
+    if sibling.is_file() and os.access(sibling, os.X_OK):
+        return [str(sibling)]
+    if not _in_virtualenv():
+        found = shutil.which("rigbay")
+        if found:
+            return [found]
+    return [sys.executable, "-m", "rigbay"]
+
+
 def _resolve_exec_cmd() -> str:
-    found = shutil.which("rigbay")
-    if found:
-        return _quote_desktop_arg(found)
-    return f"{_quote_desktop_arg(sys.executable)} -m rigbay"
+    return " ".join(_quote_desktop_arg(arg) for arg in _resolve_posix_exec_argv())
 
 
 def generate_desktop_entry(
@@ -74,16 +88,30 @@ def bundled_icon_path() -> Path:
 
 
 def _resolve_windows_launch() -> tuple[str, str]:
-    """Return (executable, arguments) for windowless launch on Windows."""
+    """Return (executable, arguments) for windowless launch on Windows, preferring active venv."""
     if getattr(sys, "frozen", False):
         return sys.executable, ""
-    for name in ("rigbayw", "rigbayw.exe", "rigbay", "rigbay.exe"):
-        found = shutil.which(name)
-        if found:
-            return found, ""
     py = Path(sys.executable)
+    scripts_dir = py.parent
+    for name in ("rigbayw.exe", "rigbayw", "rigbay.exe", "rigbay"):
+        cand = scripts_dir / name
+        if cand.is_file():
+            return str(cand), ""
+    if not _in_virtualenv():
+        for name in ("rigbayw", "rigbayw.exe", "rigbay", "rigbay.exe"):
+            found = shutil.which(name)
+            if found:
+                return found, ""
     pyw = py.with_name("pythonw.exe")
     return str(pyw if pyw.exists() else py), "-m rigbay"
+
+
+def describe_desktop_launcher() -> str:
+    """Return a human-readable string showing the exact executable wired by --install-desktop."""
+    if IS_WINDOWS:
+        exe, args = _resolve_windows_launch()
+        return f"{exe} {args}".strip()
+    return " ".join(_resolve_posix_exec_argv())
 
 
 def _install_windows(autostart: bool = False) -> list[Path]:
@@ -100,6 +128,7 @@ def _install_windows(autostart: bool = False) -> list[Path]:
         "$sc = $ws.CreateShortcut($env:RIGBAY_LNK); "
         "$sc.TargetPath = $env:RIGBAY_EXE; "
         "$sc.Arguments = $env:RIGBAY_ARGS; "
+        "$sc.WorkingDirectory = $env:RIGBAY_WORKDIR; "
         "$sc.Description = 'Rigbay Workstation HUD'; "
         "$sc.Save()"
     )
@@ -107,6 +136,7 @@ def _install_windows(autostart: bool = False) -> list[Path]:
     ps_env["RIGBAY_LNK"] = str(lnk_path)
     ps_env["RIGBAY_EXE"] = exe
     ps_env["RIGBAY_ARGS"] = args
+    ps_env["RIGBAY_WORKDIR"] = str(Path.home())
     try:
         proc = subprocess.run(
             ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script],
@@ -183,14 +213,7 @@ _MACOS_ICONSET_SIZES: tuple[tuple[str, int], ...] = (
 
 
 def _resolve_macos_exec_argv() -> list[str]:
-    """Resolve the active venv/install rigbay launcher without dereferencing venv Python symlinks."""
-    sibling = Path(sys.executable).parent / "rigbay"
-    if sibling.is_file() and os.access(sibling, os.X_OK):
-        return [str(sibling)]
-    found = shutil.which("rigbay")
-    if found:
-        return [found]
-    return [sys.executable, "-m", "rigbay"]
+    return _resolve_posix_exec_argv()
 
 
 def _build_macos_icns(icon_svg: Path, dst_icns: Path) -> bool:

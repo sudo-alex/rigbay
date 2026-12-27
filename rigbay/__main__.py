@@ -16,7 +16,12 @@ from typing import Any
 
 from . import __version__
 from .config import RigbayConfig, config_dir
-from .desktop import bundled_icon_path, install_desktop_integration, uninstall_desktop_integration
+from .desktop import (
+    bundled_icon_path,
+    describe_desktop_launcher,
+    install_desktop_integration,
+    uninstall_desktop_integration,
+)
 from .platform_os import IS_WINDOWS, current_user_tag, xdg_data_home
 from .theme import DESIGN_ORDER, PALETTE_ORDER, THEME_ALIASES
 
@@ -350,6 +355,7 @@ def _handle_desktop_cli(args: argparse.Namespace) -> int | None:
     if args.install_desktop:
         for p in install_desktop_integration(autostart=args.autostart):
             print(f"Installed {p}")
+        print(f"Launcher: {describe_desktop_launcher()}")
         return 0
     return None
 
